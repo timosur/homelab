@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: central-postgres-backups
+  namespace: postgres
+spec:
+  # SMB share on the Synology (//192.168.1.26/k3s_volumes). Deliberately NOT the
+  # iSCSI LUN class the database itself lives on, and the SMB CSI node plugin
+  # runs on every node. reclaimPolicy of homelab-smb is Retain.
+  storageClassName: homelab-smb
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 20Gi

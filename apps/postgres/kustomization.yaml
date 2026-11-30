@@ -6,3 +6,5 @@ resources:
   - superuser-external-secret.yaml
   - provider-connection-secret.yaml
   - postgres.yaml
+  - backup-pvc.yaml
+  - backup-cronjob.yaml

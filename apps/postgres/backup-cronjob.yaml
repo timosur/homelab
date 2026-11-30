@@ -1,0 +1,115 @@
+# Nightly logical backup of every database in central-postgres to the Synology.
+#
+# Layout on the share (PVC central-postgres-backups):
+#   <UTC timestamp>/globals.sql      roles + passwords (sensitive!), tablespaces
+#   <UTC timestamp>/<db>.dump        pg_dump custom format, one per database
+#   <UTC timestamp>/SHA256SUMS
+#   LATEST                           name of the newest complete backup
+# A run writes into .inprogress-<ts>/ and is renamed only after every dump has
+# been verified, so a timestamped directory is always a complete backup.
+#
+# Restore a single database (from any pod mounting the PVC, e.g. `kubectl -n postgres
+# create job --from=cronjob/central-postgres-backup restore-tmp` with an overridden command):
+#   pg_restore -h central-postgres-rw -U postgres --clean --if-exists -d <db> /backups/<ts>/<db>.dump
+# Full disaster recovery onto a fresh cluster:
+#   psql -h central-postgres-rw -U postgres -f /backups/<ts>/globals.sql
+#   for each dump: createdb -O <owner> <db>; pg_restore -U postgres -d <db> /backups/<ts>/<db>.dump
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: central-postgres-backup
+  namespace: postgres
+spec:
+  schedule: "30 2 * * *"
+  timeZone: Europe/Berlin
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 3600
+      template:
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 26
+            runAsGroup: 26
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backup
+              # Keep the major version in sync with the cluster's imageName.
+              image: ghcr.io/cloudnative-pg/postgresql:17.0
+              env:
+                - name: PGHOST
+                  value: central-postgres-rw
+                - name: PGUSER
+                  valueFrom:
+                    secretKeyRef:
+                      name: central-postgres-superuser-credentials
+                      key: username
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: central-postgres-superuser-credentials
+                      key: password
+                - name: PGSSLMODE
+                  value: require
+                - name: PGCONNECT_TIMEOUT
+                  value: "15"
+                - name: RETENTION_DAYS
+                  value: "14"
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  set -euo pipefail
+                  ts=$(date -u +%Y%m%dT%H%M%SZ)
+                  tmp="/backups/.inprogress-${ts}"
+                  mkdir -p "$tmp"
+
+                  echo "globals"
+                  pg_dumpall --globals-only --file="$tmp/globals.sql"
+
+                  dbs=$(psql -d postgres -Atc "select datname from pg_database where not datistemplate and datallowconn order by 1")
+                  for db in $dbs; do
+                    echo "dump ${db}"
+                    pg_dump --format=custom --compress=6 --dbname="$db" --file="$tmp/${db}.dump"
+                    # Fails if the archive is truncated/unreadable.
+                    pg_restore --list "$tmp/${db}.dump" > /dev/null
+                  done
+
+                  (cd "$tmp" && sha256sum globals.sql *.dump > SHA256SUMS)
+                  mv "$tmp" "/backups/${ts}"
+                  echo "$ts" > /backups/LATEST.tmp && mv /backups/LATEST.tmp /backups/LATEST
+
+                  # Retention: drop complete backups older than RETENTION_DAYS and
+                  # leftovers of failed runs older than a day.
+                  find /backups -mindepth 1 -maxdepth 1 -type d -name '20*' -mtime +"${RETENTION_DAYS}" -print -exec rm -rf {} +
+                  find /backups -mindepth 1 -maxdepth 1 -type d -name '.inprogress-*' -mtime +1 -print -exec rm -rf {} +
+
+                  echo "backup ${ts} complete: $(du -sh "/backups/${ts}" | cut -f1)"
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  memory: 512Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: backups
+                  mountPath: /backups
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: backups
+              persistentVolumeClaim:
+                claimName: central-postgres-backups
+            - name: tmp
+              emptyDir: {}
