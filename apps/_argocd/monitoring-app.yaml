@@ -150,6 +150,13 @@ spec:
               limits:
                 cpu: 100m
                 memory: 128Mi
+          prometheus-node-exporter:
+            # Chart default excludes all of /var/lib/kubelet/. Only drop per-pod mounts so CSI
+            # staging mounts (.../plugins/kubernetes.io/csi/<driver>/<hash>/globalmount) are
+            # visible for the FilesystemReadOnly alert (storage-alerts.yaml).
+            extraArgs:
+              - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run/containerd/.+|var/lib/docker/.+|var/lib/kubelet/pods/.+)($|/)
+              - --collector.filesystem.fs-types-exclude=^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs|erofs)$
           kubeStateMetrics:
             enabled: true
           prometheusOperator:

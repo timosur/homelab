@@ -7,3 +7,5 @@ resources:
   - grafana-oidc-external-secret.yaml
   - alloy-ingress-policy.yaml
   - temperature-alert.yaml
+  - storage-alerts.yaml
+  - postgres-alerts.yaml

@@ -1,0 +1,65 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: central-postgres-alerts
+  namespace: monitoring
+  labels:
+    release: monitoring
+spec:
+  groups:
+    - name: central-postgres
+      interval: 1m
+      rules:
+        # `or vector(0)` so the alert also fires when no instance pod exists at all.
+        - alert: CentralPostgresNotReady
+          expr: >
+            (sum(kube_pod_status_ready{namespace="postgres", pod=~"central-postgres-[0-9]+", condition="true"}) or vector(0)) < 1
+          for: 3m
+          labels:
+            severity: critical
+            namespace: postgres
+          annotations:
+            summary: "central-postgres has no ready instance"
+            description: >-
+              No central-postgres instance has been ready for 3 minutes. Every app on the shared
+              cluster (authentik, vaultwarden, coder, paperless, ...) is affected. Check
+              `kubectl -n postgres logs central-postgres-1`; "input/output error" on pgdata
+              means the iSCSI volume went read-only (see FilesystemReadOnly).
+
+    - name: central-postgres-backup
+      interval: 5m
+      rules:
+        # Only failures newer than the last successful run, so an old failed Job kept in
+        # failedJobsHistoryLimit does not keep the alert firing after a good backup.
+        - alert: CentralPostgresBackupFailed
+          expr: >
+            kube_job_failed{namespace="postgres", condition="true"} == 1
+            and on(namespace, job_name)
+              kube_job_owner{owner_kind="CronJob", owner_name="central-postgres-backup"}
+            and on(namespace, job_name)
+              (kube_job_created > on(namespace) group_left()
+                kube_cronjob_status_last_successful_time{cronjob="central-postgres-backup"})
+          labels:
+            severity: warning
+            namespace: postgres
+          annotations:
+            summary: "central-postgres backup job {{ $labels.job_name }} failed"
+            description: >-
+              The nightly logical backup to the Synology failed. See
+              `kubectl -n postgres logs job/{{ $labels.job_name }}`.
+        # Catches everything the failure alert cannot: CronJob suspended or not scheduled,
+        # job stuck, or no successful run ever (absent).
+        - alert: CentralPostgresBackupStale
+          expr: >
+            (time() - kube_cronjob_status_last_successful_time{namespace="postgres", cronjob="central-postgres-backup"}) > 26 * 3600
+            or
+            absent(kube_cronjob_status_last_successful_time{namespace="postgres", cronjob="central-postgres-backup"})
+          for: 30m
+          labels:
+            severity: warning
+            namespace: postgres
+          annotations:
+            summary: "No successful central-postgres backup in over 26h"
+            description: >-
+              The last successful run of CronJob postgres/central-postgres-backup is older than
+              26 hours (or there has never been one).

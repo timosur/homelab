@@ -1,0 +1,42 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: storage-alerts
+  namespace: monitoring
+  labels:
+    release: monitoring
+spec:
+  groups:
+    - name: storage.filesystem
+      interval: 1m
+      rules:
+        # Covers node root disks and CSI staging mounts
+        # (/var/lib/kubelet/plugins/kubernetes.io/csi/<driver>/<hash>/globalmount), which
+        # node-exporter only sees because the monitoring app narrows its mount-point
+        # exclude to kubelet *pod* mounts. On 2026-11-29 an iSCSI drop made btrfs force
+        # central-postgres and mealie read-only for ~30h without anyone noticing.
+        - alert: FilesystemReadOnly
+          expr: >
+            node_filesystem_readonly{fstype!~"ramfs|tmpfs", mountpoint!~"/run/credentials/.*"} == 1
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Read-only filesystem on {{ $labels.instance }}"
+            description: >-
+              {{ $labels.device }} ({{ $labels.fstype }}) mounted at {{ $labels.mountpoint }} is read-only.
+              For a CSI globalmount this usually means the backing iSCSI/SMB connection to the
+              Synology failed and the filesystem remounted itself ro. Workloads using it fail with
+              EIO. Find the PVC with `findmnt {{ $labels.device }}` on the node, then scale the
+              workload to 0 and back so the volume is unstaged and remounted.
+        - alert: FilesystemDeviceError
+          expr: >
+            node_filesystem_device_error{fstype!~"ramfs|tmpfs", mountpoint!~"/run/credentials/.*"} == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Filesystem not readable on {{ $labels.instance }}"
+            description: >-
+              statfs() on {{ $labels.mountpoint }} ({{ $labels.device }}, {{ $labels.fstype }}) is
+              failing. Typical for stale SMB/NFS mounts after the NAS was unreachable.
