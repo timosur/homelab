@@ -23,14 +23,16 @@ spec:
         kubernetes.io/hostname: homelab-amd
       containers:
         - name: pi-hole
-          image: pihole/pihole:latest
+          # Pinned (was :latest, which silently pulled a breaking release on restart).
+          # Renovate bumps this tag.
+          image: pihole/pihole:2026.11.0
           env:
             - name: TZ
               value: "Europe/Berlin"
-            - name: DNSMASQ_USER
-              value: root
-            - name: PIHOLE_UID
-              value: "0"
+            # Do NOT set PIHOLE_UID=0 / DNSMASQ_USER=root: since 2026.11.0, updatecheck.sh
+            # and gravity.sh re-exec themselves as the "pihole" user when run as root.
+            # With PIHOLE_UID=0 that user is root too, so they recurse forever (fork
+            # storm -> OOMKilled). FTL binds :53 as the pihole user via file caps.
             - name: FTLCONF_dns_listeningMode
               value: "all"
             - name: FTLCONF_webserver_port
