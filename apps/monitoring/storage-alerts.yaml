@@ -31,7 +31,7 @@ spec:
               workload to 0 and back so the volume is unstaged and remounted.
         - alert: FilesystemDeviceError
           expr: >
-            node_filesystem_device_error{fstype!~"ramfs|tmpfs", mountpoint!~"/run/credentials/.*"} == 1
+            node_filesystem_device_error{fstype!~"ramfs|tmpfs", mountpoint!~"/run/credentials/.*", device_error!="permission denied"} == 1
           for: 5m
           labels:
             severity: warning
@@ -39,4 +39,7 @@ spec:
             summary: "Filesystem not readable on {{ $labels.instance }}"
             description: >-
               statfs() on {{ $labels.mountpoint }} ({{ $labels.device }}, {{ $labels.fstype }}) is
-              failing. Typical for stale SMB/NFS mounts after the NAS was unreachable.
+              failing ({{ $labels.device_error }}). Typical for stale SMB/NFS mounts after the NAS
+              was unreachable. "permission denied" is excluded: node-exporter runs as nobody and
+              cannot traverse kubelet's CSI plugin dirs, so statfs always fails that way there
+              (read-only detection is unaffected, it comes from the mount options).
