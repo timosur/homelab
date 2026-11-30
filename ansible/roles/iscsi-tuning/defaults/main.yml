@@ -1,0 +1,7 @@
+---
+# How long the iSCSI initiator queues I/O while the session to the Synology is down
+# before failing it up to the filesystem. With the open-iscsi default (120 s) a NAS or
+# router blip longer than two minutes hands I/O errors to btrfs, which then forces the
+# volume read-only until it is unmounted (2026-11-26: central-postgres and mealie were
+# down for four days). Longer = workloads stall during an outage instead of breaking.
+iscsi_replacement_timeout: 600

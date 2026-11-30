@@ -52,6 +52,13 @@
     - home-mount
     - k3s-desktop-worker
 
+- name: Tune iSCSI initiator (after open-iscsi is installed by the k3s roles)
+  hosts: k3s_cluster
+  gather_facts: false
+  become: true
+  roles:
+    - iscsi-tuning
+
 - name: Install and configure Cilium
   hosts: control_plane
   gather_facts: true

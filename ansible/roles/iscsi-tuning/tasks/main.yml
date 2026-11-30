@@ -1,0 +1,42 @@
+---
+# Synology CSI logs in with the host's iscsiadm (host root is mounted into the node
+# plugin), so the defaults in iscsid.conf apply to every new session it creates.
+- name: Set iSCSI replacement timeout default for new sessions
+  ansible.builtin.lineinfile:
+    path: /etc/iscsi/iscsid.conf
+    regexp: '^#?\s*node\.session\.timeo\.replacement_timeout\s*='
+    line: "node.session.timeo.replacement_timeout = {{ iscsi_replacement_timeout }}"
+
+# Existing node records keep the value they were discovered with and are reused on
+# re-login (e.g. after a node reboot), so update them as well.
+- name: Update existing iSCSI node records
+  ansible.builtin.shell: |
+    set -eu
+    current=$(iscsiadm -m node -o show 2>/dev/null | awk -F' = ' '/^node.session.timeo.replacement_timeout/ {print $2}' | sort -u)
+    [ -z "$current" ] && { echo "changed=0 (no records)"; exit 0; }
+    if [ "$current" = "{{ iscsi_replacement_timeout }}" ]; then echo "changed=0"; exit 0; fi
+    iscsiadm -m node -o update -n node.session.timeo.replacement_timeout -v {{ iscsi_replacement_timeout }}
+    echo "changed=1"
+  args:
+    executable: /bin/bash
+  register: iscsi_node_records
+  changed_when: "'changed=1' in iscsi_node_records.stdout"
+
+# Logged-in sessions read recovery_tmo from sysfs; it is writable, so running volumes
+# pick up the new timeout without a re-login or remount.
+- name: Apply timeout to logged-in iSCSI sessions
+  ansible.builtin.shell: |
+    set -eu
+    changed=0
+    for f in /sys/class/iscsi_session/session*/recovery_tmo; do
+      [ -e "$f" ] || continue
+      if [ "$(cat "$f")" != "{{ iscsi_replacement_timeout }}" ]; then
+        echo {{ iscsi_replacement_timeout }} > "$f"
+        changed=1
+      fi
+    done
+    echo "changed=$changed"
+  args:
+    executable: /bin/bash
+  register: iscsi_live_sessions
+  changed_when: "'changed=1' in iscsi_live_sessions.stdout"
