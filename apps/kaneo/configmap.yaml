@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kaneo-config
+  namespace: kaneo
+data:
+  KANEO_CLIENT_URL: https://kaneo.home.timosur.com
+  TZ: Europe/Berlin
+  DISABLE_GUEST_ACCESS: "true"
+  # Must stay "false" until the first admin account exists.
+  # TODO: flip to "true" after the admin account has been created.
+  DISABLE_REGISTRATION: "false"

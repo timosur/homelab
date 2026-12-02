@@ -1,0 +1,51 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kaneo
+  namespace: kaneo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kaneo
+  template:
+    metadata:
+      labels:
+        app: kaneo
+    spec:
+      containers:
+        - name: kaneo
+          # TODO: pin digest (image: ghcr.io/usekaneo/kaneo:v2.50.0@sha256:...) - could not be resolved from the sandbox
+          image: ghcr.io/usekaneo/kaneo:v2.50.0
+          ports:
+            - containerPort: 5173
+          envFrom:
+            - configMapRef:
+                name: kaneo-config
+            - secretRef:
+                name: kaneo-secrets
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: kaneo-db-connection
+                  key: uri
+          resources:
+            requests:
+              memory: 256Mi
+              cpu: 100m
+            limits:
+              memory: 1Gi
+              cpu: "1"
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 5173
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 5173
+            initialDelaySeconds: 60
+            periodSeconds: 30
