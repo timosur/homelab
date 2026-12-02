@@ -15,8 +15,7 @@ spec:
     spec:
       containers:
         - name: kaneo
-          # TODO: pin digest (image: ghcr.io/usekaneo/kaneo:v2.50.0@sha256:...) - could not be resolved from the sandbox
-          image: ghcr.io/usekaneo/kaneo:v2.50.0
+          image: ghcr.io/usekaneo/kaneo:2.50.0@sha256:03ad082e33945b9c091266af60c7c88865cb2fab37ff33d91cbbcab626b0094d
           ports:
             - containerPort: 5173
           envFrom:
