@@ -13,6 +13,12 @@ spec:
       labels:
         app: kaneo
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: kaneo
           image: ghcr.io/usekaneo/kaneo:2.50.0@sha256:03ad082e33945b9c091266af60c7c88865cb2fab37ff33d91cbbcab626b0094d
@@ -29,6 +35,10 @@ spec:
                 secretKeyRef:
                   name: kaneo-db-connection
                   key: uri
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
           resources:
             requests:
               memory: 256Mi
@@ -40,11 +50,15 @@ spec:
             httpGet:
               path: /api/health
               port: 5173
-            initialDelaySeconds: 10
             periodSeconds: 10
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: 5173
+            periodSeconds: 5
+            failureThreshold: 30
           livenessProbe:
             httpGet:
               path: /api/health
               port: 5173
-            initialDelaySeconds: 60
             periodSeconds: 30
