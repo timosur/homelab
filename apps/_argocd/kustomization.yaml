@@ -37,6 +37,7 @@ resources:
   - vinyl-manager-app.yaml
   - givgroov-app.yaml
   - home-assistant-app.yaml
+  - kaneo-app.yaml
   - mealie-app.yaml
   - paperless-app.yaml
   - penpot-app.yaml
