@@ -293,6 +293,22 @@ removes them: deleting a route from `routes.json` deletes its Pangolin resource 
 Only resources whose name starts with `Kubernetes ` are managed; others are never touched, and
 pruning is blocked if it would delete more than 3 or more than 50% of managed resources.
 
+Reconciler operations (`apps/pangolin-newt/reconcile.py`):
+
+- `--dry-run` or `PANGOLIN_DRY_RUN=1` logs intended creates, updates and deletes and calls no
+  mutating endpoint.
+- `PRUNE_MAX_DELETES` (default 3) and `PRUNE_MAX_SHARE` (default 0.5) cap pruning. Pruning is also
+  skipped when `routes.json` has no routes. A tripped guard, or an invalid limit, fails the Job
+  (exit 1), so it is retried (`backoffLimit: 2`) and then shows as failed until `routes.json` or
+  the limits change.
+- One-off dry run: `kubectl -n newt create job pangolin-dry-run --from=cronjob/pangolin-routes`,
+  then add `PANGOLIN_DRY_RUN=1` to its container env (for example with
+  `kubectl -n newt set env job/pangolin-dry-run PANGOLIN_DRY_RUN=1` before it starts, or by editing
+  a `--dry-run -o yaml` copy), and read `kubectl -n newt logs job/pangolin-dry-run`.
+- Intentional bulk removal: create a one-off Job from the CronJob the same way with
+  `PRUNE_MAX_DELETES` / `PRUNE_MAX_SHARE` raised, run a dry run first, and delete the Job afterwards.
+- The reconciler owns all targets of the resources it manages; targets it doesn't expect are removed.
+
 | Exposure | IP | Protocol | Domain | Purpose |
 |---|---|---|---|---|
 | Home gateway | `192.168.2.100` | HTTPS | `*.home.timosur.com` | LAN-only services |
