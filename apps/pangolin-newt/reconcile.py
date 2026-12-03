@@ -15,14 +15,14 @@ sites or not matching routes.json are removed. Hostnames are compared lowercase.
 Safety guards for pruning (pruning is skipped, and the job fails, when tripped):
   * routes.json has zero routes;
   * more than PRUNE_MAX_DELETES (default 3) resources would be deleted;
-  * more than PRUNE_MAX_SHARE (default 0.5) of the managed resources would be deleted.
+  * more than PRUNE_MAX_SHARE (default 0.5) of the prunable managed resources would be deleted.
 
 Dry-run (--dry-run or PANGOLIN_DRY_RUN=1) logs intended mutations and performs
 none. Read-only GETs are still made.
 
-Target updates: an existing target is updated in place (POST /target/{id}), so
-there is no gap. Surplus targets are removed afterwards. A target is only
-created when the resource has none.
+Target updates: a target on the configured site is updated in place (POST /target/{id}),
+so there is no gap. If the resource has no target on that site, a new one is created. All
+other targets are removed afterwards.
 
 Stdlib only; writes nothing to disk (read-only root FS, UID 65532).
 """
