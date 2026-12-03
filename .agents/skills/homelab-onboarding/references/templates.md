@@ -390,7 +390,9 @@ Add an entry to the `routes` array in `apps/pangolin-newt/routes.json`:
 Use an exact domain already configured in Pangolin; use `null` for `subdomain` when exposing
 the domain itself. The port is the Kubernetes Service port, not the container port. Preserve
 the existing shared site and health-check configuration. The reconciler refuses to adopt an
-existing hostname whose resource name differs.
+existing hostname whose resource name differs. Route names must start with `Kubernetes `: that
+prefix marks the resource as reconciler-managed, and managed resources removed from
+`routes.json` are deleted from Pangolin.
 
 Add `"public": true` only when unauthenticated public access is explicitly intended: it disables
 SSO and clears user/role restrictions. Omit it or use `false` for restricted resources, and

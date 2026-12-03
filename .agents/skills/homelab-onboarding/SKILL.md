@@ -202,6 +202,8 @@ order among the existing entries to keep things tidy.
 - `public: true` disables Pangolin SSO and clears user/role access restrictions for that resource.
   For restricted resources, omit `public` or set it to `false` and configure access in Pangolin;
   the reconciler does not establish or verify a restrictive policy.
+- Removing an internet route: delete its entry from `routes.json`; the reconciler deletes the
+  managed Pangolin resource on its next run (bulk removals are blocked by a safety guard).
 
 ---
 

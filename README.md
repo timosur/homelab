@@ -288,7 +288,10 @@ any UniFi management interface exposed there.
 ## Networking
 
 The home gateway handles LAN traffic. Pangolin exposes internet services through Newt;
-public routes are configured in `apps/pangolin-newt/routes.json`.
+public routes are configured in `apps/pangolin-newt/routes.json`. The reconciler also
+removes them: deleting a route from `routes.json` deletes its Pangolin resource on the next run.
+Only resources whose name starts with `Kubernetes ` are managed; others are never touched, and
+pruning is blocked if it would delete more than 3 or more than 50% of managed resources.
 
 | Exposure | IP | Protocol | Domain | Purpose |
 |---|---|---|---|---|
