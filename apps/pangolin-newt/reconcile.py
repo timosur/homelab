@@ -7,6 +7,11 @@ use that prefix (validated at startup). Resources without the prefix are never
 modified or deleted. Pruning deletes managed resources whose hostname is no
 longer declared in routes.json.
 
+A resource is only prunable if, in addition to the prefix, it is an HTTP resource with a
+non-empty fullDomain under one of the organization's Pangolin domains. Anything else is
+logged and skipped. The reconciler owns all targets of managed resources: targets on other
+sites or not matching routes.json are removed. Hostnames are compared lowercase.
+
 Safety guards for pruning (pruning is skipped, and the job fails, when tripped):
   * routes.json has zero routes;
   * more than PRUNE_MAX_DELETES (default 3) resources would be deleted;
@@ -76,17 +81,31 @@ def api(config, method, path, data=None):
 
 
 def hostname_of(route):
-    return route["domain"] if route["subdomain"] is None else f"{route['subdomain']}.{route['domain']}"
+    host = route["domain"] if route["subdomain"] is None else f"{route['subdomain']}.{route['domain']}"
+    return host.lower()
+
+
+def resource_host(resource):
+    return (resource.get("fullDomain") or "").lower()
 
 
 def is_managed(resource):
     return str(resource.get("name", "")).startswith(MANAGED_PREFIX)
 
 
+def under_domain(host, base):
+    base = base.lower()
+    return host == base or host.endswith("." + base)
+
+
 def validate(config):
     for route in config["routes"]:
         if not route["name"].startswith(MANAGED_PREFIX):
             raise RuntimeError(f"route {route['name']!r} must start with {MANAGED_PREFIX!r} (ownership marker)")
+    for route in config["routes"]:
+        for key in ("domain", "subdomain"):
+            if route[key] is not None and route[key] != route[key].lower():
+                raise RuntimeError(f"route {route['name']!r}: {key} must be lowercase")
     hosts = [hostname_of(route) for route in config["routes"]]
     if len(hosts) != len(set(hosts)):
         raise RuntimeError("duplicate hostnames in routes.json")
@@ -102,6 +121,7 @@ class Reconciler:
         self._api = api_fn or (lambda method, path, data=None: api(config, method, path, data))
         self._service_ip = service_ip_fn or service_ip
         self.org = config["organization"]
+        self.created_ids = set()
 
     def read(self, path):
         return self._api("GET", path)
@@ -114,12 +134,12 @@ class Reconciler:
         return self._api(method, path, data)
 
     def reconcile_route(self, route, domains, resources):
-        domain = next((item for item in domains if item["baseDomain"] == route["domain"]), None)
+        domain = next((item for item in domains if item["baseDomain"].lower() == route["domain"]), None)
         if not domain:
             raise RuntimeError(f"Pangolin domain not found: {route['domain']}")
 
         hostname = hostname_of(route)
-        resource = next((item for item in resources if item.get("fullDomain") == hostname), None)
+        resource = next((item for item in resources if resource_host(item) == hostname), None)
         if resource and resource.get("name") != route["name"]:
             raise RuntimeError(f"refusing to adopt {hostname}: name does not match")
         if not resource:
@@ -133,7 +153,7 @@ class Reconciler:
             })
             if resource is None:  # dry-run: nothing exists yet to attach policy/targets to
                 return
-            resources.append(resource)
+            self.created_ids.add(resource["resourceId"])
         rid = resource["resourceId"]
 
         if route.get("public"):
@@ -151,12 +171,13 @@ class Reconciler:
         wanted = lambda t: t.get("siteId") == site and t.get("ip") == ip and t.get("port") == port and t.get("method") == "http"
         keep = next((t for t in targets if wanted(t)), None)
         spec = {"siteId": site, "ip": ip, "port": port, "method": "http"}
+        same_site = next((t for t in targets if t.get("siteId") == site), None)
         if keep:
             target_id = keep["targetId"]
-        elif targets:
-            # Update the first target in place via POST /target/{id}: no gap in
-            # routing, unlike delete-all-then-create.
-            keep = targets[0]
+        elif same_site:
+            # Update a target of our own site in place via POST /target/{id}: no gap
+            # in routing, unlike delete-all-then-create.
+            keep = same_site
             target_id = keep["targetId"]
             print(f"update target {target_id} of {hostname} in place -> {ip}:{port}")
         else:
@@ -178,21 +199,37 @@ class Reconciler:
             "hcHealthyThreshold": health["healthyThreshold"],
             "hcUnhealthyThreshold": health["unhealthyThreshold"],
         })
-        # Surplus targets are removed only after the kept one is correct.
+        # Surplus targets (incl. other sites': we own all targets of managed resources)
+        # are removed only after the kept one is correct.
         for extra in targets:
             if extra["targetId"] != target_id:
                 self.write("DELETE", f"/target/{extra['targetId']}")
         print(f"{hostname} -> {ip}:{port}")
 
-    def prune(self, resources):
-        """Delete managed resources absent from routes.json. Returns False if blocked by a guard."""
+    def prune(self, snapshot, domains):
+        """Delete managed resources absent from routes.json. Returns False if blocked by a guard.
+
+        Candidates come from `snapshot`, the resource list fetched before this run created
+        anything; resources created in this run are never pruned.
+        """
         routes = self.config["routes"]
         if not routes:
             print("prune blocked: routes.json has zero routes", file=sys.stderr)
             return False
         desired = {hostname_of(route) for route in routes}
-        managed = [r for r in resources if is_managed(r)]
-        stale = [r for r in managed if r.get("fullDomain") not in desired]
+        bases = [d["baseDomain"] for d in domains]
+        managed = []
+        for r in snapshot:
+            if not is_managed(r):
+                continue
+            host = resource_host(r)
+            if r.get("http") is False or not host or not any(under_domain(host, b) for b in bases):
+                print(f"skip {r.get('name')!r}: managed name but not an HTTP resource under a known domain",
+                      file=sys.stderr)
+                continue
+            managed.append(r)
+        stale = [r for r in managed
+                 if resource_host(r) not in desired and r["resourceId"] not in self.created_ids]
         if not stale:
             return True
         share = len(stale) / len(managed)
@@ -201,14 +238,20 @@ class Reconciler:
             print(f"prune blocked: would delete {len(stale)}/{len(managed)} managed resources "
                   f"(limits: {self.max_deletes}, {self.max_share:.0%}): {names}", file=sys.stderr)
             return False
+        ok = True
         for resource in stale:
-            print(f"delete resource {resource['name']} ({resource.get('fullDomain')})")
-            self.write("DELETE", f"/public-resource/{resource['resourceId']}")
-        return True
+            print(f"delete resource {resource['name']} ({resource_host(resource)})")
+            try:
+                self.write("DELETE", f"/public-resource/{resource['resourceId']}")
+            except Exception as error:  # keep deleting the rest; the job still fails
+                print(f"delete of {resource['name']} failed: {error}", file=sys.stderr)
+                ok = False
+        return ok
 
     def run(self):
         domains = items(self.read(f"/org/{self.org}/domains"))
         resources = items(self.read(f"/org/{self.org}/public-resources"))
+        snapshot = list(resources)
         ok = True
         for route in self.config["routes"]:
             try:
@@ -216,7 +259,19 @@ class Reconciler:
             except Exception as error:  # keep going: one bad route must not block the rest or pruning
                 print(f"route {route['name']} failed: {error}", file=sys.stderr)
                 ok = False
-        return self.prune(resources) and ok
+        return self.prune(snapshot, domains) and ok
+
+
+def parse_limits(env):
+    """Fail closed on invalid limits (RuntimeError) rather than disabling the guard."""
+    try:
+        max_deletes = int(env.get("PRUNE_MAX_DELETES", DEFAULT_MAX_DELETES))
+        max_share = float(env.get("PRUNE_MAX_SHARE", DEFAULT_MAX_SHARE))
+    except ValueError as error:
+        raise RuntimeError(f"invalid PRUNE_MAX_* value: {error}") from error
+    if max_deletes < 0 or not 0 <= max_share <= 1:  # also rejects NaN
+        raise RuntimeError("PRUNE_MAX_DELETES must be >= 0 and PRUNE_MAX_SHARE within 0..1")
+    return max_deletes, max_share
 
 
 def main(argv):
@@ -228,12 +283,8 @@ def main(argv):
         return 0
     validate(config)
     dry_run = "--dry-run" in argv or os.environ.get("PANGOLIN_DRY_RUN", "").lower() in ("1", "true", "yes")
-    reconciler = Reconciler(
-        config,
-        dry_run=dry_run,
-        max_deletes=int(os.environ.get("PRUNE_MAX_DELETES", DEFAULT_MAX_DELETES)),
-        max_share=float(os.environ.get("PRUNE_MAX_SHARE", DEFAULT_MAX_SHARE)),
-    )
+    max_deletes, max_share = parse_limits(os.environ)
+    reconciler = Reconciler(config, dry_run=dry_run, max_deletes=max_deletes, max_share=max_share)
     return 0 if reconciler.run() else 1
 
 

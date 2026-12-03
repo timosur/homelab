@@ -27,9 +27,12 @@ class FakeApi:
         self.resources = list(resources)
         self.targets = targets or {}
         self.calls = []
+        self.fail_on = {}  # (method, path) -> exception
 
     def __call__(self, method, path, data=None):
         self.calls.append((method, path, data))
+        if (method, path) in self.fail_on:
+            raise self.fail_on[(method, path)]
         if method == "GET" and path.endswith("/domains"):
             return {"domains": [{"baseDomain": "example.com", "domainId": "d1"}]}
         if method == "GET" and path.endswith("/public-resources"):
@@ -38,7 +41,8 @@ class FakeApi:
             rid = int(path.split("/")[2])
             return {"targets": self.targets.get(rid, [])}
         if method == "PUT" and path.endswith("/public-resource"):
-            return {"resourceId": 99}
+            host = data["subdomain"] + ".example.com" if data["subdomain"] else "example.com"
+            return {"resourceId": 99, "name": data["name"], "fullDomain": host, "http": True}
         if method == "PUT" and path.endswith("/target"):
             return {"targetId": 500}
         return {}
@@ -91,7 +95,7 @@ class ReconcilerTests(unittest.TestCase):
         fake = FakeApi([resource(1, "Kubernetes A", "a.example.com")], {1: [good_target(7), good_target(8)]})
         run(make([route("A", "a")], fake))
         muts = [(m, p) for m, p, _ in fake.mutations()]
-        self.assertEqual(muts.index(("POST", "/target/7")) < muts.index(("DELETE", "/target/8")), True)
+        self.assertLess(muts.index(("POST", "/target/7")), muts.index(("DELETE", "/target/8")))
 
     def test_prune_removed_managed_route(self):
         fake = FakeApi([resource(1, "Kubernetes A", "a.example.com"), resource(2, "Kubernetes B", "b.example.com"),
@@ -146,6 +150,79 @@ class ReconcilerTests(unittest.TestCase):
         r._service_ip = lambda s: (_ for _ in ()).throw(RuntimeError("k8s down"))
         self.assertFalse(run(r))
         self.assertIn(("DELETE", "/public-resource/3"), [(m, p) for m, p, _ in fake.mutations()])
+
+    def test_create_then_prune_does_not_delete_new_resource(self):
+        # The create response must not feed the prune candidates, even if it looks stale.
+        fake = FakeApi([resource(1, "Kubernetes A", "a.example.com")], {1: [good_target()]})
+        orig = fake.__call__
+        def odd(method, path, data=None):
+            out = orig(method, path, data)
+            if method == "PUT" and path.endswith("/public-resource"):
+                out["fullDomain"] = None
+            return out
+        self.assertTrue(run(make([route("A", "a"), route("N", "n")], odd)))
+        self.assertEqual([c for c in fake.mutations() if c[0] == "DELETE"], [])
+
+    def test_hostnames_case_insensitive(self):
+        fake = FakeApi([resource(1, "Kubernetes A", "A.Example.COM")], {1: [good_target()]})
+        self.assertTrue(run(make([route("A", "a")], fake)))
+        self.assertEqual([c for c in fake.mutations() if c[0] == "DELETE" or c[1].endswith("public-resource")], [])
+
+    def test_validate_rejects_uppercase(self):
+        bad = {"routes": [{"name": "Kubernetes A", "domain": "Example.com", "subdomain": None}]}
+        with self.assertRaises(RuntimeError):
+            rec.validate(bad)
+
+    def test_managed_name_without_fulldomain_skipped(self):
+        fake = FakeApi([resource(1, "Kubernetes A", "a.example.com"), resource(2, "Kubernetes TCP", None),
+                        resource(3, "Kubernetes Foreign", "x.other.org")], {1: [good_target()]})
+        self.assertTrue(run(make([route("A", "a")], fake)))
+        self.assertEqual([c for c in fake.mutations() if c[0] == "DELETE"], [])
+
+    def test_other_site_target_not_updated_in_place(self):
+        foreign = {"targetId": 7, "siteId": 2, "ip": "10.0.0.5", "port": 80, "method": "http"}
+        fake = FakeApi([resource(1, "Kubernetes A", "a.example.com")], {1: [foreign]})
+        self.assertTrue(run(make([route("A", "a")], fake)))
+        muts = [(m, p) for m, p, _ in fake.mutations()]
+        self.assertIn(("PUT", "/public-resource/1/target"), muts)
+        self.assertNotIn(("POST", "/target/7"), muts)
+        self.assertLess(muts.index(("POST", "/target/500")), muts.index(("DELETE", "/target/7")))
+
+    def test_list_failures_abort_without_mutations(self):
+        for path in ("/org/org/public-resources", "/org/org/domains"):
+            fake = FakeApi([resource(1, "Kubernetes A", "a.example.com")])
+            fake.fail_on[("GET", path)] = OSError("boom")
+            with self.assertRaises(OSError):
+                run(make([route("A", "a")], fake))
+            self.assertEqual(fake.mutations(), [])
+
+    def test_delete_failure_midway_continues_and_fails(self):
+        res = [resource(i, f"Kubernetes R{i}", f"r{i}.example.com") for i in range(1, 8)]
+        fake = FakeApi(res, {i: [good_target()] for i in range(1, 8)})
+        fake.fail_on[("DELETE", "/public-resource/5")] = OSError("boom")
+        routes = [route(f"R{i}", f"r{i}") for i in (1, 2, 3, 4)]
+        self.assertFalse(run(make(routes, fake)))
+        deletes = [p for m, p, _ in fake.calls if m == "DELETE"]
+        self.assertEqual(deletes, ["/public-resource/5", "/public-resource/6", "/public-resource/7"])
+
+    def test_guard_boundaries(self):
+        res = [resource(i, f"Kubernetes R{i}", f"r{i}.example.com") for i in range(1, 9)]
+        targets = {i: [good_target()] for i in range(1, 9)}
+        # exactly 3 of 8 (37.5%) passes
+        fake = FakeApi(res, targets)
+        self.assertTrue(run(make([route(f"R{i}", f"r{i}") for i in range(1, 6)], fake)))
+        self.assertEqual(len([c for c in fake.mutations() if c[0] == "DELETE"]), 3)
+        # 4 of 8 (exactly 50%) is blocked by the count limit
+        fake = FakeApi(res, targets)
+        self.assertFalse(run(make([route(f"R{i}", f"r{i}") for i in range(1, 5)], fake)))
+        self.assertEqual([c for c in fake.mutations() if c[0] == "DELETE"], [])
+
+    def test_invalid_limits_fail_closed(self):
+        for env in ({"PRUNE_MAX_DELETES": "abc"}, {"PRUNE_MAX_SHARE": "x"}, {"PRUNE_MAX_DELETES": "-1"},
+                    {"PRUNE_MAX_SHARE": "nan"}, {"PRUNE_MAX_SHARE": "1.5"}):
+            with self.assertRaises(RuntimeError, msg=env):
+                rec.parse_limits(env)
+        self.assertEqual(rec.parse_limits({}), (3, 0.5))
 
     def test_validate_requires_prefix(self):
         bad = {"routes": [{"name": "Nope", "domain": "example.com", "subdomain": None}]}
