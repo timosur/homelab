@@ -158,7 +158,8 @@ class ReconcilerTests(unittest.TestCase):
         def odd(method, path, data=None):
             out = orig(method, path, data)
             if method == "PUT" and path.endswith("/public-resource"):
-                out["fullDomain"] = None
+                # Server-normalised variant: managed name, known domain, but not a desired hostname.
+                out["fullDomain"] = "n-normalised.example.com"
             return out
         self.assertTrue(run(make([route("A", "a"), route("N", "n")], odd)))
         self.assertEqual([c for c in fake.mutations() if c[0] == "DELETE"], [])
