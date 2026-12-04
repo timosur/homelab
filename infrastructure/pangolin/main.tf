@@ -38,15 +38,12 @@ resource "hcloud_firewall" "pangolin" {
   name   = "${var.name}-fw"
   labels = local.labels
 
-  dynamic "rule" {
-    for_each = length(var.ssh_allowed_cidrs) > 0 ? [1] : []
-    content {
-      description = "SSH from admin CIDRs"
-      direction   = "in"
-      protocol    = "tcp"
-      port        = "22"
-      source_ips  = var.ssh_allowed_cidrs
-    }
+  rule {
+    description = "SSH from admin CIDRs"
+    direction   = "in"
+    protocol    = "tcp"
+    port        = "22"
+    source_ips  = var.ssh_allowed_cidrs
   }
 
   rule {
@@ -108,9 +105,9 @@ resource "hcloud_server" "pangolin" {
   })
 
   lifecycle {
-    # cloud-init only runs on first boot; editing it (or a newer image) must not
+    # cloud-init only runs on first boot; editing it (or a newer image or SSH key) must not
     # silently force a replacement. Use `terraform apply -replace=hcloud_server.pangolin`
     # deliberately (after disabling protection) to rebuild.
-    ignore_changes = [user_data, image]
+    ignore_changes = [user_data, image, ssh_keys]
   }
 }
