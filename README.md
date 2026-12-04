@@ -288,7 +288,42 @@ any UniFi management interface exposed there.
 ## Networking
 
 The home gateway handles LAN traffic. Pangolin exposes internet services through Newt;
-public routes are configured in `apps/pangolin-newt/routes.json`.
+public routes are configured in `apps/pangolin-newt/routes.json`. The reconciler also
+removes them: deleting a route from `routes.json` deletes its Pangolin resource on the next run.
+Only resources whose name starts with `Kubernetes ` are managed; others are never touched, and
+pruning is blocked if it would delete more than 3 or more than 50% of managed resources.
+
+Reconciler operations (`apps/pangolin-newt/reconcile.py`):
+
+- `--dry-run` or `PANGOLIN_DRY_RUN=1` logs intended creates, updates and deletes and calls no
+  mutating endpoint.
+- `PRUNE_MAX_DELETES` (default 3) and `PRUNE_MAX_SHARE` (default 0.5) cap pruning. Pruning is also
+  skipped when `routes.json` has no routes. A tripped guard, or an invalid limit, fails the Job
+  (exit 1), so it is retried (`backoffLimit: 2`) and then shows as failed until `routes.json` or
+  the limits change.
+- One-off runs with overrides. `kubectl create job --from=cronjob/...` starts a real, mutating
+  run immediately and a Job's pod template is immutable, so render the Job first, inject the env,
+  then create it:
+
+  ```sh
+  # dry run: logs intended changes, mutates nothing
+  kubectl -n newt create job pangolin-dry-run --from=cronjob/pangolin-routes --dry-run=client -o json \
+    | jq '.spec.template.spec.containers[0].env += [{"name":"PANGOLIN_DRY_RUN","value":"1"}]' \
+    | kubectl create -f -
+  kubectl -n newt logs job/pangolin-dry-run
+  kubectl -n newt delete job pangolin-dry-run
+  ```
+
+  Intentional bulk removal: run the dry run above first, then repeat with the limits raised and
+  without `PANGOLIN_DRY_RUN`, and delete the Job afterwards:
+
+  ```sh
+  kubectl -n newt create job pangolin-bulk-prune --from=cronjob/pangolin-routes --dry-run=client -o json \
+    | jq '.spec.template.spec.containers[0].env += [{"name":"PRUNE_MAX_DELETES","value":"10"},{"name":"PRUNE_MAX_SHARE","value":"1"}]' \
+    | kubectl create -f -
+  ```
+- The reconciler owns all targets of the resources it manages. A target on the configured site is
+  updated in place; if there is none, a new one is created. Other targets are deleted afterwards.
 
 | Exposure | IP | Protocol | Domain | Purpose |
 |---|---|---|---|---|
