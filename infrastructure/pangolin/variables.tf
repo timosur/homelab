@@ -49,6 +49,16 @@ variable "ssh_allowed_cidrs" {
     ])
     error_message = "Every entry must be a valid CIDR with a prefix of at least /8 (IPv4) or /32 (IPv6)."
   }
+
+  # Terraform normalises IPv4-mapped IPv6 (::ffff:0:0/96) to a dotted IPv4 address, which would
+  # sidestep the /8 minimum. Only native IPv4 and IPv6 CIDRs are accepted.
+  validation {
+    condition = alltrue([
+      for c in var.ssh_allowed_cidrs :
+      !can(cidrhost(c, 0)) || !strcontains(c, ":") || strcontains(cidrhost(c, 0), ":")
+    ])
+    error_message = "IPv4-mapped IPv6 CIDRs (::ffff:0:0/96) are not accepted; use a native IPv4 or IPv6 CIDR."
+  }
 }
 
 variable "backups_enabled" {
