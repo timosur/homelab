@@ -19,7 +19,7 @@ variable "server_type" {
 variable "image" {
   description = "OS image for the server."
   type        = string
-  default     = "debian-12"
+  default     = "debian-13"
 }
 
 variable "admin_user" {
@@ -34,7 +34,7 @@ variable "ssh_public_key" {
 }
 
 variable "ssh_allowed_cidrs" {
-  description = "CIDRs allowed to reach SSH (22/tcp). No default on purpose; world-open ranges are rejected."
+  description = "CIDRs allowed to reach SSH (22/tcp). No default on purpose; overly broad ranges are rejected."
   type        = list(string)
 
   validation {
@@ -43,13 +43,11 @@ variable "ssh_allowed_cidrs" {
   }
 
   validation {
-    condition     = alltrue([for c in var.ssh_allowed_cidrs : !contains(["0.0.0.0/0", "::/0"], c)])
-    error_message = "SSH must not be open to the whole internet (0.0.0.0/0 or ::/0)."
-  }
-
-  validation {
-    condition     = alltrue([for c in var.ssh_allowed_cidrs : can(cidrhost(c, 0))])
-    error_message = "Every entry must be a valid CIDR."
+    condition = alltrue([
+      for c in var.ssh_allowed_cidrs :
+      can(cidrhost(c, 0)) && can(regex("/[0-9]+$", c)) && tonumber(reverse(split("/", c))[0]) >= (strcontains(c, ":") ? 32 : 8)
+    ])
+    error_message = "Every entry must be a valid CIDR with a prefix of at least /8 (IPv4) or /32 (IPv6)."
   }
 }
 
