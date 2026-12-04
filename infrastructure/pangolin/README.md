@@ -49,6 +49,21 @@ az role assignment create --assignee "$(az ad signed-in-user show --query id -o 
 
 Then copy `backend.hcl.example` to `backend.hcl` (git-ignored) and fill in the names.
 
+## Before the first apply: check stock, image and location
+
+Hetzner lists `cx23` as limited availability and it can be sold out in a location. Check before applying:
+
+```bash
+hcloud server-type list            # is cx23 offered, and where?
+hcloud location list
+hcloud image list --type system    # confirm the image name, e.g. debian-13
+```
+
+or use the Hetzner console. If `cx23` is unavailable in `nbg1`, set `location = "fsn1"` or
+`server_type = "cpx22"` in `terraform.tfvars`. Verify the `image` name (default `debian-13`) with
+`hcloud image list`. **Choose the location before the first apply**: the primary IPs are bound to it,
+and changing it later means new addresses (and DNS changes).
+
 ## Usage
 
 ```bash
@@ -77,6 +92,14 @@ Outputs: `server_id`, `ipv4_address`, `ipv6_address`, `ipv6_network`.
   does not replace the server. The key is only used at creation; rotate it on the host (later via Ansible).
   To rebuild deliberately: `terraform apply -replace=hcloud_server.pangolin` (with protection disabled).
 - Backups (`backups_enabled`, default on) cost 20% of the server price.
+
+## Admin account
+
+Cloud-init creates one admin user (`admin_user`) with passwordless `sudo` and membership of the `docker`
+group. Both are deliberate: the account has no password (locked), so `sudo` cannot be password-gated, and
+the Ansible follow-up needs unattended privileged access. Note that the `docker` group is equivalent to root.
+This is acceptable because SSH is key-only, restricted to this single user (`AllowUsers`, no root login), and
+the firewall only admits SSH from `ssh_allowed_cidrs`.
 
 ## DNS
 
