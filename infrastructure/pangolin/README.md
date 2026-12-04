@@ -5,7 +5,8 @@ This stack only creates the infrastructure: server, stable primary IPv4/IPv6, fi
 a minimal cloud-init (admin user, SSH hardening, unattended security upgrades, Docker Engine +
 compose plugin). Pangolin itself is installed later by an Ansible role.
 
-Applying is manual; CI only runs `fmt`, `validate` and `tflint`.
+Applying is manual. Once the owner adds `.github/workflows/terraform-pangolin.yaml` (not part of this PR),
+CI runs only `fmt`, `validate` and `tflint`; it never plans or applies.
 
 ## Firewall
 
@@ -35,9 +36,12 @@ az storage account create -n "$SA" -g "$RG" -l "$LOCATION" \
   --allow-blob-public-access false --allow-shared-key-access false
 az storage account blob-service-properties update --account-name "$SA" -g "$RG" \
   --enable-versioning true
-az storage container create -n "$CONTAINER" --account-name "$SA" --auth-mode login
+# Container via the management plane: needs no data-plane role
+az storage container-rm create --storage-account "$SA" -g "$RG" -n "$CONTAINER"
 
-# Grant yourself (the person applying) data-plane access; repeat for any other principal
+# Data-plane access for state reads/writes (the backend uses Azure AD auth).
+# Grant it to the person applying; repeat for any other principal (e.g. a CI service
+# principal, should one ever run plan/apply). RBAC can take 1-5 minutes to propagate.
 SCOPE=$(az storage account show -n "$SA" -g "$RG" --query id -o tsv)
 az role assignment create --assignee "$(az ad signed-in-user show --query id -o tsv)" \
   --role "Storage Blob Data Contributor" --scope "$SCOPE"
@@ -69,7 +73,8 @@ Outputs: `server_id`, `ipv4_address`, `ipv6_address`, `ipv6_network`.
 - Server and primary IPs have delete protection (server also rebuild protection) when
   `protection_enabled = true` (default). To destroy or rebuild, set it to `false`, apply, then proceed.
 - Primary IPs have `auto_delete = false`, so replacing the server keeps both addresses.
-- `user_data` and `image` are in `ignore_changes`: editing cloud-init does not replace the server.
+- `user_data`, `image` and `ssh_keys` are in `ignore_changes`: editing cloud-init or rotating `ssh_public_key`
+  does not replace the server. The key is only used at creation; rotate it on the host (later via Ansible).
   To rebuild deliberately: `terraform apply -replace=hcloud_server.pangolin` (with protection disabled).
 - Backups (`backups_enabled`, default on) cost 20% of the server price.
 
