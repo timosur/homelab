@@ -7,3 +7,10 @@ crash.*.log
 *.tfvars.json
 !terraform.tfvars.example
 backend.hcl
+*.tfplan
+tfplan
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraform.tfstate.lock.info
