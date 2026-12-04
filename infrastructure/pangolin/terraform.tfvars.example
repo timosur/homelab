@@ -1,10 +1,10 @@
 # Copy to terraform.tfvars (git-ignored). Never put HCLOUD_TOKEN here.
 ssh_public_key    = "ssh-ed25519 AAAA... you@example"
-ssh_allowed_cidrs = ["203.0.113.10/32"] # your admin IP(s); 0.0.0.0/0 is rejected
+ssh_allowed_cidrs = ["203.0.113.10/32"] # your admin IP(s); prefixes shorter than /8 (IPv4) or /32 (IPv6) are rejected
 
 # Optional overrides (defaults shown)
 # location         = "nbg1"
 # server_type      = "cx23"
-# image            = "debian-12"
+# image            = "debian-13"
 # backups_enabled  = true
 # protection_enabled = true
