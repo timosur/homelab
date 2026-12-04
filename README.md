@@ -16,6 +16,7 @@ My HomeLab running on a local K3s cluster with GitOps workflow.
 - **Observability and Security**: Monitoring stack, Hubble, Tetragon, Trivy Operator, Kured for node reboots
 - **Databases**: CloudNativePG, with Crossplane-provisioned per-app databases
 - **AI / Agents**: AgentGateway, Dark Factory sandboxes (Kata) with a wake-on-LAN proxy
+- **Cloud**: Terraform-managed Hetzner VM for the self-hosted Pangolin server (`infrastructure/pangolin/`)
 - **Dependency Updates**: Renovate Bot for automated image and chart updates
 
 ## Repository Structure
@@ -107,6 +108,7 @@ homelab/
 │   ├── adr/                   # Architecture decision records
 │   ├── plans/                 # Plans
 │   └── specs/                 # Design specs
+├── infrastructure/             # Terraform (Hetzner VM for self-hosted Pangolin)
 ├── images/                     # Container images (dark-factory-project, coder-workspace)
 ├── openspec/                   # OpenSpec specs and change records
 ├── product/                    # Product glossary (GLOSSARY.md)
