@@ -19,7 +19,7 @@ spec:
         kubernetes.io/hostname: homelab-amd
       containers:
         - name: obscura
-          image: h4ckf0r0day/obscura:0.2.6@sha256:76522dd288b0c0186b360fd6e6133ef55908e1fc3b9c4b7ad6240bf8682d998c
+          image: h4ckf0r0day/obscura:0.2.8@sha256:526f593d77f74654635a7eb7213e48a62280f7bc44410a605a3178ec9ad34ae6
           args:
             - mcp
             - --http
