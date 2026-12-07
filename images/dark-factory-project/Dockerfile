@@ -2,7 +2,7 @@
 
 # The released base supplies the non-root dev user (UID/GID 1000), Git, and
 # the /workspace working directory used by Dark Factory projects.
-FROM node:24-trixie-slim@sha256:4d00acb4bcc42c454c4eb801526f7ad7f772ea3bd4fd168c5cc2e384abcbb9d4 AS node
+FROM node:24-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS node
 FROM ghcr.io/astral-sh/uv:0.9.25@sha256:13e233d08517abdafac4ead26c16d881cd77504a2c40c38c905cf3a0d70131a6 AS uv
 
 FROM ghcr.io/prskr/dark-factory/claude-project@sha256:b08136c52ebf2f17d4c10edc45d9ba363fb4faae2c60c5e0cff6d09fe7c25a6a
