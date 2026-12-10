@@ -4,16 +4,16 @@ publicUrl: https://factory.home.timosur.com
 
 image:
   controlPlane:
-    digest: sha256:7c0371883837bc9b361e21027447d8a66d94d466354fd12e2fb9f9d839f1bae4
+    digest: sha256:796ed02dd3e837fdf598e0bf63df5bbc9cd4363ba2349e075e7bdf2884cfa982
   runtime:
-    digest: sha256:45f887eb32d23006f648e7ea06640a7bcfd8499930382b24913588988330521d
+    digest: sha256:f05ad3a905e2a91d5228c546b703bb371f38dbacf3e7f913b9a8297aa4beb979
   harness:
     claudeCode:
-      digest: sha256:4492fd69410c4ed29ef71888ed2636bb99ea167d132f17e7ab640030c05feb02
+      digest: sha256:f24559074359f6b244da367b1d1b38d6b6adfd8688a566ad7fcdf10e9d07264a
     opencode:
-      digest: sha256:81db01530f495c527bcf1f690a87636680ddf469a81e600c78bbfd27a6657cee
+      digest: sha256:bb1eac7c7e1e8780c878ca2a3560a0a5f5add38b13e52dcf98d6991eaf045644
   testProject:
-    digest: sha256:f2643b39bac2134c75ba15bd97c60d63a257b8d67fb964171b03a11f1cecebdb
+    digest: sha256:e2bb00a75a7d11e21c645028727ec2b01acb7f7b15a1eda22770c665c0919f95
 
 database:
   host: central-postgres-rw.postgres.svc.cluster.local
@@ -88,7 +88,7 @@ plugins:
   forgejo: null
   github:
     image:
-      digest: sha256:cc1ec1c4584a765c1380bf6bcdaba9bfe474470d6b3e6f3d3b11069c0acbd01f
+      digest: sha256:e42b73ef78fb0d8effed177137efd8be4fb7f992d59b3316c0e2e80bfc8c897f
 
 controlPlane:
   resources:

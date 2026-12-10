@@ -124,16 +124,24 @@ suspend can require manual recovery; do not assume an SSH disconnect means suspe
 6. Sync `dark-factory-prerequisites`. Wait until its AppDBClaim, PostgreSQL runtime Role,
    ExternalSecrets, and generated owner/runtime connection Secrets are ready. The owner and app
    roles must be distinct; neither should have `CREATEROLE`. Verify database backup and restore.
-7. Pin image digests in `apps/dark-factory/values.yaml` to upstream release `v2026.11.9`, source
-   commit `d9a8d672f7f91df161b4692f7e5d3a03a564b7ad` (upgraded from `v2026.11.8` /
-   `3089ad9e2d4eba98f2421a978bf814acfabf05e4`). ArgoCD renders the chart from Git, where
-   `appVersion` is `0.0.0`, so every first-party image, both harness images (Claude Code `0.112.0`,
-   OpenCode `2.4.2`) and the GitHub plugin are pinned by digest; the harness digests match those
-   pinned by the published `2026.11.9` OCI chart. The image registry does not provide an
-   independent source attestation. Both amd64 and arm64 are present. `v2026.11.9` has no
-   breaking value changes; the control-plane Role now always grants `create` and `update` on
-   Secrets for per-persona SSH commit-signing keys (`df-persona-key-<id>`). It adds 3 SQL
-   migrations (through `20261128000001`: persona identity, question kinds, MCP servers).
+7. Pin image digests in `apps/dark-factory/values.yaml` to upstream release `v2026.12.2`, source
+   commit `8ac1f3220c4afe3edde1480b15de02433635b54b` (upgraded from `v2026.11.9` /
+   `d9a8d672f7f91df161b4692f7e5d3a03a564b7ad`). ArgoCD renders the chart from Git, where
+   `appVersion` is `0.0.0`, so every first-party image, both harness images (Claude Code `0.115.1`,
+   OpenCode `2.4.6`) and the GitHub plugin are pinned by digest; the harness digests match those
+   pinned by the published `2026.12.2` OCI chart. The image registry does not provide an
+   independent source attestation. Both amd64 and arm64 are present. `v2026.11.9` → `v2026.12.2`
+   has no breaking value changes; new values `dataKey.*` (OAuth grant encryption, data key
+   `df-db-key-<id>` generated in the Kubernetes store) and `secretStore.*` keep their defaults.
+   The control-plane Role now also grants `delete` on Secrets, credential values are cached for
+   30 s (`secretStore.cacheTtlSeconds`), and `terminationGracePeriodSeconds` is 40 s. Newly
+   generated Secrets carry `app.kubernetes.io/managed-by=dark-factory` instead of
+   `dark-factory.io/persona-key` / `app.kubernetes.io/component=webhook-secret`. Back up the
+   `df-db-key-*` Secrets together with the database. It adds 6 SQL migrations (through
+   `20261207000001`: secret refs, credential kinds, OAuth grants, MCP OAuth); rollback requires
+   the pre-upgrade database backup. `v2026.11.9` granted the control-plane Role `create` and
+   `update` on Secrets for per-persona SSH commit-signing keys (`df-persona-key-<id>`) and added
+   3 SQL migrations (through `20261128000001`).
    `v2026.11.8` moved `sandboxNamespace.runtimeClassName` to
    `sandbox.runtimeClassName`, and the chart no longer renders the sandbox `LimitRange`; the
    previous defaults (requests 250m / 1Gi, limits 2 CPU / 4Gi) are now set explicitly on every
