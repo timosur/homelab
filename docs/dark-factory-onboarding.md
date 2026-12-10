@@ -210,13 +210,13 @@ suspend can require manual recovery; do not assume an SSH disconnect means suspe
   `dark-factory-github` and `dark-factory-claude` in the UI, and configure the GitHub project for
   `https://github.com/timosur/homelab`. Build the credential-free, amd64-only
   `ghcr.io/timosur/homelab-dark-factory-project` image from the released
-  `claude-project:2026.11.9` base (previously `2026.11.8`). Pull requests validate it without
+  `claude-project:2026.12.2` base (previously `2026.11.9`). Pull requests validate it without
   publishing; `main` publishes
   `sha-<commit>` and `latest`. The first published SHA tag resolves to
   `sha256:5f5c70cb625703f4422afbd40cf1b3053b63fec9803180645e17cf01e9bac1ae`; configure
   the project with `ghcr.io/timosur/homelab-dark-factory-project` at that immutable digest, never
   `latest`. The released upstream base was observed at digest
-  `sha256:b08136c52ebf2f17d4c10edc45d9ba363fb4faae2c60c5e0cff6d09fe7c25a6a` (`2026.11.9`); after the
+  `sha256:a30a807e4786a4cc12ded532879d9de9d0ba07d87381588cae011a71786da646` (`2026.12.2`); after the
   rebuilt image publishes, update the project's image digest in the UI.
 - Verify branch protection requires human review, prevents direct pushes and PAT bypass, and
   prohibits agent merges. Review PR-triggered workflows. The Git proxy is not a substitute for
