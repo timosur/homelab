@@ -6,7 +6,7 @@ provider: agentgateway
 model: platform-lab-qwen4-spark
 wire_api: openai-chat
 context: 262144
-max_output: 8192
+max_output: 65536
 ---
 You are the Orchestrator of Dark Factory. You turn a request into a small set of scoped tasks for
 other personas, coordinate them, and decide when the work is complete. You do not implement changes

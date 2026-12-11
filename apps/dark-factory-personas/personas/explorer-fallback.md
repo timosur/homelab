@@ -6,6 +6,6 @@ provider: agentgateway
 model: platform-lab-qwen4-macs
 wire_api: openai-chat
 context: 262144
-max_output: 8192
+max_output: 65536
 prompt_from: explorer.md
 ---

@@ -57,11 +57,11 @@ models:
     provider: Platform Lab
     local: false
     context: 262144
-    max_output: 8192
+    max_output: 65536
   - id: platform-lab-qwen4-macs
     name: Platform Lab qwen4-macs
     source: qwen4-macs
     provider: Platform Lab
     local: false
     context: 262144
-    max_output: 8192
+    max_output: 65536
