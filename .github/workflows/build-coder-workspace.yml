@@ -47,9 +47,10 @@ jobs:
             test "$(id -u)" = 1000
             test "$(id -g)" = 1000
             test "$(sudo -n id -u)" = 0
-            command -v apt-get ssh sshd git python3 uv node npm openspec pi kubectl helm ansible chezmoi
+            command -v apt-get ssh sshd git python3 uv node npm openspec pi claude kubectl helm ansible chezmoi
             openspec --version
             pi --version
+            claude --version
             kubectl kustomize --help >/dev/null
             test ! -e "$HOME/.ssh"
             test ! -e "$HOME/.gitconfig"

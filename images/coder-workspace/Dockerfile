@@ -45,12 +45,16 @@ RUN apt-get update \
     && tar --extract --gzip --file /tmp/chezmoi.tar.gz --directory /usr/local/bin chezmoi \
     && rm /tmp/chezmoi.tar.gz \
     && npm install --global @fission-ai/openspec@1.16.0 @earendil-works/pi-coding-agent@1.9.1 \
+        @anthropic-ai/claude-code@2.1.341 \
     && npm cache clean --force \
     && groupadd --gid 1000 coder \
     && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash coder \
     && echo 'coder ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/coder \
     && chmod 0440 /etc/sudoers.d/coder \
     && install --directory --owner=coder --group=coder --mode=0755 /workspace /run/sshd
+
+# Claude Code is pinned above; it cannot update the root-owned global install.
+ENV DISABLE_AUTOUPDATER=1
 
 USER coder
 WORKDIR /home/coder
