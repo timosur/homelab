@@ -77,6 +77,7 @@ homelab/
 │   ├── givgroov/              # Music sharing app
 │   ├── home-assistant/        # Home automation
 │   ├── house-builder/         # House builder app
+│   ├── kaneo/                 # Kaneo project management (LAN only)
 │   ├── kured/                 # Node reboot daemon
 │   ├── mealie/                # Recipe management
 │   ├── monitoring/            # Monitoring and alerting
@@ -276,6 +277,7 @@ any UniFi management interface exposed there.
 | **grafana** | Dashboards (monitoring) | `grafana.home.timosur.com` |
 | **home-assistant** | Home automation | `ha.home.timosur.com` |
 | **house-builder** | House builder app | `house.home.timosur.com` |
+| **kaneo** | Project management (LAN only) | `kaneo.home.timosur.com` |
 | **mealie** | Recipe management and meal planning | `mealie.timosur.com` |
 | **open-webui** | Modern interface for LLMs | `ai.timosur.com` |
 | **paperless** | Document management system | `docs.timosur.com` |

@@ -13,6 +13,7 @@ resources:
   - grafana.yaml
   - house-builder.yaml
   - home-assistant.yaml
+  - kaneo.yaml
   - penpot.yaml
   - pi-hole.yaml
   - vaultwarden.yaml

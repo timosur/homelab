@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kaneo-config
+  namespace: kaneo
+data:
+  KANEO_CLIENT_URL: https://kaneo.home.timosur.com
+  TZ: Europe/Berlin
+  DISABLE_GUEST_ACCESS: "true"
+  # Registration is closed from the start. Kaneo v2.50.0 still lets the very first
+  # non-guest user sign up (and become instance admin) while no user exists:
+  # apps/api/src/utils/registration-policy.ts (assertUserRegistrationAllowed).
+  DISABLE_REGISTRATION: "true"

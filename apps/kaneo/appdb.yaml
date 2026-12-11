@@ -1,0 +1,11 @@
+apiVersion: k8s.homelab.timosur.com/v1
+kind: AppDBClaim
+metadata:
+  name: kaneo-db
+  namespace: kaneo
+spec:
+  appName: kaneo
+  databaseName: kaneo
+  roleName: kaneo
+  compositionRef:
+    name: appdb-central-postgres

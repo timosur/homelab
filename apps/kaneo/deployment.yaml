@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kaneo
+  namespace: kaneo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kaneo
+  template:
+    metadata:
+      labels:
+        app: kaneo
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        # GID 0 matches the image (USER 1001:0); /var/lib/kaneo is appuser:root, setgid 2775
+        runAsGroup: 0
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kaneo
+          image: ghcr.io/usekaneo/kaneo:2.50.0@sha256:03ad082e33945b9c091266af60c7c88865cb2fab37ff33d91cbbcab626b0094d
+          ports:
+            - containerPort: 5173
+          envFrom:
+            - configMapRef:
+                name: kaneo-config
+            - secretRef:
+                name: kaneo-secrets
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: kaneo-db-connection
+                  key: uri
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              memory: 256Mi
+              cpu: 100m
+            limits:
+              memory: 1Gi
+              cpu: "1"
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 5173
+            periodSeconds: 10
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: 5173
+            periodSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 5173
+            periodSeconds: 30
