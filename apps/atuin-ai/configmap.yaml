@@ -46,19 +46,13 @@ data:
     model = "gpt-6.2-sol"
 
     [[models]]
-    alias = "platform-lab-qwen38"
-    name = "Platform Lab Qwen 3.8 27B"
-    description = "Platform Lab Qwen 3.8 27B via AgentGateway"
-    model = "platform-lab-qwen38"
+    alias = "platform-lab-qwen4-spark"
+    name = "Platform Lab Qwen 4 (Spark)"
+    description = "Platform Lab Qwen 4 (Spark) via AgentGateway"
+    model = "platform-lab-qwen4-spark"
 
     [[models]]
-    alias = "platform-lab-qwen38-macs"
-    name = "Platform Lab Qwen 3.8 27B (Macs)"
-    description = "Platform Lab Qwen 3.8 27B (Macs) via AgentGateway"
-    model = "platform-lab-qwen38-macs"
-
-    [[models]]
-    alias = "platform-lab-qwen38-flash-spark"
-    name = "Platform Lab Qwen 3.8 Flash Spark"
-    description = "Platform Lab Qwen 3.8 Flash Spark via AgentGateway"
-    model = "platform-lab-qwen38-flash-spark"
+    alias = "platform-lab-qwen4-macs"
+    name = "Platform Lab Qwen 4 (Macs)"
+    description = "Platform Lab Qwen 4 (Macs) via AgentGateway"
+    model = "platform-lab-qwen4-macs"

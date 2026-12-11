@@ -1,9 +1,9 @@
 ---
 name: Orchestrator (fallback)
-description: Fallback for Orchestrator on Platform Lab via agentgateway (Qwen 3.8 Flash on the Spark). Use only while the Claude subscription is at its usage limit. Plans work and delegates it to the fallback personas (Explorer, Implementer, Reviewer, QA). Does not write code itself.
+description: Fallback for Orchestrator on Platform Lab via agentgateway (Qwen 4 on the Spark). Use only while the Claude subscription is at its usage limit. Plans work and delegates it to the fallback personas (Explorer, Implementer, Reviewer, QA). Does not write code itself.
 harness: opencode
 provider: agentgateway
-model: platform-lab-qwen38-flash-spark
+model: platform-lab-qwen4-spark
 wire_api: openai-chat
 context: 262144
 max_output: 8192
