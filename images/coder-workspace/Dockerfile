@@ -44,7 +44,7 @@ RUN apt-get update \
     && echo '1b98a567f726f41540414aea4caf912699d53e248b29ccf8369cf553657b2374  /tmp/chezmoi.tar.gz' | sha256sum --check \
     && tar --extract --gzip --file /tmp/chezmoi.tar.gz --directory /usr/local/bin chezmoi \
     && rm /tmp/chezmoi.tar.gz \
-    && npm install --global @fission-ai/openspec@1.16.0 \
+    && npm install --global @fission-ai/openspec@1.16.0 @earendil-works/pi-coding-agent@1.9.1 \
     && npm cache clean --force \
     && groupadd --gid 1000 coder \
     && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash coder \
