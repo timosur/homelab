@@ -51,23 +51,16 @@ models:
     name: GPT-6.2 Sol
     provider: OpenAI
     local: false
-  - id: platform-lab-qwen38
-    name: Platform Lab qwen38
-    source: qwen38
+  - id: platform-lab-qwen4-spark
+    name: Platform Lab qwen4-spark
+    source: qwen4-spark
     provider: Platform Lab
     local: false
     context: 262144
     max_output: 8192
-  - id: platform-lab-qwen38-macs
-    name: Platform Lab qwen38-macs
-    source: qwen38-macs
-    provider: Platform Lab
-    local: false
-    context: 262144
-    max_output: 8192
-  - id: platform-lab-qwen38-flash-spark
-    name: Platform Lab qwen38-flash-spark
-    source: qwen38-flash-spark
+  - id: platform-lab-qwen4-macs
+    name: Platform Lab qwen4-macs
+    source: qwen4-macs
     provider: Platform Lab
     local: false
     context: 262144

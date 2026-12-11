@@ -25,6 +25,5 @@ resources:
   - models/gpt-6.2-sol.yaml
   - models/platform-lab/ca.yaml
   - models/platform-lab/secret.yaml
-  - models/platform-lab/qwen38.yaml
-  - models/platform-lab/qwen38-macs.yaml
-  - models/platform-lab/qwen38-flash-spark.yaml
+  - models/platform-lab/qwen4-macs.yaml
+  - models/platform-lab/qwen4-spark.yaml
