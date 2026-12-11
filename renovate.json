@@ -71,6 +71,14 @@
       "automergeType": "branch"
     },
     {
+      "description": "Terraform providers and modules: never auto-merge, always review",
+      "matchManagers": [
+        "terraform"
+      ],
+      "automerge": false,
+      "automergeType": "pr"
+    },
+    {
       "description": "Pin digest for custom images",
       "pinDigests": true,
       "automerge": false,
