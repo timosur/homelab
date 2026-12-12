@@ -1,0 +1,12 @@
+---
+# Run on homelab-amd: ansible-playbook -i inventory.yml playbooks/power-off.yml
+
+# See roles/power-off/tasks/main.yml for the order and manual steps.
+- name: Power off the homelab
+  hosts: homelab-amd
+  gather_facts: false
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+
+  roles:
+    - power-off
