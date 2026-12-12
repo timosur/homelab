@@ -35,7 +35,9 @@ homelab/
 │   │   ├── home-mount.yml
 │   │   ├── k3s-cluster.yml
 │   │   ├── k3s-update.yml
-│   │   └── node-hardening.yml
+│   │   ├── node-hardening.yml
+│   │   ├── power-off.yml       # Clean shutdown of the whole lab
+│   │   └── power-on.yml        # Preflight + guided start-up order
 │   └── roles/
 │       ├── amd-gpu/
 │       ├── amdgpu-runtime-pm/
@@ -54,6 +56,8 @@ homelab/
 │       ├── k3s-update/
 │       ├── k3s-worker/
 │       ├── node-hardening/
+│       ├── power-off/
+│       ├── power-on/
 │       └── wakeonlan/
 ├── apps/                       # Application definitions and ArgoCD apps
 │   ├── _argocd/               # ArgoCD Application manifests

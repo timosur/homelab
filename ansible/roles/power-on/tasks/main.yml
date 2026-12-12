@@ -1,0 +1,95 @@
+---
+# Run on the control plane after you powered on the Synology and then this host.
+# Steps that need you start with "ACTION:" and wait until the machine shows up.
+
+- name: Preflight - Synology is reachable (SMB and iSCSI)
+  ansible.builtin.wait_for:
+    host: "{{ power_nas_host }}"
+    port: "{{ item }}"
+    timeout: 10
+  loop: "{{ power_nas_ports }}"
+  register: power_nas
+  ignore_errors: true
+
+- name: Preflight - stop if the Synology is not up
+  ansible.builtin.fail:
+    msg: >-
+      Synology {{ power_nas_host }} is not reachable on {{ power_nas_ports | join('/') }}.
+      Power it on, wait until DSM is fully up, then run this playbook again.
+  when: power_nas is failed
+
+- name: Preflight - k3s API answers
+  ansible.builtin.command: kubectl get --raw=/readyz
+  register: power_api
+  until: power_api.rc == 0
+  retries: 30
+  delay: 10
+  changed_when: false
+
+- name: Preflight - this node is Ready
+  ansible.builtin.command: kubectl wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=300s
+  changed_when: false
+
+- name: "ACTION: power on {{ power_always_on_workers | join(' and ') }} now - waiting for SSH"
+  ansible.builtin.wait_for:
+    host: "{{ hostvars[item].ansible_host }}"
+    port: 22
+    timeout: "{{ power_boot_timeout }}"
+  loop: "{{ power_always_on_workers }}"
+
+- name: Wait for workers to be Ready
+  ansible.builtin.command: kubectl wait --for=condition=Ready node/{{ item }} --timeout=600s
+  loop: "{{ power_always_on_workers }}"
+  changed_when: false
+
+- name: Find hibernated CNPG clusters
+  ansible.builtin.shell: |
+    set -o pipefail
+    kubectl get clusters.postgresql.cnpg.io -A -o json | jq -c '[.items[]
+      | select(.metadata.annotations["cnpg.io/hibernation"] == "on")
+      | {namespace: .metadata.namespace, cluster: .metadata.name}]'
+  args:
+    executable: /bin/bash
+  register: power_cnpg_raw
+  changed_when: false
+
+- name: Wake CNPG clusters
+  ansible.builtin.command: >-
+    kubectl annotate cluster {{ item.cluster }} -n {{ item.namespace }}
+    cnpg.io/hibernation=off --overwrite
+  loop: "{{ power_cnpg_raw.stdout | from_json }}"
+  loop_control:
+    label: "{{ item.namespace }}/{{ item.cluster }}"
+  changed_when: true
+
+- name: Wait until CNPG clusters are healthy
+  ansible.builtin.command: >-
+    kubectl get cluster {{ item.cluster }} -n {{ item.namespace }} -o jsonpath={.status.phase}
+  loop: "{{ power_cnpg_raw.stdout | from_json }}"
+  loop_control:
+    label: "{{ item.namespace }}/{{ item.cluster }}"
+  register: power_cnpg_state
+  until: power_cnpg_state.stdout == "Cluster in healthy state"
+  retries: 60
+  delay: 10
+  changed_when: false
+
+- name: Give workloads time to settle
+  ansible.builtin.pause:
+    minutes: 3
+
+- name: List pods that are not running
+  ansible.builtin.shell: |
+    set -o pipefail
+    kubectl get pods -A --no-headers | awk '$4 != "Running" && $4 != "Completed"' || true
+  args:
+    executable: /bin/bash
+  register: power_bad_pods
+  changed_when: false
+
+- name: Result
+  ansible.builtin.debug:
+    msg:
+      - "Cluster is back. Desktop and GPU workers stay off; wol-proxy wakes them on demand."
+      - "{{ 'Pods not running yet (pods stuck on volume attach usually recover, or delete them):' if power_bad_pods.stdout else 'All pods are Running or Completed.' }}"
+      - "{{ power_bad_pods.stdout_lines }}"
