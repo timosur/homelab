@@ -1,7 +1,8 @@
 # Spike findings: Kata sandbox SSH reachability (task zero)
 
-Status: IN PROGRESS — desktop-only adaptation after the homelab-gpu outage below.
-Spike namespace for scratch resources: `dev-sandbox-spike` (deleted before finishing).
+Status: BLOCKED on node hardware — both target workers are down and un-wakeable
+(sections 1 and 7). Spike cannot run until the nodes are physically recovered.
+Spike namespace for scratch resources: `dev-sandbox-spike` (nothing created yet).
 
 ## 1. homelab-gpu outage (BLOCKER for GPU verification — escalate to user)
 
@@ -84,4 +85,28 @@ pointer to this file.
 
 ## 6. Results
 
-(to be filled in as 1.1/1.2 complete)
+- 1.1/1.2: **BLOCKED** — no target worker is reachable (sections 1 and 7); the
+  banner and suspend/resume tests cannot run. What is verified so far: the WoL
+  relay path worked (desktop resumed from S3 in ~30–40 s on 2026-12-12 21:44 UTC
+  via `wakeonlan` from homelab-amd), laptop→node TCP reachability, and the
+  coordinator's demand-driven wake chain (request → WoL → Ready).
+- hostPort with Kata on these nodes remains **unverified** — this is still the
+  key spike question and must be answered before the change can be considered
+  working. If hostPort fails, the design fallback is pod-IP discovery.
+
+## 7. homelab-amd-desktop outage (2026-12-13, independent of the coordinator)
+
+- Kubelet heartbeat stopped **00:04:03Z**; unreachable taints added **00:07:42Z**.
+- **No coordinator suspend request** appears in the wol-proxy logs since 23:00 UTC
+  — the node did NOT go down via the power-guard suspend path. It went down on
+  its own (crash or power loss).
+- WoL (MAC `30:9c:23:8a:30:e3`) has been unanswered for hours, including 100+
+  packets from the coordinator's demand-driven retry loop alone; ARP stays
+  `INCOMPLETE` from homelab-amd. The same WoL path resumed the node successfully
+  the previous evening, so the machine's power/NIC state changed at ~00:04 UTC.
+- Both x86 workers are now down (gpu since 09:25Z on 12-12, desktop since
+  00:04Z on 12-13) while homelab-amd and both ARM nodes stayed Ready. A shared
+  power/UPS event is plausible. **User/hardware intervention required**; no
+  further power or WoL intervention from the implementer.
+- Consequence: groups 2–4.1 proceed as committed code/manifests with all
+  node-dependent verification marked UNVERIFIED (supervisor decision on record).
