@@ -1,0 +1,70 @@
+# Persistent plain-SSH development sandbox on homelab-gpu.
+#
+# UNVERIFIED on two counts:
+#  1. The node has been unreachable since 2026-12-12 (kubelet heartbeats
+#     stopped 09:25 UTC; WoL unanswered) and the spike never ran. See
+#     openspec/changes/replace-coder-with-ssh-dev-sandboxes/spike-findings.md.
+#  2. DEVIATION FROM THE NODE-DATA-DISK DESIGN: homelab-gpu has no managed
+#     /home data disk (home_mount_device exists only for homelab-amd-desktop
+#     in ansible/inventory.yml), so the sandbox home below sits on the node's
+#     root disk. Confirm free space on the GPU node's root filesystem before
+#     enabling this sandbox, and revisit if the node gains a data disk.
+apiVersion: agents.x-k8s.io/v1beta1
+kind: Sandbox
+metadata:
+  name: dev-gpu
+  namespace: dev-sandbox
+  labels:
+    app.kubernetes.io/name: dev-sandbox
+spec:
+  failedPodPolicy: Recreate
+  operatingMode: Running
+  service: false
+  podTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dev-sandbox
+    spec:
+      runtimeClassName: kata-dark-factory
+      nodeSelector:
+        kubernetes.io/hostname: homelab-gpu
+      tolerations:
+        - key: availability
+          operator: Equal
+          value: daytime
+          effect: NoSchedule
+        - key: gpu
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+        - key: node.kubernetes.io/not-ready
+          operator: Exists
+          effect: NoSchedule
+        - key: node.kubernetes.io/unreachable
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: sshd
+          image: ghcr.io/timosur/homelab/dev-sandbox:latest
+          ports:
+            - name: ssh
+              containerPort: 22
+              hostPort: 2222
+          resources:
+            requests:
+              cpu: 250m
+              memory: 1Gi
+          volumeMounts:
+            - name: home
+              mountPath: /home/dev
+            - name: authorized-keys
+              mountPath: /etc/ssh/authorized_keys
+      volumes:
+        # DEVIATION: root-disk path, see the note in this file's header.
+        - name: home
+          hostPath:
+            path: /home/dev-sandbox/gpu
+            type: DirectoryOrCreate
+        - name: authorized-keys
+          secret:
+            secretName: dev-sandbox-authorized-keys
