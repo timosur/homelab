@@ -59,8 +59,8 @@ class SleepCoordinator:
             return
         async with self.proxy._activity_lock:
             state = await self.interlock.claim()
-            if (state["coder_starts"] or state["http_active"] or self.proxy._active_requests
-                    or self.proxy._wake_requested
+            if (state["coder_starts"] or state["http_active"] or state["ssh_active"]
+                    or self.proxy._active_requests or self.proxy._wake_requested
                     or self.proxy.idle_seconds < self.proxy.cfg.idle_timeout_minutes * 60):
                 return
             starting = state["phase"] == "idle"

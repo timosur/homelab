@@ -12,6 +12,7 @@ from .coder_admission import register as register_coder_admission
 from .coder_preflight import register as register_coder_preflight
 from .coder_trust import publish_trust
 from .proxy import NodeGroupProxy, ProxyBackend
+from .ssh import SshTargetListener
 
 log = logging.getLogger("wol-proxy")
 
@@ -170,6 +171,25 @@ async def run(config_path: str) -> None:
             hostnames,
         )
 
+    ssh_listeners: list[SshTargetListener] = []
+    if config.ssh_targets:
+        interlocked = [group for group in groups if group._coordinator is not None]
+        if len(interlocked) != 1:
+            raise ValueError("SSH targets require exactly one power-interlocked node group")
+        interlock = interlocked[0]._coordinator.interlock
+        for target_cfg in config.ssh_targets:
+            listener = SshTargetListener(target_cfg, interlock)
+            await listener.start()
+            tasks.append(asyncio.create_task(listener.idle_watcher()))
+            ssh_listeners.append(listener)
+            log.info(
+                "[%s] SSH listener on :%d -> %s:%d",
+                target_cfg.name,
+                target_cfg.listen_port,
+                target_cfg.target_host,
+                target_cfg.target_port,
+            )
+
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -181,6 +201,8 @@ async def run(config_path: str) -> None:
     log.info("Shutting down...")
     for t in tasks:
         t.cancel()
+    for listener in ssh_listeners:
+        await listener.close()
     for r in runners:
         await r.cleanup()
     log.info("WoL Proxy stopped")

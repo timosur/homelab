@@ -25,10 +25,12 @@ class Interlock:
         if not isinstance(data, dict) or not isinstance(meta, dict):
             raise InterlockError("interlock state is missing")
         epoch, owner, phase, http_active = data.get("epoch"), data.get("owner"), data.get("phase"), data.get("http_active")
+        ssh_active = data.get("ssh_active", "0")
         revision, anchor = meta.get("resourceVersion"), meta.get("uid")
         if (
             not isinstance(epoch, str) or not epoch.isascii() or not epoch.isdigit()
             or not isinstance(http_active, str) or not http_active.isascii() or not http_active.isdigit()
+            or not isinstance(ssh_active, str) or not ssh_active.isascii() or not ssh_active.isdigit()
             or not isinstance(owner, str) or phase not in ("idle", "releasing", "suspending")
             or not isinstance(revision, str) or not revision
             or not isinstance(anchor, str) or not anchor
@@ -42,12 +44,15 @@ class Interlock:
                 raise ValueError("invalid Coder reservations")
         except (TypeError, ValueError, AttributeError) as exc:
             raise InterlockError("Coder reservation state is invalid") from exc
-        return {"epoch": int(epoch), "owner": owner, "phase": phase, "http_active": int(http_active), "revision": revision, "anchor": anchor, "metadata": meta, "data": dict(data), "coder_starts": coder_starts}
+        return {"epoch": int(epoch), "owner": owner, "phase": phase, "http_active": int(http_active),
+                "ssh_active": int(ssh_active), "revision": revision, "anchor": anchor, "metadata": meta,
+                "data": dict(data), "coder_starts": coder_starts}
 
-    async def _replace(self, state, *, epoch, owner, phase, http_active=None):
+    async def _replace(self, state, *, epoch, owner, phase, http_active=None, ssh_active=None):
         data = dict(state["data"])
         data.update(epoch=str(epoch), owner=owner, phase=phase,
-                    http_active=str(state["http_active"] if http_active is None else http_active))
+                    http_active=str(state["http_active"] if http_active is None else http_active),
+                    ssh_active=str(state["ssh_active"] if ssh_active is None else ssh_active))
         await self.client._put(self.path, {
             "apiVersion": "v1", "kind": "ConfigMap",
             "metadata": state["metadata"],
@@ -60,8 +65,8 @@ class Interlock:
         state = await self.read()
         if state["phase"] == "releasing":
             raise InterlockError("gate release outcome is uncertain; operator recovery required")
-        if state["http_active"] and state["owner"] != self.owner:
-            raise InterlockError("previous proxy requests may still be active; operator recovery required")
+        if (state["http_active"] or state["ssh_active"]) and state["owner"] != self.owner:
+            raise InterlockError("previous proxy requests or SSH sessions may still be active; operator recovery required")
         if self.epoch is not None:
             if state["owner"] != self.owner or state["epoch"] != self.epoch or state["anchor"] != self.anchor:
                 self.lost = True
@@ -86,8 +91,8 @@ class Interlock:
             raise InterlockError("ownership was lost")
         if state["phase"] != expected:
             raise InterlockError(f"interlock is {state['phase']}, not {expected}")
-        if target == "suspending" and (state["http_active"] or state["coder_starts"]):
-            raise InterlockError("proxy requests or Coder starts are still active")
+        if target == "suspending" and (state["http_active"] or state["coder_starts"] or state["ssh_active"]):
+            raise InterlockError("proxy requests, Coder starts or SSH sessions are still active")
         await self._replace(state, epoch=self.epoch, owner=self.owner, phase=target)
 
     async def coder_reservation(self, workspace_id, *, reserve):
@@ -141,3 +146,31 @@ class Interlock:
         if state["phase"] == "suspending" or state["http_active"] + amount < 0:
             raise InterlockError("HTTP activity cannot change in the current state")
         await self._replace(state, epoch=self.epoch, owner=self.owner, phase=state["phase"], http_active=state["http_active"] + amount)
+
+    async def ssh_acquire(self):
+        """Count an active SSH session, fencing a suspend request still in transit."""
+        if self.epoch is None:
+            await self.claim()
+        state = await self.read()
+        if state["owner"] != self.owner or state["epoch"] != self.epoch or state["anchor"] != self.anchor:
+            self.lost = True
+            raise InterlockError("ownership was lost")
+        if state["phase"] == "releasing":
+            raise InterlockError("gate release outcome is uncertain; operator recovery required")
+        if state["phase"] == "suspending":
+            # The connecting client must win over a suspend request in transit.
+            await self.retire_suspend_epoch()
+            state = await self.read()
+        await self._replace(state, epoch=self.epoch, owner=self.owner, phase=state["phase"],
+                            ssh_active=state["ssh_active"] + 1)
+
+    async def ssh_release(self):
+        """Drop one SSH session claim; cleanup is allowed in every phase."""
+        state = await self.read()
+        if self.epoch is None or state["owner"] != self.owner or state["epoch"] != self.epoch or state["anchor"] != self.anchor:
+            self.lost = True
+            raise InterlockError("ownership was lost")
+        if state["ssh_active"] == 0:
+            raise InterlockError("no SSH activity to release")
+        await self._replace(state, epoch=self.epoch, owner=self.owner, phase=state["phase"],
+                            ssh_active=state["ssh_active"] - 1)

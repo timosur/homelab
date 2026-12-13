@@ -112,6 +112,15 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.data["phase"], "idle")
         self.assertEqual(self.power.call.await_count, 1)
 
+    async def test_active_ssh_session_prevents_sleep(self):
+        await self.ready()
+        self.proxy.idle_seconds = 301
+        await self.interlock.ssh_acquire()
+        with self.assertRaises(InterlockError):
+            await self.coordinator.tick()
+        self.assertEqual(self.client.data["phase"], "idle")
+        self.assertEqual(self.power.call.await_count, 1)
+
     async def test_coder_and_other_workloads_independently_block_sleep(self):
         with patch.dict(os.environ, {"KUBERNETES_SERVICE_HOST": "kubernetes"}):
             monitor = SandboxMonitor("sandboxes", "factory", "desktop", "coder")
