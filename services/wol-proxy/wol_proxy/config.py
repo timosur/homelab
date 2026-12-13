@@ -107,15 +107,46 @@ class NodeGroupConfig:
 
 
 @dataclass
+class SshTargetConfig:
+    """Raw TCP SSH entry point that wakes a sandbox node on connect."""
+    name: str
+    listen_port: int
+    target_host: str  # Node IP exposing the sandbox SSH hostPort
+    target_port: int  # hostPort on that node
+    wol_mac: str
+    wol_host: str
+    wol_broadcast: str = "192.168.2.255"
+    wake_timeout_seconds: int = 300
+    idle_timeout_minutes: int = 30
+    ssh_user: str = ""
+    ssh_key_path: str = "/secrets/ssh-key"
+
+
+@dataclass
 class Config:
     backends: list[BackendConfig] = field(default_factory=list)
     node_groups: list[NodeGroupConfig] = field(default_factory=list)
+    ssh_targets: list[SshTargetConfig] = field(default_factory=list)
 
 
 def optional_boolean(config: dict, name: str) -> bool:
     value = config.get(name, False)
     if type(value) is not bool:
         raise ValueError(f"{name} must be a boolean")
+    return value
+
+
+def ssh_port(entry: dict, field: str, target: str) -> int:
+    value = entry.get(field)
+    if type(value) is not int or not 1 <= value <= 65535:
+        raise ValueError(f"SSH target {target} {field} must be a port number")
+    return value
+
+
+def ssh_positive_int(entry: dict, field: str, default: int, target: str) -> int:
+    value = entry.get(field, default)
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"SSH target {target} {field} must be a positive integer")
     return value
 
 
@@ -201,4 +232,48 @@ def load_config(path: str) -> Config:
             )
         )
 
-    return Config(backends=backends, node_groups=node_groups)
+    taken_listen_ports = {backend.listen_port for backend in backends}
+    taken_listen_ports.update(group.listen_port for group in node_groups)
+    ssh_targets = []
+    seen_names: set[str] = set()
+    seen_macs: set[str] = set()
+    seen_hosts: set[str] = set()
+    for entry in raw.get("sshTargets", []):
+        if not isinstance(entry, dict):
+            raise ValueError("SSH targets must be mappings")
+        name = entry.get("name", "")
+        if not isinstance(name, str) or not name:
+            raise ValueError("SSH target requires a name")
+        if name in seen_names:
+            raise ValueError(f"duplicate SSH target name: {name}")
+        seen_names.add(name)
+        listen_port = ssh_port(entry, "listenPort", name)
+        target_port = ssh_port(entry, "targetPort", name)
+        if listen_port in taken_listen_ports:
+            raise ValueError(f"SSH target {name} listenPort collides with another listener")
+        taken_listen_ports.add(listen_port)
+        for field in ("targetHost", "wolMac", "wolHost", "sshUser"):
+            value = entry.get(field, "")
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"SSH target {name} requires {field}")
+        if entry["wolMac"].lower() in seen_macs:
+            raise ValueError(f"duplicate SSH target MAC: {name}")
+        seen_macs.add(entry["wolMac"].lower())
+        if entry["targetHost"] in seen_hosts:
+            raise ValueError(f"duplicate SSH target host: {name}")
+        seen_hosts.add(entry["targetHost"])
+        ssh_targets.append(SshTargetConfig(
+            name=name,
+            listen_port=listen_port,
+            target_host=entry["targetHost"],
+            target_port=target_port,
+            wol_mac=entry["wolMac"],
+            wol_host=entry["wolHost"],
+            wol_broadcast=entry.get("wolBroadcast", "192.168.2.255"),
+            wake_timeout_seconds=ssh_positive_int(entry, "wakeTimeoutSeconds", 300, name),
+            idle_timeout_minutes=ssh_positive_int(entry, "idleTimeoutMinutes", 30, name),
+            ssh_user=entry["sshUser"],
+            ssh_key_path=entry.get("sshKeyPath", "/secrets/ssh-key"),
+        ))
+
+    return Config(backends=backends, node_groups=node_groups, ssh_targets=ssh_targets)
