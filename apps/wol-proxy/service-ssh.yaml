@@ -1,0 +1,20 @@
+# SSH dev sandbox entry ports, one per target node (design.md section 3).
+# The wol-proxy pod's raw TCP listeners wake the node on connect and proxy
+# raw SSH bytes to <nodeIP>:2222 (the sandbox hostPort).
+apiVersion: v1
+kind: Service
+metadata:
+  name: dev-sandbox-ssh
+  namespace: wol-proxy
+spec:
+  selector:
+    app: wol-proxy
+  ports:
+    - protocol: TCP
+      port: 2201
+      targetPort: 2201
+      name: ssh-gpu
+    - protocol: TCP
+      port: 2202
+      targetPort: 2202
+      name: ssh-desktop
