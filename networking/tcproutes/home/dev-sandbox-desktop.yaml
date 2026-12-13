@@ -1,0 +1,17 @@
+# LAN-only SSH entry point for the homelab-amd-desktop dev sandbox.
+# wol-proxy listens on 2202, wakes the node on connect, and proxies raw SSH
+# bytes to 192.168.2.241:2222 (the sandbox hostPort).
+apiVersion: gateway.networking.k8s.io/v1
+kind: TCPRoute
+metadata:
+  name: dev-sandbox-desktop
+  namespace: wol-proxy
+spec:
+  parentRefs:
+    - name: envoy-gateway-home
+      namespace: envoy-gateway-system
+      sectionName: ssh-dev-desktop
+  rules:
+    - backendRefs:
+        - name: dev-sandbox-ssh
+          port: 2202
