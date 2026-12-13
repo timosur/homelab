@@ -13,9 +13,9 @@
 
 ## 3. wol-proxy SSH entry point
 
-- [ ] 3.1 Add SSH node-group configuration (target port, node IP, hostPort) to wol-proxy config loading with validation; verify unit tests cover valid and invalid configs
-- [ ] 3.2 Implement the raw TCP listener: bounded wake wait with WoL, byte pipe both ways, and client-visible timeout error; verify unit tests cover wake-then-proxy, unreachable-endpoint timeout, and disconnect
-- [ ] 3.3 Extend the interlock with an `ssh_active` counter: claim/fence on connect, release on disconnect, and idle-inactivity suspend through the power guard; verify unit tests cover active-session-blocks-suspend, idle-suspend, and connect-during-suspend fencing
+- [x] 3.1 Add SSH node-group configuration (target port, node IP, hostPort) to wol-proxy config loading with validation; verify unit tests cover valid and invalid configs
+- [x] 3.2 Implement the raw TCP listener: bounded wake wait with WoL, byte pipe both ways, and client-visible timeout error; verify unit tests cover wake-then-proxy, unreachable-endpoint timeout, and disconnect
+- [x] 3.3 Extend the interlock with an `ssh_active` counter: claim/fence on connect, release on disconnect, and idle-inactivity suspend through the power guard; verify unit tests cover active-session-blocks-suspend, idle-suspend, and connect-during-suspend fencing
 
 ## 4. Exposure and end-to-end validation
 
