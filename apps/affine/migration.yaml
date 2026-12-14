@@ -10,7 +10,7 @@ spec:
       restartPolicy: OnFailure
       initContainers:
         - name: copy-config
-          image: docker.io/library/busybox:1.37
+          image: docker.io/library/busybox:1.38
           command: ["sh", "-c", "mkdir -p /config && test -f /config/config.json || cp /defaults/config.json /config/config.json"]
           volumeMounts:
             - name: config-data
