@@ -1,0 +1,70 @@
+# Implementation status — replace-coder-with-ssh-dev-sandboxes
+
+Date: 2026-12-13. Branch: `feat/ssh-dev-sandboxes` (PR against main).
+
+## Completed and committed
+
+- **Task group 3 (wol-proxy SSH entry point)** — complete:
+  validated SSH node-group config (`34bbdd7`), wake-on-connect raw TCP SSH
+  listener (`fb341fd`), `ssh_active` interlock counter with idle-inactivity
+  suspend (`75144e2`). wol-proxy suite: 236 passed, 5 skipped, 208 subtests
+  (run with `PYTHONPATH=. uv run pytest` from `services/wol-proxy`).
+- **Manifests (committed, dry-run validated against live CRDs)**:
+  - `apps/dev-sandbox/` — namespace, `authorized-keys` Secret, one Sandbox CR
+    per worker (Kata, hostPort 2222, hostPath home), ArgoCD app wiring
+    (`6a6bdfa`)
+  - `apps/wol-proxy/` — `dev-sandbox-ssh` Service, SSH config, envoy ingress
+    policy (`17d699a`)
+  - `networking/` — home-gateway TCP listeners + TCP routes, ports 2201 (gpu)
+    / 2202 (desktop), LAN-only (`b36170b`)
+  - `.github/workflows/build-dev-sandbox.yml` — CI image build (`308821c`)
+  - `images/dev-sandbox/Dockerfile` — sandbox image (this PR's final commit
+    fixes `/run/sshd` ownership for sshd)
+- **Offline safety checks**: all touched kustomize overlays render; no
+  dev-sandbox or SSH entry ports in `apps/pangolin-newt/routes.json` or any
+  internet-facing route config.
+- **Diagnostics recorded**: `spike-findings.md` (GPU outage evidence, desktop
+  WoL verified working, SSH topology).
+
+## Blocked — worker nodes unavailable
+
+Both target nodes are currently unavailable, so nothing node-dependent was
+verified:
+
+- `homelab-gpu`: down since 09:25 UTC 2026-12-12; WoL unresponsive (multiple
+  magic packets, ARP INCOMPLETE, no ping from laptop or relay). Needs physical
+  intervention; user is handling.
+- `homelab-amd-desktop`: WoL wake verified working earlier, but the node
+  repeatedly re-suspends because the sandbox pool can never reach ready while
+  the GPU is dead (see wake-storm note below).
+
+Blocked tasks: 1.1, 1.2 (spike verification), 2.2 (sandboxes Running), 2.3
+(live key login), 4.1 (LAN reachability), 4.2 (herdr E2E from local/RWE/MacBook).
+Task group 5 (retire Coder) is parked by design until 4.2 passes.
+
+## Known issues to resolve before merge/deploy
+
+1. **Image build verified via CI, not locally.** Local `docker build` attempts
+   stalled or tripped the Dockerfile's intentional `test "$TARGETARCH" =
+amd64` guard on this Apple Silicon host (pinned kubectl/kustomize/helm
+   downloads are amd64-only; target nodes are amd64). The committed CI
+   workflow builds the image on `pull_request` and `push: main` (ubuntu-latest,
+   amd64), so the PR run is the build verification path. The image has not
+   been pushed yet.
+2. **wol-proxy wake storm (independent of this change).** With `homelab-gpu`
+   NotReady, the sandbox pool can never reach ready; a latched
+   `_wake_requested` flag (set by earlier desktop-proxy traffic) makes the
+   coordinator re-send WoL to BOTH pool workers every ~15s indefinitely.
+   Clearing requires GPU recovery, a wol-proxy restart, or temporarily
+   shrinking `sandboxPool.workers` to the desktop node.
+3. **Nothing is applied to the live cluster.** All manifests are dry-run only;
+   deployment happens via ArgoCD once this PR merges. The SSH listeners are
+   inert until wol-proxy is deployed with the new config.
+
+## Next steps
+
+1. Recover `homelab-gpu` physically (user).
+2. Run the task-zero spike on `homelab-amd-desktop` (tasks 1.1–1.2), then
+   verify 2.2/2.3 there; GPU items stay UNVERIFIED until the node returns.
+3. Complete 4.1/4.2 validation from the three LAN machines, then execute
+   task group 5 (Coder retirement) and archive the change.
