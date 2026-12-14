@@ -50,7 +50,8 @@ RUN apt-get update \
     && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash dev \
     && echo 'dev ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/dev \
     && chmod 0440 /etc/sudoers.d/dev \
-    && install --directory --owner=dev --group=dev --mode=0755 /home/dev /run/sshd /etc/ssh/authorized_keys \
+    && install --directory --owner=dev --group=dev --mode=0755 /home/dev /etc/ssh/authorized_keys \
+    && install --directory --mode=0755 /run/sshd \
     && printf '%s\n' \
         'PasswordAuthentication no' \
         'KbdInteractiveAuthentication no' \
