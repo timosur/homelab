@@ -26,8 +26,14 @@ def leases_advanced(previous, current):
 
 
 class SleepCoordinator:
-    def __init__(self, proxy, monitor, interlock, power, wake, *, clock=time.monotonic):
+    def __init__(self, proxy, monitor, interlock, power, wake, *, clock=time.monotonic,
+                 ssh_activity=None, worker_keys=()):
         self.proxy, self.monitor, self.interlock, self.power, self.wake = proxy, monitor, interlock, power, wake
+        # ``ssh_activity`` holds per-target SSH state; ``worker_keys`` names each worker
+        # (its WoL MAC) in the order the monitor reports readiness. Without both, the
+        # durable shared ``ssh_active`` counter blocks suspension of every worker.
+        self.ssh_activity = ssh_activity
+        self.worker_keys = tuple(worker_keys)
         self.clock = clock
         self.accepting = False
         self.fenced_epoch = None
@@ -35,6 +41,12 @@ class SleepCoordinator:
         self.last_wake = float("-inf")
         self.last_pool_sleep_attempt = float("-inf")
         self.needs_retire = False
+
+    def _ssh_idle(self, state, count):
+        """Per worker: no SSH session open and the SSH idle threshold has passed."""
+        if self.ssh_activity is None or len(self.worker_keys) != count:
+            return (not state["ssh_active"],) * count
+        return tuple(self.ssh_activity.is_idle(key) for key in self.worker_keys)
 
     async def _wake_if_needed(self, demand):
         if demand and self.clock() - self.last_wake >= 15:
@@ -58,15 +70,21 @@ class SleepCoordinator:
             return
         async with self.proxy._activity_lock:
             state = await self.interlock.claim()
-            if (state["coder_starts"] or state["http_active"] or state["ssh_active"]
+            if (state["coder_starts"] or state["http_active"]
                     or self.proxy._active_requests or self.proxy._wake_requested
                     or self.proxy.idle_seconds < self.proxy.cfg.idle_timeout_minutes * 60):
+                return
+            # A worker with an open or recent SSH session stays awake; its peers may sleep.
+            eligible = tuple(ready and idle for ready, idle
+                             in zip(readiness, self._ssh_idle(state, len(readiness))))
+            if not any(eligible):
                 return
             starting = state["phase"] == "idle"
             if not starting and state["phase"] != "suspending":
                 raise InterlockError("interlock is not idle or suspending")
             if starting:
-                await self.interlock.transition("idle", "suspending")
+                # The shared counter still covers the sessions that keep peers awake.
+                await self.interlock.transition("idle", "suspending", allow_ssh=True)
             self.accepting = False
             self.fenced_epoch = None
             self.lease_revision = None
@@ -81,7 +99,7 @@ class SleepCoordinator:
 
         try:
             await self.power.suspend_ready(
-                readiness, self.interlock.epoch, self.interlock.owner, self.interlock.anchor,
+                eligible, self.interlock.epoch, self.interlock.owner, self.interlock.anchor,
             )
         finally:
             await self.interlock.retire_suspend_epoch()
@@ -193,6 +211,10 @@ class SleepCoordinator:
                 or self.proxy.idle_seconds < self.proxy.cfg.idle_timeout_minutes * 60
             ):
                 return
+            if self.ssh_activity is not None and self.worker_keys and not all(
+                self._ssh_idle(state, len(self.worker_keys))
+            ):
+                return  # An open or recent SSH session keeps this node awake.
             await self.interlock.transition("idle", "suspending")
             self.accepting = False
             # Once the phase is published no controller may release another gate.

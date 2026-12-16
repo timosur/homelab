@@ -52,6 +52,15 @@ class PoolWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(coordinator.power, PoolPowerClient)
         self.assertEqual([client.host for client in coordinator.power.clients], ["desktop-host", "gpu-host"])
 
+    async def test_coordinator_names_workers_by_wol_mac_in_readiness_order(self):
+        self.group.sandbox_power_interlock_enabled = True
+        groups, _ = build_proxies(Config([self.backend], [self.group]))
+        self.assertEqual(groups[0]._coordinator.worker_keys,
+                         ("00:11:22:33:44:55", "00:11:22:33:44:66"))
+        self.group.sandbox_pool = None
+        groups, _ = build_proxies(Config([], [self.group]))
+        self.assertEqual(groups[0]._coordinator.worker_keys, ("00:11:22:33:44:55",))
+
     async def test_pool_wake_targets_both_hosts(self):
         groups, _ = build_proxies(Config([self.backend], [self.group]))
         with patch("wol_proxy.proxy.send_wol_packet", new_callable=AsyncMock) as send:

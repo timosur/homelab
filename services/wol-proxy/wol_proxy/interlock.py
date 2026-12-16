@@ -84,14 +84,17 @@ class Interlock:
         state.update(epoch=epoch, owner=self.owner)
         return state
 
-    async def transition(self, expected, target):
+    async def transition(self, expected, target, *, allow_ssh=False):
+        """Move phases; ``allow_ssh`` lets a partial suspend proceed past SSH sessions
+        the caller keeps awake, while HTTP activity and Coder starts still block it."""
         state = await self.read()
         if self.epoch is None or state["owner"] != self.owner or state["epoch"] != self.epoch or state["anchor"] != self.anchor:
             self.lost = True
             raise InterlockError("ownership was lost")
         if state["phase"] != expected:
             raise InterlockError(f"interlock is {state['phase']}, not {expected}")
-        if target == "suspending" and (state["http_active"] or state["coder_starts"] or state["ssh_active"]):
+        if target == "suspending" and (state["http_active"] or state["coder_starts"]
+                                       or (state["ssh_active"] and not allow_ssh)):
             raise InterlockError("proxy requests, Coder starts or SSH sessions are still active")
         await self._replace(state, epoch=self.epoch, owner=self.owner, phase=target)
 
