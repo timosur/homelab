@@ -17,7 +17,7 @@ spec:
         - name: ghcr-io-pull-secret
       containers:
         - name: house-builder
-          image: ghcr.io/timosur/house-builder:latest # TODO: Pin with SHA after first build
+          image: ghcr.io/timosur/house-builder:sha-79be282
           ports:
             - containerPort: 80
           livenessProbe:
