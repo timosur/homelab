@@ -1,11 +1,17 @@
 """Raw TCP SSH entry point: wake-on-connect proxying to sandbox hostPorts."""
 
 import asyncio
+import contextlib
 import logging
 import time
+from dataclasses import dataclass, field
+from typing import Callable
+
+import aiohttp
 
 from .config import SshTargetConfig
 from .interlock import InterlockError
+from .ssh_activity import SshActivity
 from .wol import send_wol_packet
 
 log = logging.getLogger("wol-proxy")
@@ -14,20 +20,53 @@ PROBE_TIMEOUT_SECONDS = 2
 WAKE_POLL_SECONDS = 3
 IDLE_CHECK_SECONDS = 30
 SSH_CHUNK_SIZE = 32768
+# Client bytes buffered while the node wakes; beyond this TCP backpressure applies.
+MAX_EARLY_BYTES = 65536
+# After one side half-closes, the other may keep sending while it stays active.
+HALF_CLOSE_DRAIN_SECONDS = 30
+CLOSE_TIMEOUT_SECONDS = 5
+SHUTDOWN_GRACE_SECONDS = 5
+# Backoff between retries of an interlock write that lost an optimistic-concurrency race.
+CONFLICT_BACKOFF_SECONDS = (0.1, 0.2, 0.4, 0.8)
+HTTP_CONFLICT = 409
+
+
+class _ClientGone(Exception):
+    """The client disconnected before the endpoint became reachable."""
+
+
+@dataclass(eq=False)
+class _Session:
+    last_activity: float
+    # True while this session's claim is counted in the interlock.
+    held: bool = False
+    ended_at: float | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    writers: list = field(default_factory=list)
 
 
 class SshTargetListener:
     """Proxy raw SSH bytes to one sandbox endpoint, waking the node on connect.
 
     Every accepted session claims the shared interlock (``ssh_active``) so the
-    power coordinator never suspends a node with an active session. A session
-    that stays byte-idle past the configured threshold has its claim released
-    even while connected, which lets the coordinator suspend the idle node;
-    the release is terminal for that session.
+    power coordinator never suspends a node with an active session, and is
+    mirrored in the per-target ``SshActivity`` so each node sleeps on its own
+    sessions and idle threshold.
+
+    Idleness is byte-based in both directions: SSH keepalives (ServerAlive /
+    ClientAlive, herdr heartbeats) count as activity and keep the node awake.
+    A session with no bytes for the idle threshold releases its claim while
+    staying connected; the next byte in either direction re-acquires the claim
+    before it is forwarded, and the connection is closed if that fails (for
+    example while the node is suspending).
+
+    A claim whose release fails is kept in a pending set and retried by the
+    idle watcher until it succeeds, so a session never leaks its claim.
     """
 
     def __init__(self, cfg: SshTargetConfig, interlock, *, connect=None, send_wol=None,
-                 sleep=None, clock=time.monotonic):
+                 sleep=None, clock=time.monotonic, activity: SshActivity | None = None,
+                 fail_closed: Callable[[], None] | None = None):
         self.cfg = cfg
         self.interlock = interlock
         self._connect = connect or self._default_connect
@@ -40,7 +79,15 @@ class SshTargetListener:
             self._send_wol = send_wol
         self._sleep = sleep or asyncio.sleep
         self._clock = clock
-        self._sessions: list[dict] = []
+        self._fail_closed = fail_closed or (lambda: None)
+        self.activity = activity or SshActivity(clock=clock)
+        self.activity.register(cfg.wol_mac, cfg.idle_timeout_minutes * 60)
+        self._sessions: set[_Session] = set()
+        # Finished sessions whose interlock release failed and must be retried.
+        self._pending: set[_Session] = set()
+        self._tasks: set[asyncio.Task] = set()
+        self._wake_lock = asyncio.Lock()
+        self._closing = False
         self._server = None
 
     async def _default_connect(self, host: str, port: int):
@@ -53,9 +100,30 @@ class SshTargetListener:
         self._server = await asyncio.start_server(self._handle, "0.0.0.0", self.cfg.listen_port)
 
     async def close(self) -> None:
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
+        """Stop accepting, end live sessions, and release every claim before returning.
+
+        ``Server.wait_closed`` blocks until clients disconnect, so sessions are
+        closed first.
+        """
+        if self._server is None:
+            return
+        self._closing = True
+        self._server.close()
+        self._server.close_clients()
+        for session in list(self._sessions):
+            for writer in session.writers:
+                with contextlib.suppress(ConnectionError, OSError, RuntimeError):
+                    writer.close()
+        tasks = [task for task in self._tasks if not task.done()]
+        if tasks:
+            _, stragglers = await asyncio.wait(tasks, timeout=SHUTDOWN_GRACE_SECONDS)
+            for task in stragglers:
+                task.cancel()
+            if stragglers:
+                await asyncio.gather(*stragglers, return_exceptions=True)
+        for session in [*self._sessions, *self._pending]:
+            await self._release(session)
+        await self._server.wait_closed()
 
     @property
     def listen_port(self) -> int:
@@ -69,27 +137,76 @@ class SshTargetListener:
 
     async def _await_endpoint(self):
         """Return ``(error, endpoint)``; exactly one of the two is None."""
+        deadline = self._clock() + self.cfg.wake_timeout_seconds
         conn = await self._try_connect()
         if conn is not None:
             return None, conn
-        try:
-            await self._send_wol()
-        except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
-            return f"wol-proxy: failed to wake {self.cfg.name}: {exc}", None
-        log.info("[%s] Waiting for node to wake (timeout: %ds)",
-                 self.cfg.name, self.cfg.wake_timeout_seconds)
-        deadline = self._clock() + self.cfg.wake_timeout_seconds
-        while self._clock() < deadline:
-            await self._sleep(WAKE_POLL_SECONDS)
-            conn = await self._try_connect()
-            if conn is not None:
-                log.info("[%s] Node is awake; proxying SSH", self.cfg.name)
-                return None, conn
+        contended = self._wake_lock.locked()
+        # One wake per target: concurrent sessions wait for the first one's result.
+        async with self._wake_lock:
+            if contended:
+                conn = await self._try_connect()
+                if conn is not None:
+                    return None, conn
+            if self._clock() < deadline:
+                try:
+                    await self._send_wol()
+                except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+                    return f"wol-proxy: failed to wake {self.cfg.name}: {exc}", None
+                log.info("[%s] Waiting for node to wake (timeout: %ds)",
+                         self.cfg.name, self.cfg.wake_timeout_seconds)
+            while self._clock() < deadline:
+                await self._sleep(WAKE_POLL_SECONDS)
+                conn = await self._try_connect()
+                if conn is not None:
+                    log.info("[%s] Node is awake; proxying SSH", self.cfg.name)
+                    return None, conn
         return (
             f"wol-proxy: {self.cfg.name} did not become reachable within "
             f"{self.cfg.wake_timeout_seconds}s",
             None,
         )
+
+    async def _connect_watching_client(self, client_reader):
+        """Wake and connect while watching the client.
+
+        Bytes the client sends meanwhile (SSH clients speak first) are buffered
+        and returned so they can be forwarded; a disconnect aborts the wait.
+        Returns ``(error, endpoint, early_bytes)``.
+        """
+        early = bytearray()
+        connecting = asyncio.create_task(self._await_endpoint())
+        reading = None
+        try:
+            while True:
+                if reading is None and len(early) < MAX_EARLY_BYTES:
+                    reading = asyncio.create_task(client_reader.read(SSH_CHUNK_SIZE))
+                waiting = {connecting} | ({reading} if reading is not None else set())
+                await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+                if reading is not None and reading.done():
+                    task, reading = reading, None
+                    try:
+                        data = task.result()
+                    except (ConnectionError, OSError):
+                        data = b""
+                    if not data:
+                        raise _ClientGone
+                    early += data
+                if connecting.done():
+                    error, endpoint = connecting.result()
+                    return error, endpoint, bytes(early)
+        except _ClientGone:
+            if connecting.done() and not connecting.cancelled() and connecting.exception() is None:
+                _, endpoint = connecting.result()
+                if endpoint is not None:
+                    await self._close_writer(endpoint[1])
+            raise
+        finally:
+            leftovers = [task for task in (reading, connecting) if task is not None and not task.done()]
+            for task in leftovers:
+                task.cancel()
+            if leftovers:
+                await asyncio.gather(*leftovers, return_exceptions=True)
 
     async def _reject(self, client_writer, message: str) -> None:
         log.warning("[%s] Rejecting SSH connection: %s", self.cfg.name, message)
@@ -103,81 +220,184 @@ class SshTargetListener:
         try:
             writer.close()
         except (ConnectionError, OSError):
-            pass
-
-    async def _release(self, session: dict) -> None:
-        if session["released"]:
             return
-        session["released"] = True
-        try:
-            await self.interlock.ssh_release()
-        except (InterlockError, OSError, TimeoutError, ValueError) as exc:
-            session["released"] = False
-            log.error("[%s] Cannot release SSH activity: %s", self.cfg.name, exc)
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(writer.wait_closed(), timeout=CLOSE_TIMEOUT_SECONDS)
 
-    async def _pipe(self, client_reader, client_writer, endpoint, session: dict) -> None:
-        reader, writer = endpoint
-
-        async def pump(source, sink) -> None:
+    async def _interlock_call(self, call):
+        """Run an interlock write, retrying optimistic-concurrency conflicts (HTTP 409)."""
+        for delay in (*CONFLICT_BACKOFF_SECONDS, None):
             try:
-                while True:
-                    data = await source.read(SSH_CHUNK_SIZE)
-                    if not data:
-                        break
-                    session["last_activity"] = self._clock()
-                    sink.write(data)
-                    await sink.drain()
-            except (ConnectionError, OSError):
-                pass
+                return await call()
+            except aiohttp.ClientResponseError as exc:
+                if exc.status != HTTP_CONFLICT or delay is None:
+                    raise
+                await self._sleep(delay)
 
-        tasks = (
-            asyncio.create_task(pump(client_reader, writer)),  # client -> target
-            asyncio.create_task(pump(reader, client_writer)),  # target -> client
-        )
+    async def _acquire(self, session: _Session) -> bool:
+        """Count this session in the interlock; fail closed when that cannot be verified."""
+        async with session.lock:
+            if session.held:
+                return True
+            try:
+                await self._interlock_call(self.interlock.ssh_acquire)
+            except (InterlockError, aiohttp.ClientError, OSError, TimeoutError, ValueError) as exc:
+                log.error("[%s] Cannot verify SSH activity: %s", self.cfg.name, exc)
+            except Exception:
+                log.exception("[%s] Unexpected error acquiring SSH activity", self.cfg.name)
+            else:
+                session.held = True
+                self.activity.started(self.cfg.wol_mac)
+                return True
+            self._fail_closed()
+            return False
+
+    async def _release(self, session: _Session, at: float | None = None) -> bool:
+        """Drop this session's claim exactly once; True when nothing remains held."""
+        async with session.lock:
+            return await self._release_locked(session, at)
+
+    async def _release_locked(self, session: _Session, at: float | None = None) -> bool:
+        if not session.held:
+            self._pending.discard(session)
+            return True
         try:
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*done, *pending, return_exceptions=True)
+            await self._interlock_call(self.interlock.ssh_release)
+        except Exception as exc:
+            log.error("[%s] Cannot release SSH activity (will retry): %s", self.cfg.name, exc)
+            self._fail_closed()
+            return False
+        session.held = False
+        self._pending.discard(session)
+        self.activity.ended(self.cfg.wol_mac, at=session.ended_at if at is None else at)
+        return True
+
+    async def _pump(self, session: _Session, source, sink) -> bool:
+        """Copy bytes until EOF; True for a clean EOF, False when the session must end."""
+        try:
+            while True:
+                data = await source.read(SSH_CHUNK_SIZE)
+                if not data:
+                    break
+                session.last_activity = self._clock()
+                if not session.held and not await self._acquire(session):
+                    return False
+                sink.write(data)
+                await sink.drain()
+            if sink.can_write_eof():
+                sink.write_eof()
+        except (ConnectionError, OSError):
+            return False
+        return True
+
+    async def _pipe(self, session: _Session, client_reader, client_writer, endpoint,
+                    early: bytes) -> None:
+        reader, writer = endpoint
+        session.writers.append(writer)
+        tasks = ()
+        try:
+            if early:
+                writer.write(early)
+                await writer.drain()
+            tasks = (
+                asyncio.create_task(self._pump(session, client_reader, writer)),  # client -> target
+                asyncio.create_task(self._pump(session, reader, client_writer)),  # target -> client
+            )
+            pending = set(tasks)
+            half_closed = False
+            mark = session.last_activity
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED,
+                    timeout=HALF_CLOSE_DRAIN_SECONDS if half_closed else None,
+                )
+                if any(task.cancelled() or task.exception() is not None or task.result() is False
+                       for task in done):
+                    break
+                if done:
+                    half_closed = True
+                elif session.last_activity == mark:
+                    break  # the remaining direction has been silent for the drain window
+                mark = session.last_activity
+        except (ConnectionError, OSError) as exc:
+            log.info("[%s] SSH upstream write failed: %s", self.cfg.name, exc)
         finally:
+            for task in tasks:
+                task.cancel()
+            for result in await asyncio.gather(*tasks, return_exceptions=True):
+                if isinstance(result, Exception):
+                    log.error("[%s] SSH pump failed: %r", self.cfg.name, result)
             await self._close_writer(writer)
+
+    async def _serve(self, session: _Session, client_reader, client_writer) -> None:
+        if not await self._acquire(session):
+            await self._reject(client_writer,
+                               "wol-proxy: SSH activity cannot be verified; retry shortly")
+            return
+        try:
+            error, endpoint, early = await self._connect_watching_client(client_reader)
+        except _ClientGone:
+            log.info("[%s] Client disconnected while waiting for the node", self.cfg.name)
+            return
+        if error is not None:
+            await self._reject(client_writer, error)
+            return
+        await self._pipe(session, client_reader, client_writer, endpoint, early)
 
     async def _handle(self, client_reader, client_writer) -> None:
         peer = client_writer.get_extra_info("peername")
-        log.info("[%s] SSH connection from %s", self.cfg.name, peer)
+        task = asyncio.current_task()
+        self._tasks.add(task)
+        session = _Session(last_activity=self._clock(), writers=[client_writer])
+        self._sessions.add(session)
         try:
-            await self.interlock.ssh_acquire()
-        except (InterlockError, OSError, TimeoutError, ValueError) as exc:
-            log.error("[%s] Cannot verify SSH activity: %s", self.cfg.name, exc)
-            await self._reject(client_writer,
-                               "wol-proxy: SSH activity cannot be verified; retry shortly")
-            await self._close_writer(client_writer)
-            return
-        session = {"last_activity": self._clock(), "released": False}
-        self._sessions.append(session)
-        try:
-            error, endpoint = await self._await_endpoint()
-            if error is not None:
-                await self._reject(client_writer, error)
+            if self._closing:
                 return
-            await self._pipe(client_reader, client_writer, endpoint, session)
+            log.info("[%s] SSH connection from %s", self.cfg.name, peer)
+            await self._serve(session, client_reader, client_writer)
         except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
             log.error("[%s] SSH session failed: %s", self.cfg.name, exc)
             await self._reject(client_writer, "wol-proxy: SSH session failed; retry")
+        except Exception:
+            log.exception("[%s] Unexpected SSH session failure", self.cfg.name)
         finally:
-            if session in self._sessions:
-                self._sessions.remove(session)
-            await self._release(session)
-            await self._close_writer(client_writer)
+            session.ended_at = self._clock()
+            self._sessions.discard(session)
+            try:
+                # The client is closed whether or not the interlock release works.
+                await self._close_writer(client_writer)
+            finally:
+                released = False
+                try:
+                    released = await self._release(session)
+                finally:
+                    if not released:
+                        self._pending.add(session)
+                    self._tasks.discard(task)
+
+    async def _watch_once(self) -> None:
+        """Retry failed releases and release the claim of sessions idle past the threshold."""
+        timeout = self.cfg.idle_timeout_minutes * 60
+        for session in list(self._pending):
+            try:
+                await self._release(session)
+            except Exception:
+                log.exception("[%s] Retrying SSH release failed", self.cfg.name)
+        for session in list(self._sessions):
+            try:
+                async with session.lock:
+                    if session.held and self._clock() - session.last_activity >= timeout:
+                        log.info("[%s] Releasing SSH session idle for %dm",
+                                 self.cfg.name, self.cfg.idle_timeout_minutes)
+                        await self._release_locked(session, at=session.last_activity)
+            except Exception:
+                log.exception("[%s] Idle check failed for an SSH session", self.cfg.name)
 
     async def idle_watcher(self) -> None:
-        """Release the interlock claim of sessions idle past the threshold."""
-        timeout = self.cfg.idle_timeout_minutes * 60
+        """Release idle claims and retry failed ones; never dies on an exception."""
         while True:
             await self._sleep(IDLE_CHECK_SECONDS)
-            now = self._clock()
-            for session in list(self._sessions):
-                if not session["released"] and now - session["last_activity"] >= timeout:
-                    log.info("[%s] Releasing SSH session idle for %dm",
-                             self.cfg.name, self.cfg.idle_timeout_minutes)
-                    await self._release(session)
+            try:
+                await self._watch_once()
+            except Exception:
+                log.exception("[%s] SSH idle watcher iteration failed", self.cfg.name)

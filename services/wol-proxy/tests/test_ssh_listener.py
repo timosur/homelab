@@ -27,10 +27,16 @@ class FakeTarget:
     def __init__(self):
         self.connections = 0
         self._server = None
+        self._writers = []
+
+    async def stop_connections(self):
+        for writer in self._writers:
+            writer.close()
 
     async def start(self):
         async def handler(reader, writer):
             self.connections += 1
+            self._writers.append(writer)
             try:
                 writer.write(b"SSH-2.0-fake\r\n")
                 await writer.drain()
