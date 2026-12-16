@@ -59,7 +59,7 @@ Date: 2026-12-13. Branch: `feat/ssh-dev-sandboxes` (PR against main).
   hostPath, asserted in CI); NoExecute not-ready/unreachable tolerations;
   resource limits; dev-sandbox ingress CiliumNetworkPolicy; named wol-proxy SSH
   ports; authorized keys ship as a ConfigMap.
-- `gateway.networking.k8s.io/v1` TCPRoute is correct: `gateway-helm` 1.9.3
+- `gateway.networking.k8s.io/v1` TCPRoute is correct: `gateway-helm` 1.9.3 and 1.10.0
   bundles Gateway API v1.6.1 experimental CRDs where `tcproutes` serves `v1`
   (storage) and `v1alpha2`.
 - **Not yet verified** (need live nodes/CI): Cilium hostPort policy identity for
