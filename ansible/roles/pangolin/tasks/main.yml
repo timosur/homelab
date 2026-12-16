@@ -145,13 +145,52 @@
   notify: Restart Pangolin stack
 
 # The Traefik config contains the optional config token; hide the diff only when one is set.
-- name: Template the Traefik static configuration
+# Pangolin rewrites traefik_config.yml when it starts (it re-serialises the YAML and manages the
+# badger plugin version), so templating the live file directly would report a change and restart
+# the stack on every run. Render to a staging file and replace the live file only when the parsed
+# content differs.
+- name: Create the staging directory for rendered configuration
+  ansible.builtin.file:
+    path: "{{ pangolin_dir }}/.rendered"
+    state: directory
+    owner: root
+    group: root
+    mode: '0700'
+
+- name: Render the Traefik static configuration (staging)
   ansible.builtin.template:
     src: traefik_config.yml.j2
-    dest: "{{ pangolin_dir }}/config/traefik/traefik_config.yml"
+    dest: "{{ pangolin_dir }}/.rendered/traefik_config.yml"
     owner: root
     group: root
     mode: '0600'
+  no_log: "{{ pangolin_traefik_config_token | length > 0 }}"
+
+- name: Read the rendered and the live Traefik static configuration
+  ansible.builtin.slurp:
+    src: "{{ item }}"
+  loop:
+    - "{{ pangolin_dir }}/.rendered/traefik_config.yml"
+    - "{{ pangolin_dir }}/config/traefik/traefik_config.yml"
+  register: pangolin_traefik_static
+  failed_when: false
+  no_log: true
+
+- name: Install the Traefik static configuration when its content changed
+  ansible.builtin.copy:
+    src: "{{ pangolin_dir }}/.rendered/traefik_config.yml"
+    dest: "{{ pangolin_dir }}/config/traefik/traefik_config.yml"
+    remote_src: true
+    owner: root
+    group: root
+    mode: '0600'
+  # The staging file is missing only in check mode on a host where it was never rendered.
+  when:
+    - pangolin_traefik_static.results[0].content is defined
+    - >-
+      pangolin_traefik_static.results[1].content is not defined or
+      (pangolin_traefik_static.results[0].content | b64decode | from_yaml) !=
+      (pangolin_traefik_static.results[1].content | b64decode | from_yaml)
   no_log: "{{ pangolin_traefik_config_token | length > 0 }}"
   notify: Restart Pangolin stack
 
