@@ -14,7 +14,8 @@
 #   ansible-playbook playbooks/pangolin.yml -e pangolin_restore_archive=/path/to/pangolin-config.tgz
 #
 # The server secret and ACME email come from Key Vault `homelab-timosur` (secrets
-# `pangolin-server-secret`, `pangolin-letsencrypt-email`). Override either with `-e`.
+# `pangolin-server-secret`, `pangolin-letsencrypt-email`,
+# `pangolin-smtp-password`). Override either with `-e`.
 # The config.yml diff is hidden on purpose (no_log): it contains the server secret.
 - name: Install Pangolin
   hosts: pangolin
@@ -25,5 +26,29 @@
       {{ lookup('pipe', 'az keyvault secret show --vault-name homelab-timosur -n pangolin-server-secret --query value -o tsv') }}
     pangolin_letsencrypt_email: >-
       {{ lookup('pipe', 'az keyvault secret show --vault-name homelab-timosur -n pangolin-letsencrypt-email --query value -o tsv') }}
+    # Homelab settings, matching the config of the server migrated in December 2026.
+    # domains.domain1 must stay pangolin.timosur.com: Pangolin syncs config domains into its DB.
+    pangolin_base_domain: pangolin.timosur.com
+    pangolin_flags:
+      require_email_verification: true
+      disable_signup_without_invite: true
+      disable_user_create_org: false
+      allow_raw_resources: true
+    pangolin_maxmind_db_path: ./config/GeoLite2-Country.mmdb
+    pangolin_maxmind_asn_path: ./config/GeoLite2-ASN.mmdb
+    pangolin_restore_include:
+      - config/db
+      - config/letsencrypt
+      - config/key
+      - config/GeoLite2-Country.mmdb
+      - config/GeoLite2-ASN.mmdb
+    pangolin_config_extra:
+      email:
+        smtp_host: smtp.mail.me.com
+        smtp_port: 587
+        smtp_user: myappleid@timosur.com
+        smtp_pass: >-
+          {{ lookup('pipe', 'az keyvault secret show --vault-name homelab-timosur -n pangolin-smtp-password --query value -o tsv') }}
+        no_reply: mail@timosur.com
   roles:
     - pangolin
