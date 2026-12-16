@@ -15,13 +15,27 @@ the whole SSH path are **UNVERIFIED** while both worker nodes are unreachable
 ## Layout
 
 - `namespace.yaml` — the `dev-sandbox` namespace.
-- `authorized-keys.yaml` — Secret with the user's SSH public keys, mounted at
+- `authorized-keys.yaml` — ConfigMap with the user's SSH **public** keys
+  (never private keys or credentials), mounted at
   `/etc/ssh/authorized_keys/authorized_keys` inside the sandbox (public-key
   auth only; passwords and root login are disabled in the image).
 - `sandbox-desktop.yaml` / `sandbox-gpu.yaml` — one `Sandbox` CR per node,
-  pinned with `nodeSelector`, tolerating the worker taints, home on a
-  hostPath directory of the node's filesystem
-  (`/home/dev-sandbox/<node>`).
+  pinned with `nodeSelector`, tolerating the worker taints (including the
+  `not-ready`/`unreachable` NoExecute taints without a timeout, so the pod
+  survives suspend-to-RAM), home on a hostPath directory of the node's
+  filesystem (`/home/dev-sandbox/<node>`), sshd host keys on a separate
+  hostPath (`/var/lib/dev-sandbox/ssh-host-keys`). Each container requests
+  250m CPU / 1Gi and is limited to 4 CPU / 8Gi (node sizes are not recorded in
+  the repo; tune after the spike).
+
+## Storage
+
+- **desktop**: `/home` is the node's dedicated data disk, so the sandbox home
+  survives reinstalling the root disk.
+- **gpu**: `homelab-gpu` has no managed data disk, so the home directory
+  (`/home/dev-sandbox/gpu`) lives on the node's **root disk**. Accepted risk
+  for a single-user sandbox: a root-disk reinstall or failure loses that home.
+  Keep anything important in git. Revisit if the node gains a data disk.
 
 ## SSH keys and rotation
 
@@ -33,9 +47,29 @@ Clients authenticate with SSH public keys only. To add or rotate a key:
 3. New connections pick the key up immediately; existing sessions are
    unaffected. To revoke, delete the line the same way.
 
-Sandbox host keys are generated per sandbox start (ephemeral): connect with
-`StrictHostKeyChecking=accept-new` (or update the host key after a sandbox
-recreation).
+## SSH host keys and `known_hosts`
+
+The image ships **no** host keys (a public image must not share one identity
+across sandboxes). On first start the entrypoint generates an ed25519 host key
+into `/etc/ssh/host-keys`, a per-node hostPath
+(`/var/lib/dev-sandbox/ssh-host-keys`). The key is therefore stable across
+sandbox restarts, image upgrades, and node suspend/reboot, and different for
+each node. It changes only if that directory is deleted on the node.
+
+Pin it once per target and keep strict checking on. After the first reachable
+start, read the key through the entry port and verify it against the node
+(`ssh-keygen -lf /var/lib/dev-sandbox/ssh-host-keys/ssh_host_ed25519_key.pub`
+on the worker) before trusting it:
+
+```console
+ssh-keyscan -p 2202 -t ed25519 <home-gateway-ip> >> ~/.ssh/known_hosts   # desktop
+ssh-keyscan -p 2201 -t ed25519 <home-gateway-ip> >> ~/.ssh/known_hosts   # gpu
+```
+
+`known_hosts` entries are keyed `[<ip>]:<port>`, so the two targets on the same
+gateway IP keep separate entries. A host-key mismatch warning means the key
+directory was recreated or something is impersonating the node: investigate
+before removing the old entry.
 
 ## Port map
 
@@ -48,9 +82,17 @@ recreation).
 Ports 2201/2202 are LAN-only: they are exposed through the home gateway
 (`networking/gateways/home/gateway.yaml`, `networking/tcproutes/home/`) and
 appear in no Pangolin/Newt or other internet-facing route config. Connecting
-wakes a suspended node and keeps it awake while the session is active; the
-node re-suspends after 30 minutes of session inactivity (wol-proxy
-`idleTimeoutMinutes`).
+wakes a suspended node and keeps it awake while a session is active. Each
+target is tracked on its own: a session on the GPU target does not keep the
+desktop awake, and vice versa. A node re-suspends 30 minutes after its last
+session ends or goes idle (wol-proxy `idleTimeoutMinutes`).
+
+Idleness is **byte-based in both directions**, so SSH keepalives
+(`ServerAliveInterval`, `ClientAliveInterval`, herdr heartbeats) count as
+activity and keep the node awake for as long as they flow. Disable keepalives,
+or end the session, if you want the node to sleep. After an idle release the
+connection stays open; the next byte re-acquires the claim before it is
+forwarded, and the connection is closed if the node is suspending.
 
 ## Client access and herdr usage (validated entries only after 4.2)
 
@@ -61,9 +103,8 @@ ssh -p 2202 dev@<home-gateway-ip>   # desktop target
 ssh -p 2201 dev@<home-gateway-ip>   # gpu target
 ```
 
-Sandbox host keys are regenerated on each sandbox start, so clients need
-`StrictHostKeyChecking=accept-new` (or must update the host key after a
-recreation).
+Host keys are stable per node (see "SSH host keys and `known_hosts`" above), so
+keep `StrictHostKeyChecking` at its default and pin the key once.
 
 With herdr, register each target as a saved machine and start remote sessions
 against it:
