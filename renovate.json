@@ -99,6 +99,19 @@
       ]
     },
     {
+      "description": "Pangolin migrations are forward-only: never auto-merge the Pangolin stack",
+      "matchPackageNames": [
+        "fosrl/pangolin",
+        "fosrl/gerbil",
+        "fosrl/badger",
+        "traefik"
+      ],
+      "matchFileNames": [
+        "ansible/roles/pangolin/defaults/main.yml"
+      ],
+      "automerge": false
+    },
+    {
       "description": "Require review for Argo CD upgrades",
       "matchManagers": [
         "kustomize"
@@ -144,6 +157,16 @@
       ],
       "datasourceTemplate": "docker",
       "versioningTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Update Pangolin stack versions in the Ansible role defaults",
+      "managerFilePatterns": [
+        "/^ansible/roles/pangolin/defaults/main\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>[a-z-]+) depName=(?<depName>\\S+)\\n\\w+: \"(?<currentValue>[^\"]+)\""
+      ]
     }
   ],
   "vulnerabilityAlerts": {
