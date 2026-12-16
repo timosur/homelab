@@ -8,6 +8,10 @@ class InterlockError(Exception):
     pass
 
 
+class PermanentInterlockError(InterlockError):
+    """A failure that retrying can never fix (for example lost ownership)."""
+
+
 class Interlock:
     def __init__(self, client, namespace="wol-proxy", name="dark-factory-interlock"):
         self.client = client
@@ -157,7 +161,7 @@ class Interlock:
         state = await self.read()
         if state["owner"] != self.owner or state["epoch"] != self.epoch or state["anchor"] != self.anchor:
             self.lost = True
-            raise InterlockError("ownership was lost")
+            raise PermanentInterlockError("ownership was lost")
         if state["phase"] == "releasing":
             raise InterlockError("gate release outcome is uncertain; operator recovery required")
         if state["phase"] == "suspending":
@@ -172,8 +176,32 @@ class Interlock:
         state = await self.read()
         if self.epoch is None or state["owner"] != self.owner or state["epoch"] != self.epoch or state["anchor"] != self.anchor:
             self.lost = True
-            raise InterlockError("ownership was lost")
+            raise PermanentInterlockError("ownership was lost")
         if state["ssh_active"] == 0:
-            raise InterlockError("no SSH activity to release")
+            raise PermanentInterlockError("no SSH activity to release")
         await self._replace(state, epoch=self.epoch, owner=self.owner, phase=state["phase"],
                             ssh_active=state["ssh_active"] - 1)
+
+    async def ssh_reconcile(self, expected):
+        """Correct ``ssh_active`` to the number of sessions this proxy actually holds.
+
+        Ambiguous acquire/release outcomes leave the durable counter skewed.
+        ``expected`` is a callback evaluated after the state is read, with no
+        await before the write: it returns the count of held sessions, or None
+        when an interlock operation is in flight (skip). This process is the
+        only writer of ``ssh_active`` (only ``ssh_acquire``/``ssh_release``
+        change it, and takeover is refused while it is non-zero), and the write
+        is a resourceVersion CAS, so a concurrent acquire/release cannot be
+        overwritten. Returns ``(found, written)`` or None when skipped.
+        """
+        state = await self.read()
+        if self.epoch is None or state["owner"] != self.owner or state["epoch"] != self.epoch or state["anchor"] != self.anchor:
+            self.lost = True
+            raise PermanentInterlockError("ownership was lost")
+        wanted = expected()
+        if wanted is None:
+            return None
+        if state["ssh_active"] != wanted:
+            await self._replace(state, epoch=self.epoch, owner=self.owner, phase=state["phase"],
+                                ssh_active=wanted)
+        return state["ssh_active"], wanted

@@ -46,6 +46,29 @@ class SshActivityTests(unittest.TestCase):
         self.activity.ended("aa:bb", at=1000.0)
         self.assertTrue(self.activity.is_idle("aa:bb"))
 
+    def test_total_active_sums_every_target(self):
+        self.activity.register("cc:dd", 1800)
+        self.activity.started("aa:bb")
+        self.activity.started("cc:dd")
+        self.activity.started("cc:dd")
+        self.assertEqual(self.activity.total_active(), 3)
+
+    def test_reconcile_count_is_withheld_while_an_interlock_call_is_in_flight(self):
+        self.activity.started("aa:bb")
+        self.assertEqual(self.activity.reconcile_count(), 1)
+        with self.activity.in_flight():
+            self.assertIsNone(self.activity.reconcile_count())
+            with self.activity.in_flight():
+                pass
+            self.assertIsNone(self.activity.reconcile_count())
+        self.assertEqual(self.activity.reconcile_count(), 1)
+
+    def test_in_flight_is_cleared_when_the_call_raises(self):
+        with self.assertRaises(RuntimeError):
+            with self.activity.in_flight():
+                raise RuntimeError("boom")
+        self.assertEqual(self.activity.reconcile_count(), 0)
+
     def test_one_of_two_sessions_ending_keeps_target_busy(self):
         self.activity.started("aa:bb")
         self.activity.started("aa:bb")

@@ -6,6 +6,7 @@ while a session on the other node stays open, and so a node only sleeps once
 the SSH idle threshold has elapsed since its last session.
 """
 
+import contextlib
 import time
 
 
@@ -13,6 +14,7 @@ class SshActivity:
     def __init__(self, clock=time.monotonic):
         self._clock = clock
         self._targets: dict[str, dict] = {}
+        self._in_flight = 0
 
     def register(self, key: str, idle_seconds: float) -> None:
         """Track a target. The idle clock starts now so a restart waits a full threshold."""
@@ -39,3 +41,19 @@ class SshActivity:
             return True
         return (target["active"] == 0
                 and self._clock() - target["last_end"] >= target["idle_seconds"])
+
+    def total_active(self) -> int:
+        return sum(target["active"] for target in self._targets.values())
+
+    @contextlib.contextmanager
+    def in_flight(self):
+        """Mark an interlock acquire/release as running (its outcome is not yet counted)."""
+        self._in_flight += 1
+        try:
+            yield
+        finally:
+            self._in_flight -= 1
+
+    def reconcile_count(self) -> int | None:
+        """Held sessions the durable counter should equal, or None while a call is in flight."""
+        return None if self._in_flight else self.total_active()

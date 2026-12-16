@@ -2,7 +2,7 @@ import asyncio
 import copy
 import unittest
 
-from wol_proxy.interlock import Interlock, InterlockError
+from wol_proxy.interlock import Interlock, InterlockError, PermanentInterlockError
 
 
 class FakeKubernetes:
@@ -162,6 +162,43 @@ class InterlockTests(unittest.IsolatedAsyncioTestCase):
         await self.first.claim()
         with self.assertRaises(InterlockError):
             await self.first.ssh_release()
+
+    async def test_ssh_release_failures_that_can_never_succeed_are_permanent(self):
+        await self.first.claim()
+        with self.assertRaises(PermanentInterlockError):
+            await self.first.ssh_release()  # nothing left to release
+        await self.first.ssh_acquire()
+        self.client.uid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"  # ConfigMap recreated
+        with self.assertRaises(PermanentInterlockError):
+            await self.first.ssh_release()
+
+    async def test_ssh_reconcile_corrects_a_skewed_counter_as_owner(self):
+        await self.first.claim()
+        await self.first.ssh_acquire()
+        await self.first.ssh_acquire()
+        self.assertEqual(await self.first.ssh_reconcile(lambda: 1), (2, 1))
+        self.assertEqual(self.client.data["ssh_active"], "1")
+        self.assertEqual(await self.first.ssh_reconcile(lambda: 1), (1, 1))
+        self.assertEqual(self.client.data["ssh_active"], "1")
+
+    async def test_ssh_reconcile_can_raise_a_counter_that_lost_an_increment(self):
+        await self.first.claim()
+        self.assertEqual(await self.first.ssh_reconcile(lambda: 2), (0, 2))
+        self.assertEqual(self.client.data["ssh_active"], "2")
+
+    async def test_ssh_reconcile_skips_when_the_caller_declines(self):
+        await self.first.claim()
+        await self.first.ssh_acquire()
+        self.assertIsNone(await self.first.ssh_reconcile(lambda: None))
+        self.assertEqual(self.client.data["ssh_active"], "1")
+
+    async def test_ssh_reconcile_never_writes_for_a_non_owner(self):
+        await self.first.claim()
+        await self.first.ssh_acquire()
+        second = Interlock(self.client)
+        with self.assertRaises(InterlockError):
+            await second.ssh_reconcile(lambda: 0)
+        self.assertEqual(self.client.data["ssh_active"], "1")
 
     async def test_coder_reservation_survives_takeover_and_blocks_suspend(self):
         workspace = "11111111-1111-1111-1111-111111111111"
