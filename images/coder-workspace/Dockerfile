@@ -2,7 +2,7 @@
 
 # Keep the toolchain bases pinned so published workspace-image digests are
 # reproducible and can be promoted into the Coder template unchanged.
-FROM node:24-trixie-slim@sha256:4d00acb4bcc42c454c4eb801526f7ad7f772ea3bd4fd168c5cc2e384abcbb9d4 AS node
+FROM node:24-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS node
 FROM ghcr.io/astral-sh/uv:0.9.25@sha256:13e233d08517abdafac4ead26c16d881cd77504a2c40c38c905cf3a0d70131a6 AS uv
 
 FROM debian:trixie-slim
@@ -44,13 +44,17 @@ RUN apt-get update \
     && echo '1b98a567f726f41540414aea4caf912699d53e248b29ccf8369cf553657b2374  /tmp/chezmoi.tar.gz' | sha256sum --check \
     && tar --extract --gzip --file /tmp/chezmoi.tar.gz --directory /usr/local/bin chezmoi \
     && rm /tmp/chezmoi.tar.gz \
-    && npm install --global @fission-ai/openspec@1.16.0 \
+    && npm install --global @fission-ai/openspec@1.16.0 @earendil-works/pi-coding-agent@1.9.1 \
+        @anthropic-ai/claude-code@2.1.341 \
     && npm cache clean --force \
     && groupadd --gid 1000 coder \
     && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash coder \
     && echo 'coder ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/coder \
     && chmod 0440 /etc/sudoers.d/coder \
     && install --directory --owner=coder --group=coder --mode=0755 /workspace /run/sshd
+
+# Claude Code is pinned above; it cannot update the root-owned global install.
+ENV DISABLE_AUTOUPDATER=1
 
 USER coder
 WORKDIR /home/coder

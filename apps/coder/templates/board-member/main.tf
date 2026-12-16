@@ -152,7 +152,7 @@ resource "kubernetes_pod_v1" "workspace" {
 
     container {
       name    = "dev"
-      image   = "ghcr.io/timosur/homelab/coder-workspace:sha-fd710c66858d82b465d6c2973345dd248e4677c9@sha256:db6aa41f4886ebef94e6a7915c6299e83b4d6eb154c647c625ac524e3be3a102"
+      image   = "ghcr.io/timosur/homelab/coder-workspace:sha-aa29b6224e98d689efcc2ac28e778ce7af028ccd@sha256:e8766ac65d3a2b8cbd453604c57044c1504810f68a931613ec8e9a094b491ede"
       command = ["sh", "-c", coder_agent.dev.init_script]
 
       security_context {

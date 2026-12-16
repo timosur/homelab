@@ -1,0 +1,87 @@
+---
+# Order: stop Postgres -> wake + shut down sleeping workers -> shut down workers -> shut down this host.
+# The Synology is shut down by hand afterwards; it must go last because Postgres lives on its iSCSI LUNs.
+
+- name: Discover CNPG clusters
+  ansible.builtin.shell: |
+    set -o pipefail
+    kubectl get clusters.postgresql.cnpg.io -A -o json | jq -c '[.items[] | {namespace: .metadata.namespace, cluster: .metadata.name}]'
+  args:
+    executable: /bin/bash
+  register: power_cnpg_raw
+  changed_when: false
+
+- name: Hibernate CNPG clusters
+  ansible.builtin.command: >-
+    kubectl annotate cluster {{ item.cluster }} -n {{ item.namespace }}
+    cnpg.io/hibernation=on --overwrite
+  loop: "{{ power_cnpg_raw.stdout | from_json }}"
+  loop_control:
+    label: "{{ item.namespace }}/{{ item.cluster }}"
+  changed_when: true
+
+- name: Wait until CNPG clusters are hibernated
+  ansible.builtin.command: >-
+    kubectl get cluster {{ item.cluster }} -n {{ item.namespace }}
+    -o 'jsonpath={.status.conditions[?(@.type=="cnpg.io/hibernation")].status}'
+  loop: "{{ power_cnpg_raw.stdout | from_json }}"
+  loop_control:
+    label: "{{ item.namespace }}/{{ item.cluster }}"
+  register: power_cnpg_state
+  until: power_cnpg_state.stdout == "True"
+  retries: 30
+  delay: 10
+  changed_when: false
+
+- name: Wake sleeping workers
+  ansible.builtin.command: wakeonlan {{ hostvars[item].wol_mac }}
+  loop: "{{ power_sleeping_workers }}"
+  changed_when: true
+
+- name: Wait for sleeping workers to come up
+  ansible.builtin.wait_for:
+    host: "{{ hostvars[item].ansible_host }}"
+    port: 22
+    timeout: "{{ power_wake_timeout }}"
+  loop: "{{ power_sleeping_workers }}"
+  register: power_woken
+  ignore_errors: true
+
+- name: Collect workers to shut down
+  ansible.builtin.set_fact:
+    power_shutdown_hosts: "{{ power_always_on_workers + (power_woken.results | rejectattr('failed') | map(attribute='item') | list) }}"
+    power_unwoken_hosts: "{{ power_woken.results | selectattr('failed') | map(attribute='item') | list }}"
+
+- name: Warn about workers that did not wake
+  ansible.builtin.debug:
+    msg: "{{ power_unwoken_hosts | join(', ') }} did not wake; they stay suspended and lose power in that state."
+  when: power_unwoken_hosts | length > 0
+
+- name: Shut down workers
+  ansible.builtin.shell: sleep 2 && shutdown -h now
+  delegate_to: "{{ item }}"
+  become: true
+  async: 30
+  poll: 0
+  loop: "{{ power_shutdown_hosts }}"
+  changed_when: true
+
+- name: Wait for workers to power off
+  ansible.builtin.wait_for:
+    host: "{{ hostvars[item].ansible_host }}"
+    port: 22
+    state: stopped
+    timeout: "{{ power_down_timeout }}"
+  loop: "{{ power_shutdown_hosts }}"
+
+- name: Next steps
+  ansible.builtin.debug:
+    msg:
+      - "All workers are off. This host ({{ inventory_hostname }}) shuts down in 1 minute."
+      - "After it is off: shut down the Synology from DSM, wait for it to power off, then cut the power."
+      - "To start again, run playbooks/power-on.yml (see its header for the order)."
+
+- name: Shut down this host
+  ansible.builtin.command: shutdown -h +1
+  become: true
+  changed_when: true

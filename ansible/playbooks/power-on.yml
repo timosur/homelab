@@ -1,0 +1,13 @@
+---
+# Power on the Synology first, then homelab-amd, then run on homelab-amd:
+#   ansible-playbook -i inventory.yml playbooks/power-on.yml
+
+# See roles/power-on/tasks/main.yml for the order and manual steps.
+- name: Power on the homelab
+  hosts: homelab-amd
+  gather_facts: false
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+
+  roles:
+    - power-on

@@ -1,0 +1,6 @@
+---
+# Sleeping workers are woken first so they shut down cleanly instead of losing power while suspended
+power_sleeping_workers: "{{ groups['desktop_workers'] + groups['gpu_workers'] }}"
+power_always_on_workers: "{{ groups['workers'] }}"
+power_wake_timeout: 300
+power_down_timeout: 300

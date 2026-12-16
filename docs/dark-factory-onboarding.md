@@ -124,16 +124,36 @@ suspend can require manual recovery; do not assume an SSH disconnect means suspe
 6. Sync `dark-factory-prerequisites`. Wait until its AppDBClaim, PostgreSQL runtime Role,
    ExternalSecrets, and generated owner/runtime connection Secrets are ready. The owner and app
    roles must be distinct; neither should have `CREATEROLE`. Verify database backup and restore.
-7. Pin image digests in `apps/dark-factory/values.yaml` to upstream release `v2026.11.9`, source
-   commit `d9a8d672f7f91df161b4692f7e5d3a03a564b7ad` (upgraded from `v2026.11.8` /
-   `3089ad9e2d4eba98f2421a978bf814acfabf05e4`). ArgoCD renders the chart from Git, where
-   `appVersion` is `0.0.0`, so every first-party image, both harness images (Claude Code `0.112.0`,
-   OpenCode `2.4.2`) and the GitHub plugin are pinned by digest; the harness digests match those
-   pinned by the published `2026.11.9` OCI chart. The image registry does not provide an
-   independent source attestation. Both amd64 and arm64 are present. `v2026.11.9` has no
-   breaking value changes; the control-plane Role now always grants `create` and `update` on
-   Secrets for per-persona SSH commit-signing keys (`df-persona-key-<id>`). It adds 3 SQL
-   migrations (through `20261128000001`: persona identity, question kinds, MCP servers).
+7. Pin image digests in `apps/dark-factory/values.yaml` to upstream release `v2026.12.4`, source
+   commit `1d1bb1726c32afd2fffc20918f666ae34313972b` (upgraded from `v2026.12.3` /
+   `7ed213d529694a7f494db6a0ec5c692b46c7fdcd`). ArgoCD renders the chart from Git, where
+   `appVersion` is `0.0.0`, so every first-party image, both harness images (Claude Code `0.115.1`,
+   OpenCode `2.5.1`) and the GitHub plugin are pinned by digest; the harness digests match those
+   pinned by the published `2026.12.4` OCI chart. The image registry does not provide an
+   independent source attestation. Both amd64 and arm64 are present. `v2026.12.3` → `v2026.12.4`
+   drops `image.testProject` (removed from the values schema, so the pin is gone too); health and
+   readiness probes of the control plane and gateway move to a private port `8081`. New values
+   keep their defaults: `sandbox.defaultImage` (unset), `sandboxNamespace.readOnlyDataSizeLimit`,
+   `runs.chatKeepAliveSeconds`, `gateway.holdSeconds` and `imageBuild`/`buildNamespace` (off; no
+   RBAC is rendered). `dataKey` defaults to `{}` (the control plane's own defaults are identical).
+   It adds 6 SQL migrations (through `20261215000002`: read-only workspaces, held egress
+   requests, question addressee, routines, image builds); rollback requires the pre-upgrade
+   database backup. `v2026.12.2` → `v2026.12.3`
+   has no breaking value changes and no RBAC changes; the HTTPRoute gains a `/minion/` rule with a
+   120 s request timeout (`httpRoute.minionTimeout`, default kept). It adds 5 SQL migrations
+   (through `20261211000002`: minion model usage and settings, skills, history search, memories);
+   rollback requires the pre-upgrade database backup. `v2026.11.9` → `v2026.12.2`
+   has no breaking value changes; new values `dataKey.*` (OAuth grant encryption, data key
+   `df-db-key-<id>` generated in the Kubernetes store) and `secretStore.*` keep their defaults.
+   The control-plane Role now also grants `delete` on Secrets, credential values are cached for
+   30 s (`secretStore.cacheTtlSeconds`), and `terminationGracePeriodSeconds` is 40 s. Newly
+   generated Secrets carry `app.kubernetes.io/managed-by=dark-factory` instead of
+   `dark-factory.io/persona-key` / `app.kubernetes.io/component=webhook-secret`. Back up the
+   `df-db-key-*` Secrets together with the database. It adds 6 SQL migrations (through
+   `20261207000001`: secret refs, credential kinds, OAuth grants, MCP OAuth); rollback requires
+   the pre-upgrade database backup. `v2026.11.9` granted the control-plane Role `create` and
+   `update` on Secrets for per-persona SSH commit-signing keys (`df-persona-key-<id>`) and added
+   3 SQL migrations (through `20261128000001`).
    `v2026.11.8` moved `sandboxNamespace.runtimeClassName` to
    `sandbox.runtimeClassName`, and the chart no longer renders the sandbox `LimitRange`; the
    previous defaults (requests 250m / 1Gi, limits 2 CPU / 4Gi) are now set explicitly on every
@@ -202,13 +222,13 @@ suspend can require manual recovery; do not assume an SSH disconnect means suspe
   `dark-factory-github` and `dark-factory-claude` in the UI, and configure the GitHub project for
   `https://github.com/timosur/homelab`. Build the credential-free, amd64-only
   `ghcr.io/timosur/homelab-dark-factory-project` image from the released
-  `claude-project:2026.11.9` base (previously `2026.11.8`). Pull requests validate it without
+  `claude-project:2026.12.2` base (previously `2026.11.9`). Pull requests validate it without
   publishing; `main` publishes
   `sha-<commit>` and `latest`. The first published SHA tag resolves to
   `sha256:5f5c70cb625703f4422afbd40cf1b3053b63fec9803180645e17cf01e9bac1ae`; configure
   the project with `ghcr.io/timosur/homelab-dark-factory-project` at that immutable digest, never
   `latest`. The released upstream base was observed at digest
-  `sha256:b08136c52ebf2f17d4c10edc45d9ba363fb4faae2c60c5e0cff6d09fe7c25a6a` (`2026.11.9`); after the
+  `sha256:a30a807e4786a4cc12ded532879d9de9d0ba07d87381588cae011a71786da646` (`2026.12.2`); after the
   rebuilt image publishes, update the project's image digest in the UI.
 - Verify branch protection requires human review, prevents direct pushes and PAT bypass, and
   prohibits agent merges. Review PR-triggered workflows. The Git proxy is not a substitute for

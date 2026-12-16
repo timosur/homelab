@@ -1,8 +1,8 @@
-# Platform Lab model, exposed as platform-lab-qwen38-flash-spark and forwarded as qwen38-flash-spark.
+# Platform Lab model, exposed as platform-lab-qwen4-spark and forwarded as qwen4-spark.
 apiVersion: agentgateway.dev/v1alpha1
 kind: AgentgatewayModel
 metadata:
-  name: platform-lab-qwen38-flash-spark
+  name: platform-lab-qwen4-spark
   namespace: agentgateway-system
 spec:
   parentRefs:
@@ -21,4 +21,4 @@ spec:
         - name: platform-lab-ca
     transformations:
       - field: model
-        expression: '"qwen38-flash-spark"'
+        expression: '"qwen4-spark"'

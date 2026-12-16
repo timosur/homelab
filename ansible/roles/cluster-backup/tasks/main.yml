@@ -212,6 +212,10 @@
   loop_control:
     label: "{{ item.0.namespace }}/{{ item.0.cluster }}/{{ item.1 }}"
   register: cnpg_backups
+  # retry transient kubectl exec stream drops
+  retries: 2
+  delay: 10
+  until: cnpg_backups.rc == 0
 
 - name: Backup CNPG cluster-wide roles and tablespaces
   ansible.builtin.shell: |
@@ -239,6 +243,10 @@
   loop_control:
     label: "{{ item.namespace }}/{{ item.cluster }}"
   register: cnpg_globals_backups
+  # retry transient kubectl exec stream drops
+  retries: 2
+  delay: 10
+  until: cnpg_globals_backups.rc == 0
 
 - name: Initialize CNPG manifest entries
   ansible.builtin.set_fact:

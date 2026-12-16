@@ -28,7 +28,7 @@ provider: Claude subscription (claude-token)
 model: claude-opus-5-5
 wire_api: anthropic-messages    # optional, default anthropic-messages
 context: 262144                 # optional, with max_output
-max_output: 8192                # optional, with context
+max_output: 65536               # optional, with context
 prompt_from: explorer.md        # optional: reuse the body of another persona file
 ---
 System prompt …
@@ -46,5 +46,5 @@ which delegates only to fallback personas.
 
 | Persona | Model |
 | --- | --- |
-| Orchestrator, Implementer, Reviewer (fallback) | `platform-lab-qwen38-flash-spark` |
-| Explorer, QA (fallback) | `platform-lab-qwen38-macs` |
+| Orchestrator, Implementer, Reviewer (fallback) | `platform-lab-qwen4-spark` |
+| Explorer, QA (fallback) | `platform-lab-qwen4-macs` |
