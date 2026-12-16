@@ -16,12 +16,17 @@
 # interlock, so the node may suspend under them. Closing that gap would need a
 # node firewall rule on port 2222 (not part of this change).
 #
-# UNVERIFIED: how Cilium presents hostPort traffic to policy (pod identity of
-# wol-proxy vs. host/remote-node identity after DNAT) depends on the CNI's
-# hostPort mode. Verify during spike task 4.1 that LAN SSH connects with this
-# policy in place, and whether a direct LAN connection to port 2222 is possible;
-# if wol-proxy traffic arrives as host/remote-node, the existing `host`
-# allowance already covers it.
+# Verified on rollout (Cilium kube-proxy-replacement, tunnel mode, BPF
+# masquerade): wol-proxy dials the node IP, so its traffic leaves homelab-amd
+# masqueraded to that node's IP (192.168.2.100) and reaches the sandbox with
+# the node's identity, not the wol-proxy pod identity. homelab-amd runs the
+# control plane, so Cilium labels it `kube-apiserver` (not `remote-node`), and
+# the fromEndpoints rule below never matches. The second rule therefore admits
+# the `kube-apiserver` entity on port 22. wol-proxy is pinned to homelab-amd
+# (nodeSelector in apps/wol-proxy/deployment.yaml); if it ever moves, this
+# must become `remote-node`. Side effect: any pod on homelab-amd that dials
+# <nodeIP>:2222 is also admitted (sshd is key-only). A direct LAN connection
+# to <nodeIP>:2222 arrives as `world` and is denied.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -36,6 +41,12 @@ spec:
         - matchLabels:
             k8s:io.kubernetes.pod.namespace: wol-proxy
             app: wol-proxy
+      toPorts:
+        - ports:
+            - port: "22"
+              protocol: TCP
+    - fromEntities:
+        - kube-apiserver
       toPorts:
         - ports:
             - port: "22"

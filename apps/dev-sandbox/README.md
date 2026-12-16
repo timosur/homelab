@@ -74,15 +74,19 @@ before removing the old entry.
 ## Network policy and bypass paths
 
 `allow-ingress-from-wol-proxy.yaml` allows the wol-proxy pods to reach sshd
-(port 22 behind hostPort 2222). It is **not** an exclusive allow-list: the
+(port 22 behind hostPort 2222). Because wol-proxy dials the node IP, Cilium
+masquerades the connection to homelab-amd's node IP, and it arrives with the
+`kube-apiserver` entity (homelab-amd is the control-plane node), so the policy
+also admits that entity on port 22. It is **not** an exclusive allow-list: the
 cluster-wide `default-deny-ingress` policy already admits the `host` entity
 (kubelet probes and node-originated traffic), pods of the same namespace, and
 the Envoy gateway namespace, and Cilium allow rules add up. Only wol-proxy
 sessions are counted by the power interlock, so an SSH connection that bypasses
 wol-proxy (for example a direct LAN connection to `<node-ip>:2222`, if the node
 and CNI let it through, or a connection originating on the node itself) is not
-tracked and the node may suspend under it. Use the entry ports 2201/2202. Whether
-a direct LAN connection to port 2222 is possible is to be checked in spike 4.1.
+tracked and the node may suspend under it. Use the entry ports 2201/2202. A
+direct LAN connection to `<node-ip>:2222` arrives as `world` and is denied
+(verified on rollout).
 
 ## Port map
 
@@ -90,7 +94,7 @@ a direct LAN connection to port 2222 is possible is to be checked in spike 4.1.
 | --- | --- | --- |
 | 2201 | home gateway listener `ssh-dev-gpu` → wol-proxy Service `dev-sandbox-ssh` | wake-on-connect SSH entry for **homelab-gpu**; wol-proxy proxies to `192.168.2.47:2222` |
 | 2202 | home gateway listener `ssh-dev-desktop` → wol-proxy Service `dev-sandbox-ssh` | wake-on-connect SSH entry for **homelab-amd-desktop**; wol-proxy proxies to `192.168.2.241:2222` |
-| 2222 | sandbox pod `hostPort` on the worker node | kubelet forwards to the sandbox's sshd (container port 22); intended to be dialed only by wol-proxy (see bypass paths above) |
+| 2222 | sandbox pod `hostPort` on the worker node | kubelet forwards to the sandbox's sshd (container port 22); dialed by wol-proxy; direct LAN access is denied (see bypass paths above) |
 
 Ports 2201/2202 are LAN-only: they are exposed through the home gateway
 (`networking/gateways/home/gateway.yaml`, `networking/tcproutes/home/`) and
