@@ -1,6 +1,5 @@
 """Serialize sandbox gate release with fenced desktop sleep."""
 
-import asyncio
 import time
 
 from aiohttp import ClientResponseError

@@ -136,44 +136,58 @@ def optional_boolean(config: dict, name: str) -> bool:
     return value
 
 
-def ssh_port(entry: dict, field: str, target: str) -> int:
-    value = entry.get(field)
+def present(raw: dict, mapping: dict[str, str]) -> dict:
+    """Map YAML keys to dataclass fields, omitting absent keys so defaults apply."""
+    return {attr: raw[key] for attr, key in mapping.items() if key in raw}
+
+
+def ssh_port(entry: dict, key: str, target: str) -> int:
+    value = entry.get(key)
     if type(value) is not int or not 1 <= value <= 65535:
-        raise ValueError(f"SSH target {target} {field} must be a port number")
+        raise ValueError(f"SSH target {target} {key} must be a port number")
     return value
 
 
-def ssh_positive_int(entry: dict, field: str, default: int, target: str) -> int:
-    value = entry.get(field, default)
-    if type(value) is not int or value <= 0:
-        raise ValueError(f"SSH target {target} {field} must be a positive integer")
-    return value
+def ssh_positive_int(entry: dict, key: str, target: str) -> None:
+    if key in entry and (type(entry[key]) is not int or entry[key] <= 0):
+        raise ValueError(f"SSH target {target} {key} must be a positive integer")
 
 
 def load_config(path: str) -> Config:
     with open(path) as f:
         raw = yaml.safe_load(f)
 
-    backends = []
-    for b in raw.get("backends", []):
-        backends.append(
-            BackendConfig(
-                name=b["name"],
-                listen_port=b["listenPort"],
-                target_host=b["targetHost"],
-                target_port=b["targetPort"],
-                wol_mac=b["wolMac"],
-                wol_host=b.get("wolHost", ""),
-                wol_broadcast=b.get("wolBroadcast", "192.168.2.255"),
-                idle_timeout_minutes=b.get("idleTimeoutMinutes", 30),
-                wake_timeout_seconds=b.get("wakeTimeoutSeconds", 120),
-                ssh_user=b.get("sshUser", ""),
-                ssh_key_path=b.get("sshKeyPath", "/secrets/ssh-key"),
-                cached_paths=b.get("cachedPaths", []),
-                cached_path_defaults=b.get("cachedPathDefaults", {}),
-            )
+    backend_keys = {
+        "wol_host": "wolHost", "wol_broadcast": "wolBroadcast",
+        "idle_timeout_minutes": "idleTimeoutMinutes", "wake_timeout_seconds": "wakeTimeoutSeconds",
+        "ssh_user": "sshUser", "ssh_key_path": "sshKeyPath",
+        "cached_paths": "cachedPaths", "cached_path_defaults": "cachedPathDefaults",
+    }
+    backends = [
+        BackendConfig(
+            name=b["name"],
+            listen_port=b["listenPort"],
+            target_host=b["targetHost"],
+            target_port=b["targetPort"],
+            wol_mac=b["wolMac"],
+            **present(b, backend_keys),
         )
+        for b in raw.get("backends", [])
+    ]
 
+    node_group_keys = {
+        "wol_host": "wolHost", "wol_broadcast": "wolBroadcast", "suspend_host": "suspendHost",
+        "ssh_user": "sshUser", "ssh_key_path": "sshKeyPath",
+        "idle_timeout_minutes": "idleTimeoutMinutes", "wake_timeout_seconds": "wakeTimeoutSeconds",
+        "health_check_host": "healthCheckHost", "sandbox_namespace": "sandboxNamespace",
+        "sandbox_instance": "sandboxInstance",
+        "sandbox_workspace_storage_class": "sandboxWorkspaceStorageClass",
+        "sandbox_workspace_delete_actor": "sandboxWorkspaceDeleteActor",
+        "kubernetes_node": "kubernetesNode",
+        "coder_workspace_namespace": "coderWorkspaceNamespace",
+        "coder_preflight_token_path": "coderPreflightTokenPath",
+        "power_ssh_user": "powerSshUser",
+    }
     node_groups = []
     for ng in raw.get("nodeGroups", []):
         pool = ng.get("sandboxPool")
@@ -209,26 +223,11 @@ def load_config(path: str) -> Config:
                 name=ng["name"],
                 listen_port=ng["listenPort"],
                 wol_mac=ng["wolMac"],
-                wol_host=ng.get("wolHost", ""),
-                wol_broadcast=ng.get("wolBroadcast", "192.168.2.255"),
-                suspend_host=ng.get("suspendHost", ""),
-                ssh_user=ng.get("sshUser", ""),
-                ssh_key_path=ng.get("sshKeyPath", "/secrets/ssh-key"),
-                idle_timeout_minutes=ng.get("idleTimeoutMinutes", 30),
-                wake_timeout_seconds=ng.get("wakeTimeoutSeconds", 120),
-                health_check_host=ng.get("healthCheckHost", ""),
                 backends=ng_backends,
-                sandbox_namespace=ng.get("sandboxNamespace", ""),
-                sandbox_instance=ng.get("sandboxInstance", ""),
-                sandbox_workspace_storage_class=ng.get("sandboxWorkspaceStorageClass", ""),
-                sandbox_workspace_delete_actor=ng.get("sandboxWorkspaceDeleteActor", ""),
-                kubernetes_node=ng.get("kubernetesNode", ""),
                 sandbox_admission_enabled=optional_boolean(ng, "sandboxAdmissionEnabled"),
                 sandbox_power_interlock_enabled=optional_boolean(ng, "sandboxPowerInterlockEnabled"),
-                coder_workspace_namespace=ng.get("coderWorkspaceNamespace", ""),
-                coder_preflight_token_path=ng.get("coderPreflightTokenPath", ""),
-                power_ssh_user=ng.get("powerSshUser", "dark-factory-power"),
                 sandbox_pool=pool,
+                **present(ng, node_group_keys),
             )
         )
 
@@ -252,16 +251,18 @@ def load_config(path: str) -> Config:
         if listen_port in taken_listen_ports:
             raise ValueError(f"SSH target {name} listenPort collides with another listener")
         taken_listen_ports.add(listen_port)
-        for field in ("targetHost", "wolMac", "wolHost", "sshUser"):
-            value = entry.get(field, "")
+        for key in ("targetHost", "wolMac", "wolHost", "sshUser"):
+            value = entry.get(key, "")
             if not isinstance(value, str) or not value:
-                raise ValueError(f"SSH target {name} requires {field}")
+                raise ValueError(f"SSH target {name} requires {key}")
         if entry["wolMac"].lower() in seen_macs:
             raise ValueError(f"duplicate SSH target MAC: {name}")
         seen_macs.add(entry["wolMac"].lower())
         if entry["targetHost"] in seen_hosts:
             raise ValueError(f"duplicate SSH target host: {name}")
         seen_hosts.add(entry["targetHost"])
+        ssh_positive_int(entry, "wakeTimeoutSeconds", name)
+        ssh_positive_int(entry, "idleTimeoutMinutes", name)
         ssh_targets.append(SshTargetConfig(
             name=name,
             listen_port=listen_port,
@@ -269,11 +270,11 @@ def load_config(path: str) -> Config:
             target_port=target_port,
             wol_mac=entry["wolMac"],
             wol_host=entry["wolHost"],
-            wol_broadcast=entry.get("wolBroadcast", "192.168.2.255"),
-            wake_timeout_seconds=ssh_positive_int(entry, "wakeTimeoutSeconds", 300, name),
-            idle_timeout_minutes=ssh_positive_int(entry, "idleTimeoutMinutes", 30, name),
             ssh_user=entry["sshUser"],
-            ssh_key_path=entry.get("sshKeyPath", "/secrets/ssh-key"),
+            **present(entry, {
+                "wol_broadcast": "wolBroadcast", "wake_timeout_seconds": "wakeTimeoutSeconds",
+                "idle_timeout_minutes": "idleTimeoutMinutes", "ssh_key_path": "sshKeyPath",
+            }),
         ))
 
     return Config(backends=backends, node_groups=node_groups, ssh_targets=ssh_targets)
