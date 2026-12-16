@@ -71,13 +71,26 @@ gateway IP keep separate entries. A host-key mismatch warning means the key
 directory was recreated or something is impersonating the node: investigate
 before removing the old entry.
 
+## Network policy and bypass paths
+
+`allow-ingress-from-wol-proxy.yaml` allows the wol-proxy pods to reach sshd
+(port 22 behind hostPort 2222). It is **not** an exclusive allow-list: the
+cluster-wide `default-deny-ingress` policy already admits the `host` entity
+(kubelet probes and node-originated traffic), pods of the same namespace, and
+the Envoy gateway namespace, and Cilium allow rules add up. Only wol-proxy
+sessions are counted by the power interlock, so an SSH connection that bypasses
+wol-proxy (for example a direct LAN connection to `<node-ip>:2222`, if the node
+and CNI let it through, or a connection originating on the node itself) is not
+tracked and the node may suspend under it. Use the entry ports 2201/2202. Whether
+a direct LAN connection to port 2222 is possible is to be checked in spike 4.1.
+
 ## Port map
 
 | Port | Where | Purpose |
 | --- | --- | --- |
 | 2201 | home gateway listener `ssh-dev-gpu` → wol-proxy Service `dev-sandbox-ssh` | wake-on-connect SSH entry for **homelab-gpu**; wol-proxy proxies to `192.168.2.47:2222` |
 | 2202 | home gateway listener `ssh-dev-desktop` → wol-proxy Service `dev-sandbox-ssh` | wake-on-connect SSH entry for **homelab-amd-desktop**; wol-proxy proxies to `192.168.2.241:2222` |
-| 2222 | sandbox pod `hostPort` on the worker node | kubelet forwards to the sandbox's sshd (container port 22); dialed only by wol-proxy |
+| 2222 | sandbox pod `hostPort` on the worker node | kubelet forwards to the sandbox's sshd (container port 22); intended to be dialed only by wol-proxy (see bypass paths above) |
 
 Ports 2201/2202 are LAN-only: they are exposed through the home gateway
 (`networking/gateways/home/gateway.yaml`, `networking/tcproutes/home/`) and

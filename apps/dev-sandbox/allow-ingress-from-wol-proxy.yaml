@@ -1,13 +1,27 @@
-# The cluster-wide default-deny-ingress policy covers the dev-sandbox
-# namespace, so only the wol-proxy SSH listener may reach the sandbox sshd.
-# wol-proxy dials <nodeIP>:2222; the hostPort maps to container port 22, which
-# is the port this policy opens.
+# Allows the wol-proxy SSH listener to reach the sandbox sshd. wol-proxy dials
+# <nodeIP>:2222; the hostPort maps to container port 22, which is the port this
+# policy opens.
+#
+# This policy does NOT make wol-proxy the only path to sshd. Cilium allow rules
+# add up, and the cluster-wide default-deny-ingress policy
+# (networking/cilium-network-policies/default-deny-ingress.yaml) already allows
+# ingress to this namespace from:
+#   - the `host` entity (kubelet probes and any node-originated traffic; it
+#     must stay, and depending on the hostPort mode it can also carry
+#     masqueraded LAN connections to <nodeIP>:2222),
+#   - pods in the same namespace (the two sandboxes), and
+#   - the envoy-gateway-system namespace.
+# SSH sessions that bypass wol-proxy (for example a direct LAN connection to
+# hostPort 2222, or a connection from the node itself) are not counted in the
+# interlock, so the node may suspend under them. Closing that gap would need a
+# node firewall rule on port 2222 (not part of this change).
 #
 # UNVERIFIED: how Cilium presents hostPort traffic to policy (pod identity of
 # wol-proxy vs. host/remote-node identity after DNAT) depends on the CNI's
 # hostPort mode. Verify during spike task 4.1 that LAN SSH connects with this
-# policy in place; if the source arrives as host/remote-node, widen the rule
-# with `fromEntities` (do not drop the default deny).
+# policy in place, and whether a direct LAN connection to port 2222 is possible;
+# if wol-proxy traffic arrives as host/remote-node, the existing `host`
+# allowance already covers it.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
