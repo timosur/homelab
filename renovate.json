@@ -71,12 +71,11 @@
       "automergeType": "branch"
     },
     {
-      "description": "Terraform providers and modules: never auto-merge, always review",
+      "description": "Terraform providers and modules: never auto-merge, always review (overrides the global :automergeMinor/:automergeBranch presets)",
       "matchManagers": [
         "terraform"
       ],
-      "automerge": false,
-      "automergeType": "pr"
+      "automerge": false
     },
     {
       "description": "Pin digest for custom images",
