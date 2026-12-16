@@ -1,6 +1,6 @@
 #!/bin/sh
 # Upserts every persona file (Markdown with YAML-like front matter) into the Dark Factory database.
-# Personas are matched by name. Personas removed from Git are left in the database: tasks
+# Personas are matched by handle (default: a slug of name, as Dark Factory derives it). Personas removed from Git are left in the database: tasks
 # reference them, so delete them in the UI if needed.
 set -eu
 
@@ -25,6 +25,12 @@ body() {
 count=0
 for file in /personas/*.md; do
   name="$(field name "$file")"
+  handle="$(field handle "$file")"
+  if [ -z "$handle" ]; then
+    # Same slug rule as the Dark Factory persona-identity migration.
+    handle="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]' | sed -e 's/[^a-z0-9][^a-z0-9]*/-/g' -e 's/^-*//' -e 's/-*$//' | cut -c1-39)"
+  fi
+  commit_email="$(field commit_email "$file")"
   description="$(field description "$file")"
   harness="$(field harness "$file")"
   provider="$(field provider "$file")"
@@ -42,7 +48,11 @@ for file in /personas/*.md; do
     echo "$file: set context and max_output together" >&2
     exit 1
   fi
-  for required in name harness provider model prompt; do
+  if ! printf '%s' "$handle" | grep -Eq '^[a-z0-9][a-z0-9-]{0,38}$'; then
+    echo "$file: invalid handle '$handle'" >&2
+    exit 1
+  fi
+  for required in name handle harness provider model prompt; do
     eval "value=\${$required}"
     if [ -z "$value" ]; then
       echo "$file: missing $required" >&2
@@ -53,6 +63,8 @@ for file in /personas/*.md; do
   psql --no-psqlrc --quiet \
     -v ON_ERROR_STOP=1 \
     -v name="$name" \
+    -v handle="$handle" \
+    -v commit_email="$commit_email" \
     -v description="$description" \
     -v harness="$harness" \
     -v provider="$provider" \
@@ -62,7 +74,7 @@ for file in /personas/*.md; do
     -v max_output="$max_output" \
     -v prompt="$prompt" \
     -f /sync/upsert.sql
-  echo "synced persona: $name ($harness, $model)"
+  echo "synced persona: $handle ($harness, $model)"
   count=$((count + 1))
 done
 echo "synced $count personas"

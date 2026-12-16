@@ -5,10 +5,11 @@ Version-controlled Dark Factory personas, modelled on the pi subagent workflow
 
 Dark Factory has no CRD or API for personas; they live only in its database. The
 `dark-factory-personas` ArgoCD application therefore renders each file in `personas/` into a
-ConfigMap and runs a `PostSync` Job that upserts them into the database by name. A change to a
+ConfigMap and runs a `PostSync` Job that upserts them into the database by handle. A change to a
 persona file changes the ConfigMap hash, which makes the auto-synced application run the Job again.
 
-- Personas defined here are owned by Git: UI edits are overwritten on the next sync.
+- Personas defined here are owned by Git: UI edits are overwritten on the next sync (the commit
+  email only when the file sets `commit_email`; signing keys are never touched).
 - Personas not defined here (created in the UI) are left alone.
 - Removing a file does not delete the persona, since tasks reference it. Delete it in the UI.
 - A missing model is registered on the provider. The provider and the model's wire API must exist.
@@ -21,7 +22,10 @@ persona file changes the ConfigMap hash, which makes the auto-synced application
 
 ```markdown
 ---
-name: Reviewer
+name: Reviewer                  # display name
+handle: reviewer                # optional, default: slug of name (unique, [a-z0-9-], max 39)
+commit_email: reviewer@example  # optional; default <handle>@dark-factory.localhost for new
+                                # personas, existing ones keep theirs
 description: At most 500 characters; agents read it through list_personas.
 harness: claude-code            # or opencode
 provider: Claude subscription (claude-token)
