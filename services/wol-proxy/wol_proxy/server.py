@@ -91,6 +91,17 @@ def build_ssh_listeners(config, groups):
     ]
 
 
+async def cancel_tasks(tasks) -> None:
+    """Cancel background tasks and wait until they have finished.
+
+    A cancelled task can be in the middle of an interlock write; closing the
+    listeners before it finishes could release the same claim twice.
+    """
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def reload_admission_tls(context: ssl.SSLContext) -> None:
     while True:
         await asyncio.sleep(300)
@@ -219,8 +230,7 @@ async def run(config_path: str) -> None:
     await stop.wait()
 
     log.info("Shutting down...")
-    for t in tasks:
-        t.cancel()
+    await cancel_tasks(tasks)
     for listener in ssh_listeners:
         await listener.close()
     for r in runners:

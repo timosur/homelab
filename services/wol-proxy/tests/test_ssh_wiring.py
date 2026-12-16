@@ -1,3 +1,4 @@
+import asyncio
 import os
 import tempfile
 import unittest
@@ -9,7 +10,7 @@ import yaml
 from test_pool_wiring import worker
 from wol_proxy.config import (BackendConfig, Config, NodeGroupConfig, SandboxPoolConfig,
                               SshTargetConfig, load_config)
-from wol_proxy.server import build_proxies, build_ssh_listeners
+from wol_proxy.server import build_proxies, build_ssh_listeners, cancel_tasks
 from wol_proxy.ssh_activity import SshActivity
 
 DESKTOP_MAC, GPU_MAC = "00:11:22:33:44:55", "00:11:22:33:44:66"
@@ -74,6 +75,33 @@ class SshWiringTests(unittest.TestCase):
         groups, _ = build_proxies(config)
         listeners = build_ssh_listeners(config, groups)
         self.assertEqual({listener.cfg.name for listener in listeners}, {"desktop", "gpu"})
+
+
+class CancelTasksTests(unittest.IsolatedAsyncioTestCase):
+    async def test_waits_for_cancelled_tasks_to_finish_their_cleanup(self):
+        finished = []
+
+        async def worker():
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.05)  # e.g. an interlock write completing
+                finished.append(True)
+                raise
+
+        task = asyncio.create_task(worker())
+        await asyncio.sleep(0)
+        await cancel_tasks([task])
+        self.assertEqual(finished, [True])
+        self.assertTrue(task.done())
+
+    async def test_tolerates_tasks_that_already_failed(self):
+        async def broken():
+            raise RuntimeError("boom")
+
+        task = asyncio.create_task(broken())
+        await asyncio.sleep(0)
+        await cancel_tasks([task])
 
 
 if __name__ == "__main__":
