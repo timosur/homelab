@@ -1,9 +1,14 @@
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
+import yaml
+
 from test_pool_wiring import worker
-from wol_proxy.config import BackendConfig, Config, NodeGroupConfig, SandboxPoolConfig, SshTargetConfig
+from wol_proxy.config import (BackendConfig, Config, NodeGroupConfig, SandboxPoolConfig,
+                              SshTargetConfig, load_config)
 from wol_proxy.server import build_proxies, build_ssh_listeners
 from wol_proxy.ssh_activity import SshActivity
 
@@ -58,6 +63,17 @@ class SshWiringTests(unittest.TestCase):
     def test_targets_require_exactly_one_interlocked_group(self):
         with self.assertRaises(ValueError):
             build_ssh_listeners(Config(ssh_targets=[ssh_target("gpu", GPU_MAC, 2201)]), [])
+
+    def test_deployed_config_maps_every_ssh_target_to_a_pool_worker(self):
+        root = Path(__file__).resolve().parents[3]
+        manifest = yaml.safe_load((root / "apps/wol-proxy/configmap.yaml").read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text(manifest["data"]["config.yaml"])
+            config = load_config(str(path))
+        groups, _ = build_proxies(config)
+        listeners = build_ssh_listeners(config, groups)
+        self.assertEqual({listener.cfg.name for listener in listeners}, {"desktop", "gpu"})
 
 
 if __name__ == "__main__":
