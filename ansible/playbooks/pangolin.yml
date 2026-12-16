@@ -1,0 +1,29 @@
+---
+# Install Pangolin (Pangolin + Gerbil + Traefik) on the Hetzner VM from infrastructure/pangolin.
+# See docs/runbooks/pangolin-hetzner-migration.md for the full migration.
+#
+# Prerequisites (from the repo root; needs `az login` for the Key Vault lookups):
+#   ansible-galaxy collection install -r ansible/requirements.yml
+#   export PANGOLIN_HOST=$(terraform -chdir=infrastructure/pangolin output -raw ipv4_address)
+#
+# Preview first, then apply (run from ansible/):
+#   ansible-playbook playbooks/pangolin.yml --check --diff
+#   ansible-playbook playbooks/pangolin.yml
+#
+# One-time restore of the old server's config/ directory (controller path, tar.gz):
+#   ansible-playbook playbooks/pangolin.yml -e pangolin_restore_archive=/path/to/pangolin-config.tgz
+#
+# The server secret and ACME email come from Key Vault `homelab-timosur` (secrets
+# `pangolin-server-secret`, `pangolin-letsencrypt-email`). Override either with `-e`.
+# The config.yml diff is hidden on purpose (no_log): it contains the server secret.
+- name: Install Pangolin
+  hosts: pangolin
+  gather_facts: true
+  become: true
+  vars:
+    pangolin_server_secret: >-
+      {{ lookup('pipe', 'az keyvault secret show --vault-name homelab-timosur -n pangolin-server-secret --query value -o tsv') }}
+    pangolin_letsencrypt_email: >-
+      {{ lookup('pipe', 'az keyvault secret show --vault-name homelab-timosur -n pangolin-letsencrypt-email --query value -o tsv') }}
+  roles:
+    - pangolin
