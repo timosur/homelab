@@ -7,7 +7,7 @@ Date: 2026-12-13. Branch: `feat/ssh-dev-sandboxes` (PR against main).
 - **Task group 3 (wol-proxy SSH entry point)** — complete:
   validated SSH node-group config (`34bbdd7`), wake-on-connect raw TCP SSH
   listener (`fb341fd`), `ssh_active` interlock counter with idle-inactivity
-  suspend (`75144e2`). wol-proxy suite after the review-fix round: 278 passed, 5
+  suspend (`75144e2`). wol-proxy suite after the review-fix round: 302 passed, 5
   skipped, 208 subtests (run with `uv run --with pytest pytest` from
   `services/wol-proxy`).
 - **Manifests (committed, dry-run validated against live CRDs)**:
@@ -46,6 +46,15 @@ Date: 2026-12-13. Branch: `feat/ssh-dev-sandboxes` (PR against main).
   its last session ends. Without per-target state the coordinator falls back to
   the shared counter. Restarting wol-proxy resets the in-memory idle clocks to
   "now" (a full threshold must pass before any SSH-managed node sleeps).
+- **Second round**: bytes always pass through the session lock (no forwarding
+  while an idle release is in flight; activity during a release re-acquires),
+  a cancelled release is treated as unknown rather than retried, permanent
+  release errors are dropped after one log line, and the idle watcher
+  reconciles the shared `ssh_active` counter with the sessions this proxy
+  holds every 10 ticks (safe: only `ssh_acquire`/`ssh_release` write the
+  counter, from the single owning proxy, with resourceVersion CAS). Sessions
+  that bypass wol-proxy (direct LAN connection to hostPort 2222) are not
+  tracked; see `apps/dev-sandbox/README.md`.
 - **Image/manifests**: no baked-in SSH host keys (stable per-node key on a
   hostPath, asserted in CI); NoExecute not-ready/unreachable tolerations;
   resource limits; dev-sandbox ingress CiliumNetworkPolicy; named wol-proxy SSH
