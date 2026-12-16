@@ -1,0 +1,6 @@
+# Copy to backend.hcl (git-ignored) and fill in the values from the README bootstrap.
+resource_group_name  = "rg-homelab-tfstate"
+storage_account_name = "sthomelabtfstate0000" # globally unique, 3-24 lowercase alphanumerics
+container_name       = "tfstate"
+key                  = "pangolin/terraform.tfstate"
+use_azuread_auth     = true # RBAC (Storage Blob Data Contributor) instead of storage account keys

@@ -71,6 +71,13 @@
       "automergeType": "branch"
     },
     {
+      "description": "Terraform providers and modules: never auto-merge, always review (overrides the global :automergeMinor/:automergeBranch presets)",
+      "matchManagers": [
+        "terraform"
+      ],
+      "automerge": false
+    },
+    {
       "description": "Pin digest for custom images",
       "pinDigests": true,
       "automerge": false,
@@ -90,6 +97,19 @@
         "/:latest$/",
         "/:main$/"
       ]
+    },
+    {
+      "description": "Pangolin migrations are forward-only: never auto-merge the Pangolin stack",
+      "matchPackageNames": [
+        "fosrl/pangolin",
+        "fosrl/gerbil",
+        "fosrl/badger",
+        "traefik"
+      ],
+      "matchFileNames": [
+        "ansible/roles/pangolin/defaults/main.yml"
+      ],
+      "automerge": false
     },
     {
       "description": "Require review for Argo CD upgrades",
@@ -137,6 +157,16 @@
       ],
       "datasourceTemplate": "docker",
       "versioningTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Update Pangolin stack versions in the Ansible role defaults",
+      "managerFilePatterns": [
+        "/^ansible/roles/pangolin/defaults/main\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>[a-z-]+) depName=(?<depName>\\S+)\\n\\w+: \"(?<currentValue>[^\"]+)\""
+      ]
     }
   ],
   "vulnerabilityAlerts": {

@@ -16,6 +16,7 @@ My HomeLab running on a local K3s cluster with GitOps workflow.
 - **Observability and Security**: Monitoring stack, Hubble, Tetragon, Trivy Operator, Kured for node reboots
 - **Databases**: CloudNativePG, with Crossplane-provisioned per-app databases
 - **AI / Agents**: AgentGateway, Dark Factory sandboxes (Kata) with a wake-on-LAN proxy
+- **Cloud**: Terraform-managed Hetzner VM for the self-hosted Pangolin server (`infrastructure/pangolin/`)
 - **Dependency Updates**: Renovate Bot for automated image and chart updates
 
 ## Repository Structure
@@ -36,6 +37,7 @@ homelab/
 │   │   ├── k3s-cluster.yml
 │   │   ├── k3s-update.yml
 │   │   ├── node-hardening.yml
+│   │   ├── pangolin.yml
 │   │   ├── power-off.yml       # Clean shutdown of the whole lab
 │   │   └── power-on.yml        # Preflight + guided start-up order
 │   └── roles/
@@ -56,6 +58,7 @@ homelab/
 │       ├── k3s-update/
 │       ├── k3s-worker/
 │       ├── node-hardening/
+│       ├── pangolin/          # Pangolin + Gerbil + Traefik on the Hetzner VM
 │       ├── power-off/
 │       ├── power-on/
 │       └── wakeonlan/
@@ -110,7 +113,9 @@ homelab/
 ├── docs/                       # Docs (e.g. dark-factory-onboarding.md)
 │   ├── adr/                   # Architecture decision records
 │   ├── plans/                 # Plans
+│   ├── runbooks/              # Operational runbooks (Pangolin migration)
 │   └── specs/                 # Design specs
+├── infrastructure/             # Terraform (Hetzner VM for self-hosted Pangolin; installed by ansible/roles/pangolin)
 ├── images/                     # Container images (dark-factory-project, coder-workspace)
 ├── openspec/                   # OpenSpec specs and change records
 ├── product/                    # Product glossary (GLOSSARY.md)

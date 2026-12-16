@@ -57,18 +57,6 @@ jobs:
           # Validate all YAML files in apps/ directory
           find apps/ -name "*.yaml" -o -name "*.yml" | xargs -I {} sh -c 'echo "Validating {}" && kubeval {} || echo "Validation failed for {}"'
 
-      - name: Validate Terraform
-        if: contains(github.head_ref, 'terraform')
-        uses: hashicorp/setup-terraform@v4
-        with:
-          terraform_version: latest
-
-      - name: Terraform fmt check
-        if: contains(github.head_ref, 'terraform')
-        run: |
-          cd infrastructure
-          terraform fmt -check -recursive
-
       - name: Comment on PR with validation results
         if: always()
         uses: actions/github-script@v9
@@ -80,5 +68,5 @@ jobs:
               issue_number: context.issue.number,
               owner: context.repo.owner,
               repo: context.repo.repo,
-              body: `## Renovate PR Validation\n\n${validationStatus}\n\nThis PR was validated for:\n- Kubernetes manifests\n- Terraform formatting\n- Basic syntax checks`
+              body: `## Renovate PR Validation\n\n${validationStatus}\n\nThis PR was validated for:\n- Kubernetes manifests\n- Basic syntax checks`
             });
