@@ -60,7 +60,10 @@ jobs:
             sshd -t
             grep -q "^PasswordAuthentication no" /etc/ssh/sshd_config.d/dev-sandbox.conf
             grep -q "^PermitRootLogin no" /etc/ssh/sshd_config.d/dev-sandbox.conf
-            grep -q "^AuthorizedKeysFile /etc/ssh/authorized_keys/authorized_keys" /etc/ssh/sshd_config.d/dev-sandbox.conf
+            grep -q "^AuthorizedKeysCommand /usr/bin/cat /etc/ssh/authorized_keys/authorized_keys" /etc/ssh/sshd_config.d/dev-sandbox.conf
+            grep -q "^AllowUsers dev$" /etc/ssh/sshd_config.d/dev-sandbox.conf
+            # A locked account ("!") is rejected by sshd even for key auth.
+            test "$(getent shadow dev | cut -d: -f2)" = "*"
             test ! -e /home/dev/.ssh
             test ! -e /root/.kube/config
             test ! -e /root/.gitconfig
@@ -94,6 +97,38 @@ jobs:
           echo "volume A: ${first} then ${second}; volume B: ${other}"
           test "${first}" = "${second}"
           test "${first}" != "${other}"
+
+      - name: Validate key login as dev with a ConfigMap-style authorized_keys mount
+        run: |
+          set -eu
+          work="$(mktemp -d)"
+          ssh-keygen -q -t ed25519 -N "" -f "${work}/id"
+          # Mimic the kubelet ConfigMap layout: a world-writable directory with a
+          # ..data symlink. StrictModes would reject an AuthorizedKeysFile here.
+          mkdir -p "${work}/keys/..2026_01_01" "${work}/home" "${work}/hostkeys"
+          cp "${work}/id.pub" "${work}/keys/..2026_01_01/authorized_keys"
+          ln -s ..2026_01_01 "${work}/keys/..data"
+          ln -s ..data/authorized_keys "${work}/keys/authorized_keys"
+          chmod 0777 "${work}/keys"
+          cid="$(docker run --detach --rm --platform linux/amd64 \
+            --publish 127.0.0.1::22 \
+            --volume "${work}/keys:/etc/ssh/authorized_keys:ro" \
+            --volume "${work}/hostkeys:/etc/ssh/host-keys" \
+            --volume "${work}/home:/home/dev" \
+            "${LOCAL_IMAGE}")"
+          port="$(docker port "${cid}" 22/tcp | head -n1 | sed 's/.*://')"
+          ok=""
+          for _ in $(seq 1 30); do
+            if out="$(ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "${work}/id" \
+                -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -p "${port}" dev@127.0.0.1 'whoami' 2>/dev/null)"; then
+              ok="${out}"; break
+            fi
+            sleep 1
+          done
+          docker logs "${cid}" | tail -n 20
+          docker stop "${cid}" > /dev/null
+          test "${ok}" = "dev"
 
   publish:
     needs: validate

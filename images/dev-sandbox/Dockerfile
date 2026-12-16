@@ -52,6 +52,7 @@ RUN apt-get update \
     && rm /tmp/helm.tar.gz \
     && groupadd --gid 1000 dev \
     && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash dev \
+    && usermod --password '*' dev \
     && echo 'dev ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/dev \
     && chmod 0440 /etc/sudoers.d/dev \
     && install --directory --owner=dev --group=dev --mode=0755 /home/dev /etc/ssh/authorized_keys \
@@ -61,13 +62,22 @@ RUN apt-get update \
         'KbdInteractiveAuthentication no' \
         'PermitRootLogin no' \
         'PubkeyAuthentication yes' \
-        'AuthorizedKeysFile /etc/ssh/authorized_keys/authorized_keys' \
+        'AllowUsers dev' \
+        'AuthorizedKeysFile none' \
+        'AuthorizedKeysCommand /usr/bin/cat /etc/ssh/authorized_keys/authorized_keys' \
+        'AuthorizedKeysCommandUser nobody' \
         'HostKey /etc/ssh/host-keys/ssh_host_ed25519_key' \
         'UsePAM no' \
         'X11Forwarding no' \
         > /etc/ssh/sshd_config.d/dev-sandbox.conf \
     && chmod 0644 /etc/ssh/sshd_config.d/dev-sandbox.conf
 
+# useradd leaves the dev password locked ("!"); with UsePAM no, sshd rejects a
+# locked account even for key auth, so it is set to "*" (no password login, but
+# not locked). Keys are read through AuthorizedKeysCommand because the kubelet
+# mounts the ConfigMap in a world-writable directory, which StrictModes rejects
+# for an AuthorizedKeysFile; AllowUsers limits those keys to dev.
+#
 # The container runs as root so sshd can bind port 22 and drop privileges per
 # connection. The entrypoint generates the SSH host key on first start into
 # /etc/ssh/host-keys (a persistent per-node hostPath, so the key is stable and
