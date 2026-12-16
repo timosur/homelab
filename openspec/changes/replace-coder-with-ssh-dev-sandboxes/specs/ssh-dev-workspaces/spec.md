@@ -30,7 +30,7 @@ two nodes.
 
 ### Requirement: Plain-key SSH authentication
 Each sandbox SHALL run an SSH server that authenticates connections only with SSH public keys
-provisioned from Kubernetes Secrets. No password authentication, OIDC login, or proxy-issued
+provisioned from a Kubernetes ConfigMap that holds public keys only. No password authentication, OIDC login, or proxy-issued
 credentials SHALL be part of the access path, and the same authorized key set SHALL work from
 the user's local machine, RWE machine, and private MacBook.
 

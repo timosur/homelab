@@ -15,8 +15,8 @@ specified by `ssh-dev-workspaces`.
 
 ### Requirement: Managed Coder persistence and secrets
 **Reason**: The Coder control plane and its dedicated database are removed.
-**Migration**: No replacement control plane exists; sandbox SSH keys are provisioned as
-Kubernetes Secrets per `ssh-dev-workspaces`.
+**Migration**: No replacement control plane exists; sandbox SSH public keys are provisioned in a
+Kubernetes ConfigMap per `ssh-dev-workspaces`.
 
 ### Requirement: Persistent desktop development workspace
 **Reason**: Per-member Coder workspaces on Kubernetes with Synology ReadWriteOnce volumes are

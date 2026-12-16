@@ -9,7 +9,7 @@
 
 - [ ] 2.1 Build the dev sandbox image (Debian/Ubuntu base, OpenSSH server, git, uv/Python, Node.js, kubectl, Kustomize, Helm, Ansible) with a Dockerfile under `images/`; verify the image builds and sshd starts in a local Kata test
 - [ ] 2.2 Add AgentSandbox manifests for `homelab-gpu` and `homelab-amd-desktop` (nodeSelector/tolerations, Kata runtimeClass, hostPort, hostPath home on the node data disk, AuthorizedKeys secret mount) under `apps/`; verify `kustomize build` renders and both sandboxes reach Running with distinct home data
-- [ ] 2.3 Provision the user SSH public keys via Secret and document key rotation in the app README; verify key-based login succeeds and password/agent-free fallback is rejected in sshd config
+- [ ] 2.3 Provision the user SSH public keys via ConfigMap and document key rotation in the app README; verify key-based login succeeds and password/agent-free fallback is rejected in sshd config
 
 ## 3. wol-proxy SSH entry point
 

@@ -12,7 +12,7 @@ while keeping the demand-powered GPU and desktop workers.
 
 - Add a persistent development sandbox on each of `homelab-gpu` and `homelab-amd-desktop`:
   one AgentSandbox per node, Kata runtime class (as Dark Factory uses), sshd, and its home
-  directory on node-local storage. Authorized keys come from a Secret; no other auth.
+  directory on node-local storage. Authorized public keys come from a ConfigMap; no other auth.
 - Extend wol-proxy with a LAN-only SSH entry point: a raw TCP listener with port-per-target
   routing (one port per node group). On connection it sends the WoL magic packet, waits for
   the node's sandbox endpoint, then proxies bytes; SSH authentication stays end-to-end keys.
@@ -50,7 +50,7 @@ while keeping the demand-powered GPU and desktop workers.
   `coder_trust.py` and their wiring; tests updated.
 - `apps/coder`, `networking/httproutes/home/coder*.yaml`, `networking/gateways/home/coder-*`,
   `networking/cilium-network-policies/home/coder-*`, `images/coder-workspace`: deleted; a new
-  dev-sandbox app (AgentSandbox manifests + SSH key Secret) and home-gateway TCP routes are
+  dev-sandbox app (AgentSandbox manifests + SSH public-key ConfigMap) and home-gateway TCP routes are
   added.
 - `ansible`: worker configuration for the sandbox host endpoint (e.g. hostPort/sshd exposure),
   reusing the existing `wakeonlan` and power-guard roles; Coder-specific playbooks/roles

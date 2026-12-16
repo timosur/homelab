@@ -11,7 +11,7 @@ Date: 2026-12-13. Branch: `feat/ssh-dev-sandboxes` (PR against main).
   skipped, 208 subtests (run with `uv run --with pytest pytest` from
   `services/wol-proxy`).
 - **Manifests (committed, dry-run validated against live CRDs)**:
-  - `apps/dev-sandbox/` — namespace, `authorized-keys` Secret, one Sandbox CR
+  - `apps/dev-sandbox/` — namespace, `authorized-keys` ConfigMap, one Sandbox CR
     per worker (Kata, hostPort 2222, hostPath home), ArgoCD app wiring
     (`6a6bdfa`)
   - `apps/wol-proxy/` — `dev-sandbox-ssh` Service, SSH config, envoy ingress
@@ -50,10 +50,6 @@ Date: 2026-12-13. Branch: `feat/ssh-dev-sandboxes` (PR against main).
   hostPath, asserted in CI); NoExecute not-ready/unreachable tolerations;
   resource limits; dev-sandbox ingress CiliumNetworkPolicy; named wol-proxy SSH
   ports; authorized keys ship as a ConfigMap.
-- **Deviations from `design.md`/`specs/ssh-dev-workspaces`**: the design and spec
-  still say authorized keys come from a Kubernetes *Secret*; the manifests now
-  use a ConfigMap because the content is public keys only. The spec/design text
-  was not edited and needs an owner decision before archiving.
 - `gateway.networking.k8s.io/v1` TCPRoute is correct: `gateway-helm` 1.9.3
   bundles Gateway API v1.6.1 experimental CRDs where `tcproutes` serves `v1`
   (storage) and `v1alpha2`.

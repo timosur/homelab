@@ -59,11 +59,12 @@ on homelab-amd (new component, duplicates wol-proxy knowledge), PROXY-protocol/t
 negotiation on one port (rejected: TCP can't inspect SSH; port-per-target is simpler and was
 chosen by the user).
 
-### 4. Auth: user SSH public keys in a Kubernetes Secret mounted as authorized_keys
-Single-user: per-device public keys go into one Secret; private keys never leave the laptops.
-The Secret values are public keys (not sensitive), but a Secret keeps the sandbox manifests and
-rotation story uniform with the rest of the repo. Alternatives: ConfigMap (arguably fine since
-public keys aren't secret; Secret chosen for consistency), Certs/OIDC (explicitly out).
+### 4. Auth: user SSH public keys in a Kubernetes ConfigMap mounted as authorized_keys
+Single-user: per-device public keys go into one ConfigMap; private keys never leave the laptops.
+The values are public keys (not sensitive), so a ConfigMap is used (owner decision); it must
+only ever hold public keys, never private keys or other credentials. Alternatives: a Secret
+(rejected: nothing here is secret, and it would suggest otherwise), Certs/OIDC (explicitly
+out).
 
 ### 5. Storage: hostPath directory on the node's data disk
 Each sandbox mounts a dedicated directory on the node's existing `/home` data disk (survives
