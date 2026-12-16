@@ -1,5 +1,6 @@
 """Serialize sandbox gate release with fenced desktop sleep."""
 
+import logging
 import time
 
 from aiohttp import ClientResponseError
@@ -10,6 +11,9 @@ from .power_client import PowerClientError
 from .workspace import WorkspaceBusy
 from .coder_admission import GATE as CODER_GATE, workspace_id
 from .admission import gates
+
+
+log = logging.getLogger("wol-proxy")
 
 
 def leases_advanced(previous, current):
@@ -34,6 +38,7 @@ class SleepCoordinator:
         # durable shared ``ssh_active`` counter blocks suspension of every worker.
         self.ssh_activity = ssh_activity
         self.worker_keys = tuple(worker_keys)
+        self._fallback_warnings = set()
         self.clock = clock
         self.accepting = False
         self.fenced_epoch = None
@@ -42,9 +47,19 @@ class SleepCoordinator:
         self.last_pool_sleep_attempt = float("-inf")
         self.needs_retire = False
 
+    def _warn_once(self, reason):
+        if reason not in self._fallback_warnings:
+            self._fallback_warnings.add(reason)
+            log.warning("SSH idle decisions fall back to the shared ssh_active counter "
+                        "for every worker: %s", reason)
+
     def _ssh_idle(self, state, count):
         """Per worker: no SSH session open and the SSH idle threshold has passed."""
         if self.ssh_activity is None or len(self.worker_keys) != count:
+            if self.ssh_activity is not None:
+                self._warn_once(f"{len(self.worker_keys)} worker keys for {count} workers")
+            elif state["ssh_active"]:
+                self._warn_once("no per-target SSH state")
             return (not state["ssh_active"],) * count
         return tuple(self.ssh_activity.is_idle(key) for key in self.worker_keys)
 

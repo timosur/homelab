@@ -118,6 +118,31 @@ class PoolWithoutTrackerTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("suspend", [call.args[0] for call in client.call.await_args_list])
 
 
+class FallbackWarningTests(unittest.IsolatedAsyncioTestCase):
+    def coordinator(self, **kwargs):
+        return SleepCoordinator(proxy(), SimpleNamespace(), Interlock(FakeKubernetes()),
+                                SimpleNamespace(), AsyncMock(), **kwargs)
+
+    def test_scalar_fallback_with_open_sessions_warns_once(self):
+        coordinator = self.coordinator()
+        with self.assertLogs("wol-proxy", "WARNING") as logs:
+            self.assertEqual(coordinator._ssh_idle({"ssh_active": 1}, 2), (False, False))
+            coordinator._ssh_idle({"ssh_active": 1}, 2)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("shared ssh_active counter", logs.output[0])
+
+    def test_no_warning_without_sessions_when_ssh_is_not_configured(self):
+        coordinator = self.coordinator()
+        with self.assertNoLogs("wol-proxy", "WARNING"):
+            self.assertEqual(coordinator._ssh_idle({"ssh_active": 0}, 2), (True, True))
+
+    def test_worker_key_count_mismatch_warns_even_without_sessions(self):
+        coordinator = self.coordinator(ssh_activity=SshActivity(), worker_keys=(DESKTOP,))
+        with self.assertLogs("wol-proxy", "WARNING") as logs:
+            self.assertEqual(coordinator._ssh_idle({"ssh_active": 0}, 2), (True, True))
+        self.assertIn("1 worker keys for 2 workers", logs.output[0])
+
+
 class SingleNodeSshTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.kubernetes = FakeKubernetes()
