@@ -36,7 +36,8 @@ homelab/
 │   │   ├── home-mount.yml
 │   │   ├── k3s-cluster.yml
 │   │   ├── k3s-update.yml
-│   │   └── node-hardening.yml
+│   │   ├── node-hardening.yml
+│   │   └── pangolin.yml
 │   └── roles/
 │       ├── amd-gpu/
 │       ├── amdgpu-runtime-pm/
@@ -55,6 +56,7 @@ homelab/
 │       ├── k3s-update/
 │       ├── k3s-worker/
 │       ├── node-hardening/
+│       ├── pangolin/          # Pangolin + Gerbil + Traefik on the Hetzner VM
 │       └── wakeonlan/
 ├── apps/                       # Application definitions and ArgoCD apps
 │   ├── _argocd/               # ArgoCD Application manifests
@@ -107,8 +109,9 @@ homelab/
 ├── docs/                       # Docs (e.g. dark-factory-onboarding.md)
 │   ├── adr/                   # Architecture decision records
 │   ├── plans/                 # Plans
+│   ├── runbooks/              # Operational runbooks (Pangolin migration)
 │   └── specs/                 # Design specs
-├── infrastructure/             # Terraform (Hetzner VM for self-hosted Pangolin)
+├── infrastructure/             # Terraform (Hetzner VM for self-hosted Pangolin; installed by ansible/roles/pangolin)
 ├── images/                     # Container images (dark-factory-project, coder-workspace)
 ├── openspec/                   # OpenSpec specs and change records
 ├── product/                    # Product glossary (GLOSSARY.md)

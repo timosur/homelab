@@ -3,10 +3,12 @@
 Provisions the VM that will host the self-hosted Pangolin server (Pangolin + Gerbil + Traefik).
 This stack only creates the infrastructure: server, stable primary IPv4/IPv6, firewall, SSH key and
 a minimal cloud-init (admin user, SSH hardening, unattended security upgrades, Docker Engine +
-compose plugin). Pangolin itself is installed later by an Ansible role.
+compose plugin). Pangolin itself is installed by the Ansible role `ansible/roles/pangolin`
+(`ansible/playbooks/pangolin.yml`); see the migration runbook
+[`docs/runbooks/pangolin-hetzner-migration.md`](../../docs/runbooks/pangolin-hetzner-migration.md).
 
 Docker is installed by cloud-init because the base host prerequisites belong to the VM; Pangolin's own
-configuration and containers are deployed later by Ansible.
+configuration and containers are deployed by Ansible.
 
 Applying is manual. The workflow `.github/workflows/terraform-pangolin.yaml` runs on pull requests and pushes
 to `main` that touch `infrastructure/**`: `terraform fmt -check`, `init -backend=false`, `validate` and
@@ -110,4 +112,6 @@ the firewall only admits SSH from `ssh_allowed_cidrs`.
 
 This change does not touch DNS. `api.pangolin.timosur.com` and `app.pangolin.timosur.com` keep pointing at
 the current host (see `apps/pangolin-newt/cronjob.yaml`) and are switched to the
-`ipv4_address`/`ipv6_address` outputs only during the later migration, so Newt keeps working without re-enrollment.
+`ipv4_address`/`ipv6_address` outputs only during the migration (see the runbook), so Newt keeps working without
+re-enrollment. The Ansible inventory takes the VM address from `PANGOLIN_HOST`:
+`export PANGOLIN_HOST=$(terraform output -raw ipv4_address)`.
