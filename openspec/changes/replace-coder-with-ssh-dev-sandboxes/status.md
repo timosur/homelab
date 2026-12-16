@@ -7,8 +7,9 @@ Date: 2026-12-13. Branch: `feat/ssh-dev-sandboxes` (PR against main).
 - **Task group 3 (wol-proxy SSH entry point)** — complete:
   validated SSH node-group config (`34bbdd7`), wake-on-connect raw TCP SSH
   listener (`fb341fd`), `ssh_active` interlock counter with idle-inactivity
-  suspend (`75144e2`). wol-proxy suite: 236 passed, 5 skipped, 208 subtests
-  (run with `PYTHONPATH=. uv run pytest` from `services/wol-proxy`).
+  suspend (`75144e2`). wol-proxy suite after the review-fix round: 278 passed, 5
+  skipped, 208 subtests (run with `uv run --with pytest pytest` from
+  `services/wol-proxy`).
 - **Manifests (committed, dry-run validated against live CRDs)**:
   - `apps/dev-sandbox/` — namespace, `authorized-keys` Secret, one Sandbox CR
     per worker (Kata, hostPort 2222, hostPath home), ArgoCD app wiring
@@ -25,6 +26,40 @@ Date: 2026-12-13. Branch: `feat/ssh-dev-sandboxes` (PR against main).
   internet-facing route config.
 - **Diagnostics recorded**: `spike-findings.md` (GPU outage evidence, desktop
   WoL verified working, SSH topology).
+
+## Review-fix round (PR #60)
+
+- **wol-proxy SSH listener** (`ssh.py`): any interlock error (including
+  `aiohttp.ClientError`) rejects the client and fails the HTTP gate closed;
+  409 conflicts are retried with backoff; the client socket closes
+  independently of release; failed releases stay pending and the idle watcher
+  retries them; the watcher survives exceptions; resumed traffic after an idle
+  release re-acquires the claim before it is forwarded (closing the connection
+  if that fails); a client leaving during the wake wait is noticed; wake is
+  serialized per target; TCP half-close is honored; shutdown closes sessions
+  and releases claims before `wait_closed`.
+- **Per-target suspend** (`ssh_activity.py`, `coordinator.py`): the durable
+  `ssh_active` counter still fences suspension for the whole interlock (kept as
+  one scalar to avoid a ConfigMap schema change), but the sleep decision uses
+  in-memory per-target session state: a GPU session does not keep the desktop
+  awake and vice versa, and a node waits the 30-minute SSH idle threshold after
+  its last session ends. Without per-target state the coordinator falls back to
+  the shared counter. Restarting wol-proxy resets the in-memory idle clocks to
+  "now" (a full threshold must pass before any SSH-managed node sleeps).
+- **Image/manifests**: no baked-in SSH host keys (stable per-node key on a
+  hostPath, asserted in CI); NoExecute not-ready/unreachable tolerations;
+  resource limits; dev-sandbox ingress CiliumNetworkPolicy; named wol-proxy SSH
+  ports; authorized keys ship as a ConfigMap.
+- **Deviations from `design.md`/`specs/ssh-dev-workspaces`**: the design and spec
+  still say authorized keys come from a Kubernetes *Secret*; the manifests now
+  use a ConfigMap because the content is public keys only. The spec/design text
+  was not edited and needs an owner decision before archiving.
+- `gateway.networking.k8s.io/v1` TCPRoute is correct: `gateway-helm` 1.9.3
+  bundles Gateway API v1.6.1 experimental CRDs where `tcproutes` serves `v1`
+  (storage) and `v1alpha2`.
+- **Not yet verified** (need live nodes/CI): Cilium hostPort policy identity for
+  `allow-ingress-from-wol-proxy` (spike 4.1), the host-key CI step, Python 3.14
+  (production image) behavior of the listener shutdown path.
 
 ## Blocked — worker nodes unavailable
 
@@ -60,6 +95,15 @@ amd64` guard on this Apple Silicon host (pinned kubectl/kustomize/helm
 3. **Nothing is applied to the live cluster.** All manifests are dry-run only;
    deployment happens via ArgoCD once this PR merges. The SSH listeners are
    inert until wol-proxy is deployed with the new config.
+
+## Post-merge rollout (images are not pinned yet)
+
+See tasks.md group 6. In short: after the merge, pin the new wol-proxy
+`sha-<commit>@sha256:<digest>` in `apps/wol-proxy/deployment.yaml` (it still
+pins `sha-40013b9`, which ignores `sshTargets`), pin the dev-sandbox
+`sha-<commit>@sha256:<digest>` in both sandbox manifests instead of `:latest`,
+and check that the Deployment and both Sandboxes roll out. Images publish only
+from `main` pushes, so no digest exists before the merge.
 
 ## Next steps
 
