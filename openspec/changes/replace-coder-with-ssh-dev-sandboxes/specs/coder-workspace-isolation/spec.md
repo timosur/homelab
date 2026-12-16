@@ -1,5 +1,10 @@
 # Spec Delta
 
+> **STATUS: PENDING TASK GROUP 5 — NOT YET EFFECTIVE.** Coder is still deployed. The removals
+> below apply only when task group 5 ("Retire Coder") runs, which is parked until task 4.2
+> validates the SSH sandboxes from all three devices. Do not sync this delta into the main
+> specs or archive the change before then.
+
 ## REMOVED Requirements
 
 ### Requirement: Workspace internal egress isolation

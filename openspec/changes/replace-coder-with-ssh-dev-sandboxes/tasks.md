@@ -16,6 +16,10 @@
 - [x] 3.1 Add SSH node-group configuration (target port, node IP, hostPort) to wol-proxy config loading with validation; verify unit tests cover valid and invalid configs
 - [x] 3.2 Implement the raw TCP listener: bounded wake wait with WoL, byte pipe both ways, and client-visible timeout error; verify unit tests cover wake-then-proxy, unreachable-endpoint timeout, and disconnect
 - [x] 3.3 Extend the interlock with an `ssh_active` counter: claim/fence on connect, release on disconnect, and idle-inactivity suspend through the power guard; verify unit tests cover active-session-blocks-suspend, idle-suspend, and connect-during-suspend fencing
+  - Coordinator-level coverage of idle SSH target → power-guard fence + suspend:
+    `tests/test_ssh_power.py` (`SingleNodeSshTests`, `PoolSshTests`), including per-target
+    blocking, the 30-minute SSH idle threshold after the last session, and shared-counter
+    fallback (`PoolWithoutTrackerTests`); fencing on connect: `tests/test_interlock.py`.
 
 ## 4. Exposure and end-to-end validation
 
@@ -29,6 +33,17 @@
 - [ ] 5.3 Remove the Coder hooks from wol-proxy (`coder_admission.py`, `coder_preflight.py`, `coder_trust.py`, interlock coder fields, related tests); verify the wol-proxy test suite passes with Dark Factory behavior unchanged
 - [ ] 5.4 Delete `images/coder-workspace` and the Coder ansible roles/playbooks (`coder-workspace-seccomp` and related); verify ansible lint/playbook syntax and that no repo references to coder remain outside docs/archive
 - [ ] 5.5 Update the repo README (architecture, repository structure, and Coder sections) to describe the SSH dev sandboxes; verify no stale Coder mentions remain in active docs
+
+## 6. Post-merge rollout (images are not pinned yet)
+
+The wol-proxy Deployment still pins `sha-40013b9`, which predates the SSH listeners (it ignores
+`sshTargets`), and the dev-sandbox manifests use `:latest`. Images publish only on `push` to
+`main` (`build-wol-proxy.yml`, `build-dev-sandbox.yml`); PR runs build and test but never push,
+so no digest exists until the merge.
+
+- [ ] 6.1 After merge, take the `sha-<commit>@sha256:<digest>` the `build-wol-proxy.yml` main run publishes and pin it in `apps/wol-proxy/deployment.yaml` (replace the `sha-40013b9@…` line and its TODO); verify the Deployment rolls out (`Recreate` strategy) and the pod logs show both `SSH listener on :2201/:2202` lines
+- [ ] 6.2 Take the immutable reference from the `build-dev-sandbox.yml` main-run step summary and pin it in `apps/dev-sandbox/sandbox-desktop.yaml` and `sandbox-gpu.yaml` instead of `:latest` (remove the TODOs); verify both Sandboxes roll out and pods reach Running on their nodes
+- [ ] 6.3 Confirm the first sandbox start created `/var/lib/dev-sandbox/ssh-host-keys/ssh_host_ed25519_key` on each node and pin each node's host key in the clients' `known_hosts` (see `apps/dev-sandbox/README.md`)
 
 ## Workflow follow-up
 
