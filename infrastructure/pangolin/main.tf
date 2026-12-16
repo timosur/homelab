@@ -3,6 +3,8 @@ locals {
     app        = "pangolin"
     managed-by = "terraform"
   }
+
+  any_ip = ["0.0.0.0/0", "::/0"]
 }
 
 resource "hcloud_ssh_key" "admin" {
@@ -34,6 +36,8 @@ resource "hcloud_primary_ip" "ipv6" {
 #   80/tcp, 443/tcp  Traefik (HTTP -> HTTPS redirect / ACME, HTTPS for dashboard, API and resources)
 #   51820/udp        Gerbil WireGuard (Newt sites and clients)
 #   21820/udp        Gerbil clients relay / hole-punching
+#   icmp             Path MTU discovery (needed by WireGuard/IPv6) and ping; Hetzner's "icmp"
+#                    covers ICMPv6 for ::/0
 resource "hcloud_firewall" "pangolin" {
   name   = "${var.name}-fw"
   labels = local.labels
@@ -47,11 +51,18 @@ resource "hcloud_firewall" "pangolin" {
   }
 
   rule {
+    description = "ICMP (PMTU discovery, diagnostics)"
+    direction   = "in"
+    protocol    = "icmp"
+    source_ips  = local.any_ip
+  }
+
+  rule {
     description = "HTTP (Traefik, ACME)"
     direction   = "in"
     protocol    = "tcp"
     port        = "80"
-    source_ips  = ["0.0.0.0/0", "::/0"]
+    source_ips  = local.any_ip
   }
 
   rule {
@@ -59,7 +70,7 @@ resource "hcloud_firewall" "pangolin" {
     direction   = "in"
     protocol    = "tcp"
     port        = "443"
-    source_ips  = ["0.0.0.0/0", "::/0"]
+    source_ips  = local.any_ip
   }
 
   rule {
@@ -67,7 +78,7 @@ resource "hcloud_firewall" "pangolin" {
     direction   = "in"
     protocol    = "udp"
     port        = "51820"
-    source_ips  = ["0.0.0.0/0", "::/0"]
+    source_ips  = local.any_ip
   }
 
   rule {
@@ -75,7 +86,7 @@ resource "hcloud_firewall" "pangolin" {
     direction   = "in"
     protocol    = "udp"
     port        = "21820"
-    source_ips  = ["0.0.0.0/0", "::/0"]
+    source_ips  = local.any_ip
   }
 }
 
