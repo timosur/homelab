@@ -50,10 +50,7 @@ spec:
           effect: NoExecute
       containers:
         - name: sshd
-          # TODO(post-merge): replace :latest with the immutable
-          # sha-<commit>@sha256:<digest> reported by build-dev-sandbox.yml; see
-          # openspec/changes/replace-coder-with-ssh-dev-sandboxes/status.md.
-          image: ghcr.io/timosur/homelab/dev-sandbox:latest
+          image: ghcr.io/timosur/homelab/dev-sandbox:sha-28843c784072bdb39ee9b8de38c146cc39f0a2ba@sha256:4c10674650d3cf5af24e79b081e0b9d61a08b172900d7b5b10e24e0bece3569f
           ports:
             - name: ssh
               containerPort: 22
