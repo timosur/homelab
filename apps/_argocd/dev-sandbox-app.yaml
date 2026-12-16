@@ -12,8 +12,9 @@ spec:
   destination:
     server: https://kubernetes.default.svc
   syncPolicy:
-    automated:
-      prune: true
-      selfHeal: true
+    # Manual sync on purpose: the sandbox manifests still reference the mutable
+    # :latest image. Re-enable `automated` (prune + selfHeal) together with the
+    # sha-<commit>@sha256:<digest> pin; see tasks.md group 6 in
+    # openspec/changes/replace-coder-with-ssh-dev-sandboxes.
     syncOptions:
       - CreateNamespace=true

@@ -42,7 +42,8 @@ The wol-proxy Deployment still pins `sha-40013b9`, which predates the SSH listen
 so no digest exists until the merge.
 
 - [ ] 6.1 After merge, take the `sha-<commit>@sha256:<digest>` the `build-wol-proxy.yml` main run publishes and pin it in `apps/wol-proxy/deployment.yaml` (replace the `sha-40013b9@…` line and its TODO); verify the Deployment rolls out (`Recreate` strategy) and the pod logs show both `SSH listener on :2201/:2202` lines
-- [ ] 6.2 Take the immutable reference from the `build-dev-sandbox.yml` main-run step summary and pin it in `apps/dev-sandbox/sandbox-desktop.yaml` and `sandbox-gpu.yaml` instead of `:latest` (remove the TODOs); verify both Sandboxes roll out and pods reach Running on their nodes
+- [ ] 6.2 Take the immutable reference from the `build-dev-sandbox.yml` main-run step summary and pin it in `apps/dev-sandbox/sandbox-desktop.yaml` and `sandbox-gpu.yaml` instead of `:latest` (remove the TODOs); sync the `dev-sandbox` ArgoCD app manually and verify both Sandboxes roll out and pods reach Running on their nodes
+- [ ] 6.2a In the same change as the pin, re-enable `syncPolicy.automated` (prune + selfHeal) in `apps/_argocd/dev-sandbox-app.yaml` and remove its comment; it is manual-sync until then so `:latest` never deploys by auto-sync
 - [ ] 6.3 Confirm the first sandbox start created `/var/lib/dev-sandbox/ssh-host-keys/ssh_host_ed25519_key` on each node and pin each node's host key in the clients' `known_hosts` (see `apps/dev-sandbox/README.md`)
 
 ## Workflow follow-up

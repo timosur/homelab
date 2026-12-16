@@ -102,8 +102,11 @@ See tasks.md group 6. In short: after the merge, pin the new wol-proxy
 `sha-<commit>@sha256:<digest>` in `apps/wol-proxy/deployment.yaml` (it still
 pins `sha-40013b9`, which ignores `sshTargets`), pin the dev-sandbox
 `sha-<commit>@sha256:<digest>` in both sandbox manifests instead of `:latest`,
-and check that the Deployment and both Sandboxes roll out. Images publish only
-from `main` pushes, so no digest exists before the merge.
+and check that the Deployment and both Sandboxes roll out. The `dev-sandbox`
+ArgoCD app is **manual-sync** (no `automated` policy) so `:latest` never
+deploys on merge; re-enable automated sync (prune + selfHeal) in
+`apps/_argocd/dev-sandbox-app.yaml` together with the digest pin. Images
+publish only from `main` pushes, so no digest exists before the merge.
 
 ## Next steps
 
