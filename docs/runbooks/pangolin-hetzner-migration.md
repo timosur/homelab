@@ -4,6 +4,24 @@ Moves the self-hosted Pangolin server (Pangolin + Gerbil + Traefik) from the cur
 pinned in `apps/pangolin-newt/cronjob.yaml`) to the VM from `infrastructure/pangolin`, keeping data, Newt site and
 API key so nothing has to be re-enrolled. A fresh install without data migration is described at the end.
 
+> **Status: completed on 2026-12-16 (about 5½ minutes of downtime).** The old server turned out to be a
+> hand-built Hetzner VM (`homelab-pangolin`, cax11, Ubuntu, Pangolin 1.25.2, SQLite) in the same project. The
+> migration therefore **kept the IPs** instead of switching DNS, so DNS and `hostAliases` did not change:
+>
+> 1. Primary IPs: `auto_delete` off and delete protection on (CLI), then `terraform import` into
+>    `hcloud_primary_ip.ipv4`/`ipv6`.
+> 2. Dry run: throwaway VM with the repo's cloud-init, playbook with a restore of data from a snapshot clone,
+>    `curl --resolve` checks.
+> 3. Cutover: `hcloud server shutdown` the old server, boot it into rescue mode (no SSH key on the old host
+>    was available), mount the root disk read-only and `tar` `/opt/pangolin/config`, power off,
+>    `hcloud primary-ip unassign` both IPs, `terraform apply` (new server takes the IPs), playbook with
+>    `-e pangolin_restore_archive=...`. Newt reconnected by itself within seconds.
+>
+> The old server stays powered off (label `status=decommission-pending`, no IPs) as rollback. To roll back:
+> power off `pangolin`, unassign both primary IPs, assign them to `homelab-pangolin`, power it on. After the
+> rollback window, delete `homelab-pangolin` and its firewall `homelab-firewall` with the CLI (neither is in
+> Terraform). The sections below describe the general DNS-switch procedure.
+
 Everything is manual. Nothing here runs in CI. Commands run from the repo root unless noted.
 
 Terms: `$OLD` is the SSH target of the old server (`user@host`), `$OLD_DIR` the directory on it that holds

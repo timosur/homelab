@@ -61,6 +61,12 @@ pangolin_flags:
   disable_signup_without_invite: true
   disable_user_create_org: false
   allow_raw_resources: true
+# Optional MaxMind GeoLite2 databases (config.yml server.maxmind_db_path / maxmind_asn_path),
+# relative to the Pangolin container's working dir, e.g. "./config/GeoLite2-Country.mmdb".
+# The role does not download them: restore them from the old server (pangolin_restore_include)
+# or place them in <pangolin_dir>/config yourself. Empty = not rendered.
+pangolin_maxmind_db_path: ""
+pangolin_maxmind_asn_path: ""
 # Extra top-level config.yml sections (e.g. "email:" for SMTP), rendered verbatim as YAML.
 # Must not repeat keys the template already renders (gerbil, app, domains, server, traefik, flags).
 # Example:
