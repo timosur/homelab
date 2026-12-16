@@ -13,6 +13,7 @@ from .coder_preflight import register as register_coder_preflight
 from .coder_trust import publish_trust
 from .proxy import NodeGroupProxy, ProxyBackend
 from .ssh import SshTargetListener
+from .ssh_activity import SshActivity
 
 log = logging.getLogger("wol-proxy")
 
@@ -65,6 +66,29 @@ def build_proxies(config):
         for backend in config.backends
     ]
     return groups, backends
+
+
+def build_ssh_listeners(config, groups):
+    """Create SSH listeners sharing the interlock and per-target state with the coordinator."""
+    interlocked = [group for group in groups if group._coordinator is not None]
+    if len(interlocked) != 1:
+        raise ValueError("SSH targets require exactly one power-interlocked node group")
+    coordinator = interlocked[0]._coordinator
+    unknown = [target.name for target in config.ssh_targets
+               if target.wol_mac.lower() not in coordinator.worker_keys]
+    if unknown:
+        raise ValueError(f"SSH targets are not workers of the interlocked node group: {unknown}")
+    activity = SshActivity()
+    coordinator.ssh_activity = activity
+
+    def fail_closed():
+        # An unverifiable interlock write must not leave the HTTP gate open.
+        coordinator.accepting = False
+
+    return [
+        SshTargetListener(target, coordinator.interlock, activity=activity, fail_closed=fail_closed)
+        for target in config.ssh_targets
+    ]
 
 
 async def reload_admission_tls(context: ssl.SSLContext) -> None:
@@ -171,24 +195,20 @@ async def run(config_path: str) -> None:
             hostnames,
         )
 
-    ssh_listeners: list[SshTargetListener] = []
-    if config.ssh_targets:
-        interlocked = [group for group in groups if group._coordinator is not None]
-        if len(interlocked) != 1:
-            raise ValueError("SSH targets require exactly one power-interlocked node group")
-        interlock = interlocked[0]._coordinator.interlock
-        for target_cfg in config.ssh_targets:
-            listener = SshTargetListener(target_cfg, interlock)
-            await listener.start()
-            tasks.append(asyncio.create_task(listener.idle_watcher()))
-            ssh_listeners.append(listener)
-            log.info(
-                "[%s] SSH listener on :%d -> %s:%d",
-                target_cfg.name,
-                target_cfg.listen_port,
-                target_cfg.target_host,
-                target_cfg.target_port,
-            )
+    ssh_listeners: list[SshTargetListener] = (
+        build_ssh_listeners(config, groups) if config.ssh_targets else []
+    )
+    for listener in ssh_listeners:
+        target_cfg = listener.cfg
+        await listener.start()
+        tasks.append(asyncio.create_task(listener.idle_watcher()))
+        log.info(
+            "[%s] SSH listener on :%d -> %s:%d",
+            target_cfg.name,
+            target_cfg.listen_port,
+            target_cfg.target_host,
+            target_cfg.target_port,
+        )
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
