@@ -5,18 +5,23 @@ This stack only creates the infrastructure: server, stable primary IPv4/IPv6, fi
 a minimal cloud-init (admin user, SSH hardening, unattended security upgrades, Docker Engine +
 compose plugin). Pangolin itself is installed later by an Ansible role.
 
-Applying is manual. Once the owner adds `.github/workflows/terraform-pangolin.yaml` (not part of this PR),
-CI runs only `fmt`, `validate` and `tflint`; it never plans or applies.
+Docker is installed by cloud-init because the base host prerequisites belong to the VM; Pangolin's own
+configuration and containers are deployed later by Ansible.
+
+Applying is manual. The workflow `.github/workflows/terraform-pangolin.yaml` runs on pull requests and pushes
+to `main` that touch `infrastructure/**`: `terraform fmt -check`, `init -backend=false`, `validate` and
+`tflint`. It needs no credentials and never plans or applies.
 
 ## Firewall
 
-| Port      | Proto | Source             | Purpose                                |
-| --------- | ----- | ------------------ | -------------------------------------- |
-| 80        | tcp   | everywhere         | Traefik: HTTP redirect, ACME           |
-| 443       | tcp   | everywhere         | Traefik: dashboard, API, resources     |
-| 51820     | udp   | everywhere         | Gerbil WireGuard (Newt sites)          |
-| 21820     | udp   | everywhere         | Gerbil client connections              |
-| 22        | tcp   | `ssh_allowed_cidrs`| SSH (variable, `0.0.0.0/0` rejected)   |
+| Port      | Proto | Source              | Purpose                                                          |
+| --------- | ----- | ------------------- | ---------------------------------------------------------------- |
+| -         | icmp  | everywhere          | Path MTU discovery, ping (Hetzner `icmp` also covers ICMPv6)     |
+| 80        | tcp   | everywhere          | Traefik: HTTP redirect, ACME                                     |
+| 443       | tcp   | everywhere          | Traefik: dashboard, API, resources                               |
+| 51820     | udp   | everywhere          | Gerbil WireGuard (Newt sites)                                    |
+| 21820     | udp   | everywhere          | Gerbil client connections                                        |
+| 22        | tcp   | `ssh_allowed_cidrs` | SSH; CIDRs must be at least /8 (IPv4) or /32 (IPv6), so `0.0.0.0/0` and `::/0` are rejected |
 
 Ports follow Pangolin's install `docker-compose.yml`. UDP/443 (HTTP/3) is intentionally not opened.
 
@@ -104,5 +109,5 @@ the firewall only admits SSH from `ssh_allowed_cidrs`.
 ## DNS
 
 This change does not touch DNS. `api.pangolin.timosur.com` and `app.pangolin.timosur.com` keep pointing at
-the current host (`2.31.64.255`, see `apps/pangolin-newt/cronjob.yaml`) and are switched to the
+the current host (see `apps/pangolin-newt/cronjob.yaml`) and are switched to the
 `ipv4_address`/`ipv6_address` outputs only during the later migration, so Newt keeps working without re-enrollment.
