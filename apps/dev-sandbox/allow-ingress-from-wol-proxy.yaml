@@ -1,0 +1,28 @@
+# The cluster-wide default-deny-ingress policy covers the dev-sandbox
+# namespace, so only the wol-proxy SSH listener may reach the sandbox sshd.
+# wol-proxy dials <nodeIP>:2222; the hostPort maps to container port 22, which
+# is the port this policy opens.
+#
+# UNVERIFIED: how Cilium presents hostPort traffic to policy (pod identity of
+# wol-proxy vs. host/remote-node identity after DNAT) depends on the CNI's
+# hostPort mode. Verify during spike task 4.1 that LAN SSH connects with this
+# policy in place; if the source arrives as host/remote-node, widen the rule
+# with `fromEntities` (do not drop the default deny).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-ingress-from-wol-proxy
+  namespace: dev-sandbox
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: dev-sandbox
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: wol-proxy
+            app: wol-proxy
+      toPorts:
+        - ports:
+            - port: "22"
+              protocol: TCP
