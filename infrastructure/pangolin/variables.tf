@@ -5,15 +5,15 @@ variable "name" {
 }
 
 variable "location" {
-  description = "Hetzner location (e.g. nbg1, fsn1, hel1). Primary IPs are bound to this location."
+  description = "Hetzner location (e.g. nbg1, fsn1, hel1). Primary IPs are bound to this location; the live IPs are in fsn1."
   type        = string
-  default     = "nbg1"
+  default     = "fsn1"
 }
 
 variable "server_type" {
-  description = "Hetzner server type. cx23 = 2 shared vCPU (Intel), 4 GB RAM, 40 GB disk."
+  description = "Hetzner server type. cax11 = 2 shared vCPU (Ampere ARM), 4 GB RAM, 40 GB disk. cx23 is the x86 alternative."
   type        = string
-  default     = "cx23"
+  default     = "cax11"
 }
 
 variable "image" {

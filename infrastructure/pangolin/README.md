@@ -29,9 +29,15 @@ Ports follow Pangolin's install `docker-compose.yml`. UDP/443 (HTTP/3) is intent
 
 ## One-time state backend bootstrap
 
-The backend is **not** created by this Terraform. Run once with the Azure CLI as an owner of the subscription:
+The backend is **not** created by this Terraform. Run once with the Azure CLI as an owner of the subscription.
+The live backend is `sthomelabtfstate6086` in `rg-homelab-tfstate`, subscription **Homelab**
+(`ab4ef4d7-e374-4fef-ad25-b607dcab3669`, the one holding Key Vault `homelab-timosur`). Pass
+`--subscription` explicitly or `az account set` first: the CLI default may be a different subscription.
 
 ```bash
+az account set -s Homelab
+# Fresh subscriptions may not have the storage provider registered yet.
+az provider register -n Microsoft.Storage --wait
 LOCATION=westeurope
 RG=rg-homelab-tfstate
 SA=sthomelabtfstate$RANDOM      # must be globally unique, lowercase alphanumerics
@@ -54,20 +60,23 @@ az role assignment create --assignee "$(az ad signed-in-user show --query id -o 
   --role "Storage Blob Data Contributor" --scope "$SCOPE"
 ```
 
-Then copy `backend.hcl.example` to `backend.hcl` (git-ignored) and fill in the names.
+Then copy `backend.hcl.example` to `backend.hcl` (git-ignored) and fill in the names, including
+`subscription_id` (otherwise the backend uses whatever subscription the CLI defaults to).
 
 ## Before the first apply: check stock, image and location
 
-Hetzner lists `cx23` as limited availability and it can be sold out in a location. Check before applying:
+The defaults are `fsn1` and `cax11` (Ampere ARM, 2 vCPU, 4 GB, 40 GB): the primary IPs were imported from
+the previous hand-built server in `fsn1`, and `cx23` was sold out there in December 2026. All images used
+(Debian, Docker, Pangolin, Gerbil, Traefik) support arm64. Check stock before creating or rebuilding:
 
 ```bash
-hcloud server-type list            # is cx23 offered, and where?
+hcloud server-type list            # is the type offered, and where?
 hcloud location list
 hcloud image list --type system    # confirm the image name, e.g. debian-13
 ```
 
-or use the Hetzner console. If `cx23` is unavailable in `nbg1`, set `location = "fsn1"` or
-`server_type = "cpx22"` in `terraform.tfvars`. Verify the `image` name (default `debian-13`) with
+or use the Hetzner console. `cx23` (x86, ~€6.53) is the alternative when in stock; avoid `cpx22`, which costs
+~€23/month. Verify the `image` name (default `debian-13`) with
 `hcloud image list`. **Choose the location before the first apply**: the primary IPs are bound to it,
 and changing it later means new addresses (and DNS changes).
 
@@ -99,6 +108,9 @@ Outputs: `server_id`, `ipv4_address`, `ipv6_address`, `ipv6_network`.
   does not replace the server. The key is only used at creation; rotate it on the host (later via Ansible).
   To rebuild deliberately: `terraform apply -replace=hcloud_server.pangolin` (with protection disabled).
 - Backups (`backups_enabled`, default on) cost 20% of the server price.
+- Cost (December 2026, gross): `cax11` €7.13 + backups €1.43 + primary IPv4 €0.60 (IPv6 free) ≈ **€9.16/month**.
+- The primary IPs predate this stack (imported with `terraform import`); they have `auto_delete = false` and delete
+  protection, so the addresses survive any server replacement.
 
 ## Admin account
 

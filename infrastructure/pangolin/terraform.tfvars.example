@@ -6,8 +6,8 @@ ssh_allowed_cidrs = ["203.0.113.10/32"]
 # Optional overrides (defaults shown)
 # name               = "pangolin"
 # admin_user         = "admin"
-# location           = "nbg1"
-# server_type        = "cx23"
+# location           = "fsn1"
+# server_type        = "cax11"
 # image              = "debian-13"
 # backups_enabled    = true
 # protection_enabled = true
