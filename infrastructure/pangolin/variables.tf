@@ -58,11 +58,12 @@ variable "ssh_allowed_cidrs" {
     error_message = "Every entry must be a valid CIDR such as 203.0.113.10/32 or 2001:db8::/32."
   }
 
-  # Entries failing the check above are skipped here so each bad entry yields a single error.
+  # Entries failing the check above are skipped here so each bad entry yields a single error
+  # (try() keeps this safe on Terraform < 1.12, where || does not short-circuit).
   validation {
     condition = alltrue([
       for c in var.ssh_allowed_cidrs :
-      !can(cidrhost(c, 0)) || tonumber(split("/", c)[1]) >= (strcontains(c, ":") ? 32 : 8)
+      !can(cidrhost(c, 0)) || try(tonumber(split("/", c)[1]), 0) >= (strcontains(c, ":") ? 32 : 8)
     ])
     error_message = "CIDR prefixes must be at least /8 (IPv4) or /32 (IPv6)."
   }
@@ -73,7 +74,7 @@ variable "ssh_allowed_cidrs" {
   validation {
     condition = alltrue([
       for c in var.ssh_allowed_cidrs :
-      !can(cidrhost(c, 0)) || !strcontains(c, ":") || strcontains(cidrhost(c, 0), ":")
+      !can(cidrhost(c, 0)) || !strcontains(c, ":") || strcontains(try(cidrhost(c, 0), ":"), ":")
     ])
     error_message = "IPv4-mapped IPv6 CIDRs (::ffff:0:0/96) are not accepted; use a native IPv4 or IPv6 CIDR."
   }
