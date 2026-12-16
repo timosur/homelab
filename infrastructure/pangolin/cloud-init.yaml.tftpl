@@ -14,7 +14,9 @@ apt:
       # $RELEASE is substituted by cloud-init (e.g. trixie on Debian 13).
       source: "deb [signed-by=$KEY_FILE] https://download.docker.com/linux/debian $RELEASE stable"
       # Docker Release (CE deb) <docker@docker.com>, from https://download.docker.com/linux/debian/gpg
-      # Fingerprint: 9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88 (verified when embedded)
+      # Fingerprint: 9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88
+      # Verify with: curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --show-keys
+      # (or paste the block below into `gpg --show-keys`); the fingerprint must match the above.
       key: |
         -----BEGIN PGP PUBLIC KEY BLOCK-----
 
