@@ -1,0 +1,40 @@
+# Managed by Ansible (role pangolin). Local changes are overwritten.
+# Mirrors fosrl/pangolin install/config/config.yml at tag 1.28.3
+# (commit 3c07287f6c4e83177189ea9ff51facbaaf11220e).
+# Docs: https://docs.pangolin.net/
+
+gerbil:
+    start_port: 51820
+    base_endpoint: {{ pangolin_gerbil_base_endpoint | to_json }}
+
+app:
+    dashboard_url: {{ pangolin_dashboard_url | to_json }}
+    log_level: {{ pangolin_log_level | to_json }}
+    telemetry:
+        anonymous_usage: {{ pangolin_anonymous_usage | bool | to_json }}
+
+domains:
+    domain1:
+        base_domain: {{ pangolin_base_domain | to_json }}
+
+server:
+    secret: {{ pangolin_server_secret | to_json }}
+    cors:
+        origins: [{{ pangolin_dashboard_url | to_json }}]
+        methods: ["GET", "POST", "PUT", "DELETE", "PATCH"]
+        allowed_headers: ["X-CSRF-Token", "Content-Type"]
+        credentials: false
+{% if pangolin_traefik_config_token | length > 0 %}
+
+traefik:
+    config_token: {{ pangolin_traefik_config_token | to_json }}
+{% endif %}
+
+flags:
+{% for key, value in (pangolin_flags | combine({'enable_integration_api': true} if pangolin_integration_api_host | length > 0 else {})).items() %}
+    {{ key }}: {{ value | bool | to_json }}
+{% endfor %}
+{% if pangolin_config_extra | length > 0 %}
+
+{{ pangolin_config_extra | to_nice_yaml(indent=4) }}
+{%- endif %}

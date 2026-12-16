@@ -1,0 +1,84 @@
+---
+# Where the compose project lives on the VM. Layout (mirrors Pangolin's installer):
+#   <pangolin_dir>/docker-compose.yml
+#   <pangolin_dir>/config/{config.yml,key,db/,letsencrypt/,traefik/}
+pangolin_dir: /opt/pangolin
+
+# ──────────────────────────────────────────────────────
+# Image versions (exact tags, pinned to the upstream release the templates mirror)
+# The "# renovate:" comments are picked up by the custom regex manager in renovate.json;
+# the compose template is Jinja, so Renovate's docker-compose manager cannot read it.
+# Pangolin DB migrations are forward-only: never go below the version of the server you migrate from.
+# ──────────────────────────────────────────────────────
+# renovate: datasource=docker depName=fosrl/pangolin
+pangolin_version: "1.28.3"
+# renovate: datasource=docker depName=fosrl/gerbil
+pangolin_gerbil_version: "1.6.1"
+# renovate: datasource=docker depName=traefik
+pangolin_traefik_version: "v3.7.20"
+# Traefik plugin (downloaded by Traefik at start). Upstream's installer uses the latest fosrl/badger tag.
+# renovate: datasource=github-tags depName=fosrl/badger
+pangolin_badger_version: "v1.8.0"
+
+# ──────────────────────────────────────────────────────
+# Domains and endpoints
+# ──────────────────────────────────────────────────────
+# Default Pangolin domain (config.yml: domains.domain1.base_domain).
+pangolin_base_domain: timosur.com
+# Dashboard URL; its host is also the Traefik router host and the CORS origin.
+pangolin_dashboard_url: https://app.pangolin.timosur.com
+pangolin_dashboard_host: "{{ pangolin_dashboard_url | urlsplit('hostname') }}"
+# Public hostname Gerbil hands out to Newt sites as the WireGuard endpoint (gerbil.base_endpoint).
+# Upstream uses the dashboard host. Keeping that default means existing Newt sites, which are
+# enrolled against app.pangolin.timosur.com, keep working after the DNS switch without re-enrollment.
+pangolin_gerbil_base_endpoint: "{{ pangolin_dashboard_host }}"
+# Hostname for the Integration API (https://<host>/v1, used by apps/pangolin-newt/reconcile.py).
+# Set to "" to disable the API and its Traefik routers.
+pangolin_integration_api_host: api.pangolin.timosur.com
+
+# ──────────────────────────────────────────────────────
+# Secrets and required inputs (no defaults: the role fails if they are missing)
+# ──────────────────────────────────────────────────────
+# pangolin_server_secret:       config.yml server.secret. Encrypts data at rest in the DB, so when
+#                               migrating data it MUST equal the old server's server.secret.
+#                               Supply it from Key Vault (see playbooks/pangolin.yml).
+# pangolin_letsencrypt_email:   ACME account email.
+
+# Optional shared bearer token protecting Pangolin's /traefik-config endpoint (config.yml
+# traefik.config_token and Traefik's http provider header). Empty = not rendered.
+pangolin_traefik_config_token: ""
+
+# ──────────────────────────────────────────────────────
+# config.yml tuning
+# ──────────────────────────────────────────────────────
+pangolin_log_level: info
+# Upstream installer default.
+pangolin_anonymous_usage: true
+# Rendered into config.yml "flags:". enable_integration_api is added automatically
+# when pangolin_integration_api_host is set.
+pangolin_flags:
+  require_email_verification: false
+  disable_signup_without_invite: true
+  disable_user_create_org: false
+  allow_raw_resources: true
+# Extra top-level config.yml sections (e.g. "email:" for SMTP), rendered verbatim as YAML.
+# Must not repeat keys the template already renders (gerbil, app, domains, server, traefik, flags).
+# Example:
+#   pangolin_config_extra:
+#     email:
+#       smtp_host: smtp.example.com
+pangolin_config_extra: {}
+
+# ──────────────────────────────────────────────────────
+# One-time restore of an existing server's data
+# ──────────────────────────────────────────────────────
+# Path on the Ansible controller to a tar.gz of the old server's `config/` directory
+# (created with `tar -czf pangolin-config.tgz -C <old dir> config`). Empty = no restore.
+# The restore only runs when <pangolin_dir>/config/db/db.sqlite does not exist yet.
+pangolin_restore_archive: ""
+# Archive members to restore. config.yml and traefik/ are deliberately NOT restored:
+# the role templates them.
+pangolin_restore_include:
+  - config/db
+  - config/letsencrypt
+  - config/key

@@ -1,0 +1,6 @@
+---
+# Install with: ansible-galaxy collection install -r requirements.yml
+collections:
+  # docker_compose_v2 (used by the pangolin role) was added in 3.6.0.
+  - name: community.docker
+    version: ">=3.6.0"

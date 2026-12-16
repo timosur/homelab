@@ -1,0 +1,177 @@
+---
+- name: Require the server secret and the ACME email
+  ansible.builtin.assert:
+    that:
+      - pangolin_server_secret is defined
+      - pangolin_server_secret | length >= 8
+      - pangolin_letsencrypt_email is defined
+      - pangolin_letsencrypt_email is match('^[^@\s]+@[^@\s]+$')
+    fail_msg: >-
+      Supply pangolin_server_secret (at least 8 characters) and pangolin_letsencrypt_email;
+      see roles/pangolin/README.md.
+    quiet: true
+  no_log: true
+
+- name: Check that Docker Engine and the compose plugin are installed
+  ansible.builtin.command: docker compose version
+  register: pangolin_docker_compose
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Require Docker Engine with the compose plugin
+  ansible.builtin.assert:
+    that:
+      - pangolin_docker_compose.rc == 0
+    fail_msg: Docker Engine with the compose plugin is missing; the Terraform cloud-init installs it.
+    quiet: true
+
+- name: Create the Pangolin project and config directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  loop:
+    - "{{ pangolin_dir }}"
+    - "{{ pangolin_dir }}/config"
+
+- name: Check for an existing Pangolin database
+  ansible.builtin.stat:
+    path: "{{ pangolin_dir }}/config/db/db.sqlite"
+  register: pangolin_db
+
+- name: Check for an existing compose file
+  ansible.builtin.stat:
+    path: "{{ pangolin_dir }}/docker-compose.yml"
+  register: pangolin_compose_file
+
+- name: Restore data of the previous server (one time, only without an existing database)
+  when:
+    - pangolin_restore_archive | length > 0
+    - not pangolin_db.stat.exists
+  block:
+    - name: Require the restore archive on the controller
+      ansible.builtin.stat:
+        path: "{{ pangolin_restore_archive }}"
+      delegate_to: localhost
+      become: false
+      check_mode: false
+      register: pangolin_restore_archive_stat
+
+    - name: Fail when the restore archive is missing
+      ansible.builtin.assert:
+        that:
+          - pangolin_restore_archive_stat.stat.exists
+          - pangolin_restore_archive_stat.stat.isreg
+        fail_msg: "pangolin_restore_archive {{ pangolin_restore_archive }} is not a file on the controller."
+        quiet: true
+
+    - name: Stop a running stack before restoring
+      community.docker.docker_compose_v2:
+        project_src: "{{ pangolin_dir }}"
+        state: stopped
+      when: pangolin_compose_file.stat.exists
+
+    # The archive holds the old `config/` directory. Only the listed members are extracted;
+    # config.yml and traefik/ stay under the control of this role.
+    - name: Restore database, certificates and Gerbil key from the archive
+      ansible.builtin.unarchive:
+        src: "{{ pangolin_restore_archive }}"
+        dest: "{{ pangolin_dir }}/config"
+        include: "{{ pangolin_restore_include }}"
+        extra_opts:
+          - --strip-components=1
+        owner: root
+        group: root
+
+- name: Create the Pangolin data and Traefik directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ pangolin_dir }}/config/db", mode: '0700' }
+    - { path: "{{ pangolin_dir }}/config/letsencrypt", mode: '0700' }
+    - { path: "{{ pangolin_dir }}/config/traefik", mode: '0755' }
+    - { path: "{{ pangolin_dir }}/config/traefik/logs", mode: '0755' }
+  loop_control:
+    label: "{{ item.path }}"
+
+# Traefik refuses an acme.json that is not 0600. An existing (restored) file keeps its content.
+- name: Ensure acme.json exists with mode 0600
+  ansible.builtin.file:
+    path: "{{ pangolin_dir }}/config/letsencrypt/acme.json"
+    state: touch
+    owner: root
+    group: root
+    mode: '0600'
+    modification_time: preserve
+    access_time: preserve
+
+- name: Check for the Gerbil key
+  ansible.builtin.stat:
+    path: "{{ pangolin_dir }}/config/key"
+  register: pangolin_gerbil_key
+
+- name: Restrict the Gerbil key to root
+  ansible.builtin.file:
+    path: "{{ pangolin_dir }}/config/key"
+    owner: root
+    group: root
+    mode: '0600'
+  when: pangolin_gerbil_key.stat.exists
+
+- name: Template docker-compose.yml
+  ansible.builtin.template:
+    src: docker-compose.yml.j2
+    dest: "{{ pangolin_dir }}/docker-compose.yml"
+    owner: root
+    group: root
+    mode: '0644'
+
+# no_log also hides the diff: config.yml contains the server secret.
+- name: Template config.yml (contains the server secret)
+  ansible.builtin.template:
+    src: config.yml.j2
+    dest: "{{ pangolin_dir }}/config/config.yml"
+    owner: root
+    group: root
+    mode: '0600'
+  no_log: true
+  notify: Restart Pangolin stack
+
+# The Traefik config contains the optional config token; hide the diff only when one is set.
+- name: Template the Traefik static configuration
+  ansible.builtin.template:
+    src: traefik_config.yml.j2
+    dest: "{{ pangolin_dir }}/config/traefik/traefik_config.yml"
+    owner: root
+    group: root
+    mode: '0600'
+  no_log: "{{ pangolin_traefik_config_token | length > 0 }}"
+  notify: Restart Pangolin stack
+
+- name: Template the Traefik dynamic configuration
+  ansible.builtin.template:
+    src: dynamic_config.yml.j2
+    dest: "{{ pangolin_dir }}/config/traefik/dynamic_config.yml"
+    owner: root
+    group: root
+    mode: '0644'
+  notify: Restart Pangolin stack
+
+- name: Start the Pangolin stack
+  community.docker.docker_compose_v2:
+    project_src: "{{ pangolin_dir }}"
+    state: present
+    pull: missing
+    remove_orphans: true
+    wait: true
+    wait_timeout: 300
+  register: pangolin_stack
+  # compose cannot dry-run a project directory that does not exist yet (first run in check mode).
+  when: not ansible_check_mode or pangolin_compose_file.stat.exists

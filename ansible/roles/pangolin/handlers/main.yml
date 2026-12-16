@@ -1,0 +1,8 @@
+---
+# Config files are bind mounts: compose does not notice changes to them. Skipped when the
+# stack was just created or recreated, because it already started with the new files.
+- name: Restart Pangolin stack
+  community.docker.docker_compose_v2:
+    project_src: "{{ pangolin_dir }}"
+    state: restarted
+  when: pangolin_stack is not skipped and pangolin_stack is not changed
