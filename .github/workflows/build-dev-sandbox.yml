@@ -51,6 +51,12 @@ jobs:
             command -v ssh sshd git python3 uv node npm kubectl kustomize helm ansible
             kubectl version --client
             kustomize version
+            # The public image must not ship SSH host keys: they would be shared
+            # by every sandbox. The entrypoint generates one per node instead.
+            test -z "$(find /etc/ssh -name "ssh_host_*")"
+            grep -q "^HostKey /etc/ssh/host-keys/ssh_host_ed25519_key" /etc/ssh/sshd_config.d/dev-sandbox.conf
+            install --directory --mode=0700 /etc/ssh/host-keys
+            ssh-keygen -q -t ed25519 -N "" -f /etc/ssh/host-keys/ssh_host_ed25519_key
             sshd -t
             grep -q "^PasswordAuthentication no" /etc/ssh/sshd_config.d/dev-sandbox.conf
             grep -q "^PermitRootLogin no" /etc/ssh/sshd_config.d/dev-sandbox.conf
@@ -59,6 +65,35 @@ jobs:
             test ! -e /root/.kube/config
             test ! -e /root/.gitconfig
           '
+
+      - name: Validate SSH host keys are stable per volume and unique across volumes
+        run: |
+          set -eu
+          home_dir="$(mktemp -d)"
+          keys_a="$(mktemp -d)"
+          keys_b="$(mktemp -d)"
+          scan_fingerprint() {
+            cid="$(docker run --detach --rm --platform linux/amd64 \
+              --publish 127.0.0.1::22 \
+              --volume "$1:/etc/ssh/host-keys" --volume "${home_dir}:/home/dev" \
+              "${LOCAL_IMAGE}")"
+            port="$(docker port "${cid}" 22/tcp | head -n1 | sed 's/.*://')"
+            found=""
+            for _ in $(seq 1 30); do
+              found="$(ssh-keyscan -p "${port}" -t ed25519 127.0.0.1 2>/dev/null || true)"
+              [ -n "${found}" ] && break
+              sleep 1
+            done
+            docker stop "${cid}" > /dev/null
+            [ -n "${found}" ] || { echo "sshd did not publish a host key" >&2; exit 1; }
+            echo "${found}" | ssh-keygen -lf - | awk '{print $2}'
+          }
+          first="$(scan_fingerprint "${keys_a}")"
+          second="$(scan_fingerprint "${keys_a}")"
+          other="$(scan_fingerprint "${keys_b}")"
+          echo "volume A: ${first} then ${second}; volume B: ${other}"
+          test "${first}" = "${second}"
+          test "${first}" != "${other}"
 
   publish:
     needs: validate

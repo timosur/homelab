@@ -27,6 +27,10 @@ RUN apt-get update \
         python3-venv \
         sudo \
     && rm -rf /var/lib/apt/lists/* \
+    # openssh-server's postinst generates host keys; baking them into a public
+    # image would share one identity across every sandbox. The entrypoint
+    # generates a per-node key on a persistent hostPath instead.
+    && rm -f /etc/ssh/ssh_host_* \
     && test "$TARGETARCH" = amd64 \
     && curl --fail --location --silent --show-error \
         --output /usr/local/bin/kubectl \
@@ -58,15 +62,17 @@ RUN apt-get update \
         'PermitRootLogin no' \
         'PubkeyAuthentication yes' \
         'AuthorizedKeysFile /etc/ssh/authorized_keys/authorized_keys' \
+        'HostKey /etc/ssh/host-keys/ssh_host_ed25519_key' \
         'UsePAM no' \
         'X11Forwarding no' \
         > /etc/ssh/sshd_config.d/dev-sandbox.conf \
     && chmod 0644 /etc/ssh/sshd_config.d/dev-sandbox.conf
 
 # The container runs as root so sshd can bind port 22 and drop privileges per
-# connection; the entrypoint fixes ownership of the hostPath home mount (the
-# kubelet creates it root-owned) and starts sshd in the foreground. Host keys
-# are generated per sandbox start: they are ephemeral, so clients should use
-# StrictHostKeyChecking=accept-new.
-ENTRYPOINT ["/bin/sh", "-c", "chown dev:dev /home/dev && ssh-keygen -A && exec /usr/sbin/sshd -D -e"]
+# connection. The entrypoint generates the SSH host key on first start into
+# /etc/ssh/host-keys (a persistent per-node hostPath, so the key is stable and
+# unique per node), fixes ownership of the hostPath home mount (the kubelet
+# creates it root-owned), and runs sshd in the foreground.
+COPY --chmod=0755 entrypoint.sh /usr/local/bin/dev-sandbox-entrypoint
+ENTRYPOINT ["/usr/local/bin/dev-sandbox-entrypoint"]
 WORKDIR /home/dev
