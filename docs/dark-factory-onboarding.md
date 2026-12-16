@@ -124,13 +124,21 @@ suspend can require manual recovery; do not assume an SSH disconnect means suspe
 6. Sync `dark-factory-prerequisites`. Wait until its AppDBClaim, PostgreSQL runtime Role,
    ExternalSecrets, and generated owner/runtime connection Secrets are ready. The owner and app
    roles must be distinct; neither should have `CREATEROLE`. Verify database backup and restore.
-7. Pin image digests in `apps/dark-factory/values.yaml` to upstream release `v2026.12.3`, source
-   commit `7ed213d529694a7f494db6a0ec5c692b46c7fdcd` (upgraded from `v2026.12.2` /
-   `8ac1f3220c4afe3edde1480b15de02433635b54b`). ArgoCD renders the chart from Git, where
+7. Pin image digests in `apps/dark-factory/values.yaml` to upstream release `v2026.12.4`, source
+   commit `1d1bb1726c32afd2fffc20918f666ae34313972b` (upgraded from `v2026.12.3` /
+   `7ed213d529694a7f494db6a0ec5c692b46c7fdcd`). ArgoCD renders the chart from Git, where
    `appVersion` is `0.0.0`, so every first-party image, both harness images (Claude Code `0.115.1`,
    OpenCode `2.5.1`) and the GitHub plugin are pinned by digest; the harness digests match those
-   pinned by the published `2026.12.3` OCI chart. The image registry does not provide an
-   independent source attestation. Both amd64 and arm64 are present. `v2026.12.2` → `v2026.12.3`
+   pinned by the published `2026.12.4` OCI chart. The image registry does not provide an
+   independent source attestation. Both amd64 and arm64 are present. `v2026.12.3` → `v2026.12.4`
+   drops `image.testProject` (removed from the values schema, so the pin is gone too); health and
+   readiness probes of the control plane and gateway move to a private port `8081`. New values
+   keep their defaults: `sandbox.defaultImage` (unset), `sandboxNamespace.readOnlyDataSizeLimit`,
+   `runs.chatKeepAliveSeconds`, `gateway.holdSeconds` and `imageBuild`/`buildNamespace` (off; no
+   RBAC is rendered). `dataKey` defaults to `{}` (the control plane's own defaults are identical).
+   It adds 6 SQL migrations (through `20261215000002`: read-only workspaces, held egress
+   requests, question addressee, routines, image builds); rollback requires the pre-upgrade
+   database backup. `v2026.12.2` → `v2026.12.3`
    has no breaking value changes and no RBAC changes; the HTTPRoute gains a `/minion/` rule with a
    120 s request timeout (`httpRoute.minionTimeout`, default kept). It adds 5 SQL migrations
    (through `20261211000002`: minion model usage and settings, skills, history search, memories);
