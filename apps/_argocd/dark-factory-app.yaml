@@ -7,7 +7,7 @@ spec:
   project: default
   sources:
     - repoURL: https://github.com/prskr/dark-factory.git
-      targetRevision: 7ed213d529694a7f494db6a0ec5c692b46c7fdcd
+      targetRevision: 1d1bb1726c32afd2fffc20918f666ae34313972b
       path: deploy/helm/dark-factory
       helm:
         releaseName: dark-factory
