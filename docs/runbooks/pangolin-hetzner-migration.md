@@ -15,7 +15,12 @@ API key so nothing has to be re-enrolled. A fresh install without data migration
 > 3. Cutover: `hcloud server shutdown` the old server, boot it into rescue mode (no SSH key on the old host
 >    was available), mount the root disk read-only and `tar` `/opt/pangolin/config`, power off,
 >    `hcloud primary-ip unassign` both IPs, `terraform apply` (new server takes the IPs), playbook with
->    `-e pangolin_restore_archive=...`. Newt reconnected by itself within seconds.
+>    `-e pangolin_restore_archive=...`.
+> 4. **Restart Newt** (`kubectl --context homelab -n newt rollout restart deploy/pangolin-newt-newt-main-tunnel`).
+>    This was skipped at first and caused a ~10 minute outage: Newt reconnected on its own, but the sync from the
+>    newer Pangolin (1.25.2 → 1.28.3; Pangolin's in-memory config version restarts at 0) removed all of Newt's
+>    proxy listeners without adding the new ones, so every resource returned 502. A fresh Newt process registers
+>    from scratch and receives the full target list. Always restart Newt after replacing or upgrading Pangolin.
 >
 > The old server stays powered off (label `status=decommission-pending`, no IPs) as rollback. To roll back:
 > power off `pangolin`, unassign both primary IPs, assign them to `homelab-pangolin`, power it on. After the
