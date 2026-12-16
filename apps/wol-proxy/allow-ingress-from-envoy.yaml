@@ -15,3 +15,9 @@ spec:
         - ports:
             - port: "8080"
               protocol: TCP
+            # SSH dev sandbox entry ports (service-ssh.yaml); LAN-only via the
+            # home gateway TCP listeners.
+            - port: "2201"
+              protocol: TCP
+            - port: "2202"
+              protocol: TCP

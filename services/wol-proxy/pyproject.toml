@@ -6,3 +6,9 @@ dependencies = ["aiohttp>=3.10,<4", "pyyaml>=6.0,<7"]
 
 [project.scripts]
 wol-proxy = "wol_proxy.__main__:main"
+
+[tool.pytest.ini_options]
+# Tests are unittest-style (IsolatedAsyncioTestCase), so no pytest-asyncio settings
+# are needed. Run with: uv run --with pytest pytest
+pythonpath = ["."]
+testpaths = ["tests"]

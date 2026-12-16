@@ -475,6 +475,8 @@ class NodeGroupProxy:
                 self, self._sandbox_monitor, Interlock(self._sandbox_monitor.monitors[0] if cfg.sandbox_pool is not None else self._sandbox_monitor),
                 power,
                 self._send_desktop_wake,
+                worker_keys=tuple(worker.wol_mac.lower() for worker in cfg.sandbox_pool.workers)
+                if cfg.sandbox_pool is not None else (cfg.wol_mac.lower(),),
             )
         self._host_map: dict[str, NodeGroupBackend] = {
             b.hostname: b for b in cfg.backends

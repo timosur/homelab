@@ -73,3 +73,31 @@ data:
             pathRoutes:
               - prefix: "/api/"
                 target: "vinyl-backend.vinyl-manager.svc.cluster.local:8000"
+
+    # SSH dev sandbox entry points, one listen port per target node. Each
+    # listener wakes its node on connect and proxies raw SSH bytes to
+    # <nodeIP>:2222, the sandbox hostPort (see apps/dev-sandbox). The shared
+    # power interlock counts active sessions in ssh_active.
+    sshTargets:
+      - name: desktop
+        listenPort: 2202
+        targetHost: "192.168.2.241"
+        targetPort: 2222
+        wolMac: "30:9c:23:8a:30:e3"
+        wolHost: "192.168.2.100"
+        wolBroadcast: "192.168.2.255"
+        wakeTimeoutSeconds: 300
+        idleTimeoutMinutes: 30
+        sshUser: timosur
+        sshKeyPath: /secrets/ssh-key
+      - name: gpu
+        listenPort: 2201
+        targetHost: "192.168.2.47"
+        targetPort: 2222
+        wolMac: "2c:f0:5d:05:9d:80"
+        wolHost: "192.168.2.100"
+        wolBroadcast: "192.168.2.255"
+        wakeTimeoutSeconds: 300
+        idleTimeoutMinutes: 30
+        sshUser: timosur
+        sshKeyPath: /secrets/ssh-key

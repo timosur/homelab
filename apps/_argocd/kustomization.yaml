@@ -24,6 +24,7 @@ resources:
   - dark-factory-prerequisites-app.yaml
   - dark-factory-personas-app.yaml
   - dark-factory-wake-app.yaml
+  - dev-sandbox-app.yaml
   - envoy-gateway-app.yaml
   - external-secrets-app.yaml
   - garden-app.yaml

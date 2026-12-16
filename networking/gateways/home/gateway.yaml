@@ -45,3 +45,18 @@ spec:
         mode: Terminate
         certificateRefs:
           - name: wildcard-home-timosur-com
+    # LAN-only SSH entry points for the dev sandboxes (one port per target;
+    # see apps/dev-sandbox and design.md section 3). Never exposed through
+    # Pangolin/Newt or any other internet-facing route.
+    - name: ssh-dev-gpu
+      port: 2201
+      protocol: TCP
+      allowedRoutes:
+        namespaces:
+          from: All
+    - name: ssh-dev-desktop
+      port: 2202
+      protocol: TCP
+      allowedRoutes:
+        namespaces:
+          from: All

@@ -1,0 +1,139 @@
+name: Build dev sandbox image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-dev-sandbox.yml'
+      - 'images/dev-sandbox/**'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-dev-sandbox.yml'
+      - 'images/dev-sandbox/**'
+
+env:
+  IMAGE_NAME: ghcr.io/timosur/homelab/dev-sandbox
+  LOCAL_IMAGE: dev-sandbox:validation
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build sandbox image
+        uses: docker/build-push-action@v7
+        with:
+          context: images/dev-sandbox
+          load: true
+          platforms: linux/amd64
+          push: false
+          tags: ${{ env.LOCAL_IMAGE }}
+          cache-from: type=gha,scope=dev-sandbox
+          cache-to: type=gha,mode=max,scope=dev-sandbox
+
+      - name: Validate sandbox tooling and key-only SSH configuration
+        run: |
+          docker run --rm --platform linux/amd64 --entrypoint sh "${LOCAL_IMAGE}" -ec '
+            test "$(id -u)" = 0
+            id dev
+            test "$(id -u dev)" = 1000
+            test "$(id -g dev)" = 1000
+            test "$(sudo -n id -u)" = 0
+            command -v ssh sshd git python3 uv node npm kubectl kustomize helm ansible
+            kubectl version --client
+            kustomize version
+            # The public image must not ship SSH host keys: they would be shared
+            # by every sandbox. The entrypoint generates one per node instead.
+            test -z "$(find /etc/ssh -name "ssh_host_*")"
+            grep -q "^HostKey /etc/ssh/host-keys/ssh_host_ed25519_key" /etc/ssh/sshd_config.d/dev-sandbox.conf
+            install --directory --mode=0700 /etc/ssh/host-keys
+            ssh-keygen -q -t ed25519 -N "" -f /etc/ssh/host-keys/ssh_host_ed25519_key
+            sshd -t
+            grep -q "^PasswordAuthentication no" /etc/ssh/sshd_config.d/dev-sandbox.conf
+            grep -q "^PermitRootLogin no" /etc/ssh/sshd_config.d/dev-sandbox.conf
+            grep -q "^AuthorizedKeysFile /etc/ssh/authorized_keys/authorized_keys" /etc/ssh/sshd_config.d/dev-sandbox.conf
+            test ! -e /home/dev/.ssh
+            test ! -e /root/.kube/config
+            test ! -e /root/.gitconfig
+          '
+
+      - name: Validate SSH host keys are stable per volume and unique across volumes
+        run: |
+          set -eu
+          home_dir="$(mktemp -d)"
+          keys_a="$(mktemp -d)"
+          keys_b="$(mktemp -d)"
+          scan_fingerprint() {
+            cid="$(docker run --detach --rm --platform linux/amd64 \
+              --publish 127.0.0.1::22 \
+              --volume "$1:/etc/ssh/host-keys" --volume "${home_dir}:/home/dev" \
+              "${LOCAL_IMAGE}")"
+            port="$(docker port "${cid}" 22/tcp | head -n1 | sed 's/.*://')"
+            found=""
+            for _ in $(seq 1 30); do
+              found="$(ssh-keyscan -p "${port}" -t ed25519 127.0.0.1 2>/dev/null || true)"
+              [ -n "${found}" ] && break
+              sleep 1
+            done
+            docker stop "${cid}" > /dev/null
+            [ -n "${found}" ] || { echo "sshd did not publish a host key" >&2; exit 1; }
+            echo "${found}" | ssh-keygen -lf - | awk '{print $2}'
+          }
+          first="$(scan_fingerprint "${keys_a}")"
+          second="$(scan_fingerprint "${keys_a}")"
+          other="$(scan_fingerprint "${keys_b}")"
+          echo "volume A: ${first} then ${second}; volume B: ${other}"
+          test "${first}" = "${second}"
+          test "${first}" != "${other}"
+
+  publish:
+    needs: validate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish immutable amd64 image
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: images/dev-sandbox
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+            ${{ env.IMAGE_NAME }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=dev-sandbox
+          cache-to: type=gha,mode=max,scope=dev-sandbox
+
+      - name: Report immutable image reference
+        run: |
+          echo '### Dev sandbox image' >> "$GITHUB_STEP_SUMMARY"
+          echo "\`${IMAGE_NAME}:sha-${GITHUB_SHA}@${{ steps.build.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,15 @@
+# Public keys authorized for the dev sandbox SSH entry point. Public keys only:
+# never put private keys or other credentials in this ConfigMap.
+#
+# Rotate by replacing the key below with the output of `ssh-keygen -y -f <key>`
+# or the matching *.pub file, then commit; ArgoCD syncs the mount and new
+# logins pick it up on their next connection. Existing sessions are unaffected.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dev-sandbox-authorized-keys
+  namespace: dev-sandbox
+data:
+  # Local machine (timosur@Mac.fritz.box)
+  authorized_keys: |
+    ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDv8EpY5zNLCihgsAt045J09MXuRWfyAQdM5e9H4+VGrwS+lxlNXuaxNF8D5vrBapylHWKEA/3csuFRoAzFQupogL1ZAsD2iH2bLxOocHn7KMjDF0uVM67KJHVVnaJCw1iAf2n/UO9SuYM5143MeQ4tUGZDRkpw2hW/aSgb1peMFkc4aBPJg8yUmdrBFSPlMTk0PpBFkxDD7Gg/3djUAV8W15u2ktxlPstyNTzcJZeBcJ2zsf+gU5bqAukEh3zuJzRyWm7LCAk75PtRUm5RGYl/+iRvYi8nfR1wX58XUCDACUZ2BgcVw0Wro2+hMHRJi8Eie8CRh2pXGUXTMr3Gwcd5K/nz89FssyDjq4NgBgcBolL58qHpKdRpAqBDd4oCGWzEUMhcc5pNze6sBw312RgFGvUL5LctZZJ4kK/zcjKv8CnzmYM4I40F7qCD/++w2ocgfD3D5a7Tp08joJ7NgkwLAiBDPTia4p3YL38FcUjtqOSOCAhLHoggVv3KvfL8DTU= timosur@Mac.fritz.box
