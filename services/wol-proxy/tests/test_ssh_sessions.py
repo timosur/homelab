@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import aiohttp
 
 from test_ssh_listener import FakeConnect, FakeTarget, FakeTime, target_cfg
-from wol_proxy.interlock import InterlockError
+from wol_proxy.interlock import InterlockError, PermanentInterlockError
 from wol_proxy.ssh import SshTargetListener
 from wol_proxy.ssh_activity import SshActivity
 
@@ -25,6 +25,15 @@ class ProgrammableInterlock:
         self.active = self.acquired = self.released = 0
         self.acquire_errors, self.release_errors = [], []
         self.release_attempts = 0
+        self.release_gate = None  # set to an Event to hold ssh_release open
+        self.release_entered = asyncio.Event()
+
+    async def ssh_reconcile(self, expected):
+        wanted = expected()
+        if wanted is None:
+            return None
+        found, self.active = self.active, wanted
+        return found, wanted
 
     async def ssh_acquire(self):
         if self.acquire_errors:
@@ -34,6 +43,9 @@ class ProgrammableInterlock:
 
     async def ssh_release(self):
         self.release_attempts += 1
+        self.release_entered.set()
+        if self.release_gate is not None:
+            await self.release_gate.wait()
         if self.release_errors:
             raise self.release_errors.pop(0)
         self.active -= 1
@@ -172,11 +184,11 @@ class WatcherTests(SessionTestCase):
         original = listener._release_locked
         calls = []
 
-        async def flaky(session, at=None):
+        async def flaky(session, idle=False):
             calls.append(session)
             if len(calls) == 1:
                 raise RuntimeError("boom")
-            return await original(session, at)
+            return await original(session, idle)
 
         listener._release_locked = flaky
         await listener._watch_once()
@@ -429,6 +441,172 @@ class ShutdownTests(SessionTestCase):
         await eventually(lambda: self.interlock.release_attempts == 1)
         await asyncio.wait_for(listener.close(), timeout=10)
         self.assertEqual(self.interlock.released, 1)
+
+
+class ReacquireRaceTests(SessionTestCase):
+    async def test_bytes_wait_for_an_in_progress_idle_release_then_reacquire(self):
+        listener = await self.make_listener()
+        reader, writer = await self.open_session(listener)
+        self.time.now += 31 * 60
+        self.interlock.release_gate = asyncio.Event()
+        self.addCleanup(self.interlock.release_gate.set)
+        watcher = asyncio.create_task(listener._watch_once())
+        await asyncio.wait_for(self.interlock.release_entered.wait(), 5)
+
+        writer.write(b"resume")
+        await writer.drain()
+        # The release is still in flight: the byte must not be forwarded without a claim.
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(reader.read(64), 0.3)
+
+        self.interlock.release_gate.set()
+        await watcher
+        self.assertEqual(await asyncio.wait_for(reader.read(64), 5), b"resume")
+        self.assertEqual((self.interlock.acquired, self.interlock.active), (2, 1))
+        self.assertFalse(self.activity.is_idle(GPU_MAC))
+        self.assertEqual(self.activity.total_active(), 1)
+
+    async def test_activity_during_a_release_reacquires_instead_of_marking_the_node_idle(self):
+        listener = await self.make_listener()
+        reader, writer = await self.open_session(listener)
+        session = next(iter(listener._sessions))
+        self.time.now += 31 * 60
+        self.interlock.release_gate = asyncio.Event()
+        self.addCleanup(self.interlock.release_gate.set)
+        watcher = asyncio.create_task(listener._watch_once())
+        await asyncio.wait_for(self.interlock.release_entered.wait(), 5)
+        session.last_activity = self.time.now  # a byte arrived while the PUT was in flight
+        self.interlock.release_gate.set()
+        await watcher
+        self.assertTrue(session.held)
+        self.assertEqual((self.interlock.acquired, self.interlock.active), (2, 1))
+        self.assertFalse(self.activity.is_idle(GPU_MAC))
+
+
+class CancelledReleaseTests(SessionTestCase):
+    async def test_cancelled_release_is_not_blindly_retried(self):
+        listener = await self.make_listener()
+        reader, writer = await self.open_session(listener)
+        session = next(iter(listener._sessions))
+        self.interlock.release_gate = asyncio.Event()
+        self.addCleanup(self.interlock.release_gate.set)
+        task = asyncio.create_task(listener._release(session))
+        await asyncio.wait_for(self.interlock.release_entered.wait(), 5)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertNotIn(session, listener._pending)
+        self.assertFalse(session.held)
+        self.time.now += 31 * 60
+        await listener._watch_once()
+        self.assertEqual(self.interlock.release_attempts, 1)  # the unknown outcome is not decremented twice
+
+    async def test_reconcile_repairs_the_counter_after_a_cancelled_release(self):
+        listener = await self.make_listener()
+        reader, writer = await self.open_session(listener)
+        session = next(iter(listener._sessions))
+        self.interlock.release_gate = asyncio.Event()
+        self.addCleanup(self.interlock.release_gate.set)
+        task = asyncio.create_task(listener._release(session))
+        await asyncio.wait_for(self.interlock.release_entered.wait(), 5)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(self.interlock.active, 1)  # the PUT never landed in this fake
+        await listener._reconcile()
+        self.assertEqual(self.interlock.active, 0)
+
+
+class PermanentReleaseFailureTests(SessionTestCase):
+    async def test_permanent_release_error_is_logged_once_and_dropped(self):
+        listener = await self.make_listener()
+        reader, writer = await self.open_session(listener)
+        self.interlock.release_errors = [PermanentInterlockError("no SSH activity to release")]
+        with self.assertLogs("wol-proxy", "ERROR") as logs:
+            writer.close()
+            await eventually(lambda: self.interlock.release_attempts == 1)
+            await eventually(lambda: not listener._sessions)
+            await listener._watch_once()
+            await listener._watch_once()
+        self.assertEqual(self.interlock.release_attempts, 1)
+        self.assertEqual(len([line for line in logs.output if "Cannot release" in line]), 1)
+        self.assertEqual(listener._pending, set())
+        self.assertEqual(self.fail_closed, [True])
+        self.assertEqual(self.activity.total_active(), 0)
+
+    async def test_transient_release_failures_fail_closed_only_on_the_first(self):
+        listener = await self.make_listener()
+        reader, writer = await self.open_session(listener)
+        self.interlock.release_errors = [OSError("a"), OSError("b"), OSError("c")]
+        writer.close()
+        await eventually(lambda: self.interlock.release_attempts == 1)
+        await listener._watch_once()
+        await listener._watch_once()
+        self.assertEqual(self.interlock.release_attempts, 3)
+        self.assertEqual(self.fail_closed, [True])
+        await listener._watch_once()
+        self.assertEqual(self.interlock.released, 1)
+
+
+class EndpointCleanupTests(SessionTestCase):
+    async def test_connected_endpoint_is_closed_when_the_wait_is_cancelled_after_connect(self):
+        closed = []
+
+        class Endpoint:
+            def close(self):
+                closed.append(True)
+
+            async def wait_closed(self):
+                pass
+
+        listener = await self.make_listener()
+
+        async def connected():
+            return None, (object(), Endpoint())
+
+        class CancelledReader:
+            async def read(self, size):
+                raise asyncio.CancelledError
+
+        listener._await_endpoint = connected
+        with self.assertRaises(asyncio.CancelledError):
+            await listener._connect_watching_client(CancelledReader())
+        self.assertEqual(closed, [True])
+
+
+class ReconcileTests(SessionTestCase):
+    async def test_reconcile_corrects_a_skewed_shared_counter(self):
+        listener = await self.make_listener()
+        await self.open_session(listener)
+        self.interlock.active = 3
+        with self.assertLogs("wol-proxy", "WARNING") as logs:
+            await listener._reconcile()
+        self.assertEqual(self.interlock.active, 1)
+        self.assertTrue(any("skew" in line for line in logs.output))
+
+    async def test_reconcile_is_skipped_while_an_interlock_call_is_in_flight(self):
+        listener = await self.make_listener()
+        await self.open_session(listener)
+        self.interlock.active = 3
+        with self.activity.in_flight():
+            await listener._reconcile()
+        self.assertEqual(self.interlock.active, 3)
+
+    async def test_reconcile_failure_does_not_escape(self):
+        listener = await self.make_listener()
+        self.interlock.ssh_reconcile = AsyncMock(side_effect=PermanentInterlockError("ownership was lost"))
+        await listener._reconcile()
+
+    async def test_watcher_reconciles_periodically(self):
+        import wol_proxy.ssh as ssh_module
+        self.addCleanup(setattr, ssh_module, "RECONCILE_EVERY_TICKS", ssh_module.RECONCILE_EVERY_TICKS)
+        ssh_module.RECONCILE_EVERY_TICKS = 2
+        listener = await self.make_listener()
+        listener._watch_once = AsyncMock()
+        listener._reconcile = AsyncMock()
+        watcher = asyncio.create_task(listener.idle_watcher())
+        self.addCleanup(watcher.cancel)
+        await eventually(lambda: listener._reconcile.await_count >= 2)
+        self.assertGreaterEqual(listener._watch_once.await_count, 4)
 
 
 if __name__ == "__main__":

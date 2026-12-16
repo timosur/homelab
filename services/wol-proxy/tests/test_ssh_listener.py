@@ -4,6 +4,7 @@ import unittest
 from wol_proxy.config import SshTargetConfig
 from wol_proxy.interlock import InterlockError
 from wol_proxy.ssh import SshTargetListener
+from wol_proxy.ssh_activity import SshActivity
 
 
 class FakeInterlock:
@@ -16,6 +17,9 @@ class FakeInterlock:
         if self.acquire_error is not None:
             raise self.acquire_error
         self.acquired += 1
+
+    async def ssh_reconcile(self, expected):
+        return None
 
     async def ssh_release(self):
         self.released += 1
@@ -118,6 +122,7 @@ class SshTargetListenerTests(unittest.IsolatedAsyncioTestCase):
         return SshTargetListener(
             target_cfg(**cfg_overrides), self.interlock, connect=connect,
             send_wol=send_wol, sleep=self.time.sleep, clock=self.time.clock,
+            activity=SshActivity(clock=self.time.clock),
         )
 
     async def connect_client(self, listener):
@@ -234,7 +239,8 @@ class SshTargetListenerTests(unittest.IsolatedAsyncioTestCase):
         connect = FakeConnect()
         listener = SshTargetListener(target_cfg(), interlock, connect=connect,
                                      send_wol=lambda: None, sleep=self.time.sleep,
-                                     clock=self.time.clock)
+                                     clock=self.time.clock,
+                                     activity=SshActivity(clock=self.time.clock))
         await listener.start()
         self.addAsyncCleanup(listener.close)
         reader, writer = await self.connect_client(listener)

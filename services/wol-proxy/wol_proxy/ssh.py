@@ -10,7 +10,7 @@ from typing import Callable
 import aiohttp
 
 from .config import SshTargetConfig
-from .interlock import InterlockError
+from .interlock import InterlockError, PermanentInterlockError
 from .ssh_activity import SshActivity
 from .wol import send_wol_packet
 
@@ -29,6 +29,8 @@ SHUTDOWN_GRACE_SECONDS = 5
 # Backoff between retries of an interlock write that lost an optimistic-concurrency race.
 CONFLICT_BACKOFF_SECONDS = (0.1, 0.2, 0.4, 0.8)
 HTTP_CONFLICT = 409
+# The idle watcher compares the durable counter with held sessions this often (ticks).
+RECONCILE_EVERY_TICKS = 10
 
 
 class _ClientGone(Exception):
@@ -41,6 +43,7 @@ class _Session:
     # True while this session's claim is counted in the interlock.
     held: bool = False
     ended_at: float | None = None
+    release_failures: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     writers: list = field(default_factory=list)
 
@@ -61,11 +64,15 @@ class SshTargetListener:
     example while the node is suspending).
 
     A claim whose release fails is kept in a pending set and retried by the
-    idle watcher until it succeeds, so a session never leaks its claim.
+    idle watcher until it succeeds, so a session never leaks its claim. A
+    release that can never succeed (ownership lost, nothing to release) is
+    logged once and dropped. A release interrupted by cancellation has an
+    unknown outcome and is never retried blindly; the watcher's periodic
+    reconcile repairs the shared counter instead.
     """
 
-    def __init__(self, cfg: SshTargetConfig, interlock, *, connect=None, send_wol=None,
-                 sleep=None, clock=time.monotonic, activity: SshActivity | None = None,
+    def __init__(self, cfg: SshTargetConfig, interlock, *, activity: SshActivity,
+                 connect=None, send_wol=None, sleep=None, clock=time.monotonic,
                  fail_closed: Callable[[], None] | None = None):
         self.cfg = cfg
         self.interlock = interlock
@@ -80,7 +87,7 @@ class SshTargetListener:
         self._sleep = sleep or asyncio.sleep
         self._clock = clock
         self._fail_closed = fail_closed or (lambda: None)
-        self.activity = activity or SshActivity(clock=clock)
+        self.activity = activity
         self.activity.register(cfg.wol_mac, cfg.idle_timeout_minutes * 60)
         self._sessions: set[_Session] = set()
         # Finished sessions whose interlock release failed and must be retried.
@@ -195,7 +202,8 @@ class SshTargetListener:
                 if connecting.done():
                     error, endpoint = connecting.result()
                     return error, endpoint, bytes(early)
-        except _ClientGone:
+        except BaseException:
+            # Client gone, cancellation or any failure: never leak a connected endpoint.
             if connecting.done() and not connecting.cancelled() and connecting.exception() is None:
                 _, endpoint = connecting.result()
                 if endpoint is not None:
@@ -235,41 +243,69 @@ class SshTargetListener:
                 await self._sleep(delay)
 
     async def _acquire(self, session: _Session) -> bool:
-        """Count this session in the interlock; fail closed when that cannot be verified."""
+        """Count this session in the interlock (a no-op when already held)."""
         async with session.lock:
             if session.held:
                 return True
-            try:
-                await self._interlock_call(self.interlock.ssh_acquire)
-            except (InterlockError, aiohttp.ClientError, OSError, TimeoutError, ValueError) as exc:
-                log.error("[%s] Cannot verify SSH activity: %s", self.cfg.name, exc)
-            except Exception:
-                log.exception("[%s] Unexpected error acquiring SSH activity", self.cfg.name)
-            else:
-                session.held = True
-                self.activity.started(self.cfg.wol_mac)
-                return True
-            self._fail_closed()
-            return False
+            return await self._acquire_locked(session)
 
-    async def _release(self, session: _Session, at: float | None = None) -> bool:
+    async def _acquire_locked(self, session: _Session) -> bool:
+        """Acquire with ``session.lock`` held; fail closed when that cannot be verified."""
+        try:
+            with self.activity.in_flight():
+                await self._interlock_call(self.interlock.ssh_acquire)
+        except (InterlockError, aiohttp.ClientError, OSError, TimeoutError, ValueError) as exc:
+            log.error("[%s] Cannot verify SSH activity: %s", self.cfg.name, exc)
+        except Exception:
+            log.exception("[%s] Unexpected error acquiring SSH activity", self.cfg.name)
+        else:
+            session.held = True
+            self.activity.started(self.cfg.wol_mac)
+            return True
+        self._fail_closed()
+        return False
+
+    async def _release(self, session: _Session) -> bool:
         """Drop this session's claim exactly once; True when nothing remains held."""
         async with session.lock:
-            return await self._release_locked(session, at)
+            return await self._release_locked(session)
 
-    async def _release_locked(self, session: _Session, at: float | None = None) -> bool:
+    def _drop_claim(self, session: _Session, idle: bool) -> None:
+        session.held = False
+        self._pending.discard(session)
+        self.activity.ended(self.cfg.wol_mac, at=session.last_activity if idle else session.ended_at)
+
+    async def _release_locked(self, session: _Session, idle: bool = False) -> bool:
+        """Release with ``session.lock`` held; ``idle`` backdates the end to last activity."""
         if not session.held:
             self._pending.discard(session)
             return True
+        seen_activity = session.last_activity
         try:
-            await self._interlock_call(self.interlock.ssh_release)
+            with self.activity.in_flight():
+                await self._interlock_call(self.interlock.ssh_release)
+        except asyncio.CancelledError:
+            # The PUT may or may not have landed. Retrying could decrement twice, so
+            # forget the claim; the periodic reconcile repairs the shared counter.
+            log.warning("[%s] SSH release cancelled with unknown outcome", self.cfg.name)
+            self._drop_claim(session, idle)
+            raise
+        except PermanentInterlockError as exc:
+            log.error("[%s] Cannot release SSH activity, dropping it: %s", self.cfg.name, exc)
+            if session.release_failures == 0:
+                self._fail_closed()
+            self._drop_claim(session, idle)
+            return True
         except Exception as exc:
             log.error("[%s] Cannot release SSH activity (will retry): %s", self.cfg.name, exc)
-            self._fail_closed()
+            session.release_failures += 1
+            if session.release_failures == 1:
+                self._fail_closed()
             return False
-        session.held = False
-        self._pending.discard(session)
-        self.activity.ended(self.cfg.wol_mac, at=session.ended_at if at is None else at)
+        self._drop_claim(session, idle)
+        if idle and session.last_activity != seen_activity:
+            # Bytes arrived while the release was in flight; the session is not idle.
+            await self._acquire_locked(session)
         return True
 
     async def _pump(self, session: _Session, source, sink) -> bool:
@@ -280,7 +316,7 @@ class SshTargetListener:
                 if not data:
                     break
                 session.last_activity = self._clock()
-                if not session.held and not await self._acquire(session):
+                if not await self._acquire(session):
                     return False
                 sink.write(data)
                 await sink.drain()
@@ -371,7 +407,7 @@ class SshTargetListener:
                 try:
                     released = await self._release(session)
                 finally:
-                    if not released:
+                    if not released and session.held:
                         self._pending.add(session)
                     self._tasks.discard(task)
 
@@ -389,15 +425,30 @@ class SshTargetListener:
                     if session.held and self._clock() - session.last_activity >= timeout:
                         log.info("[%s] Releasing SSH session idle for %dm",
                                  self.cfg.name, self.cfg.idle_timeout_minutes)
-                        await self._release_locked(session, at=session.last_activity)
+                        await self._release_locked(session, idle=True)
             except Exception:
                 log.exception("[%s] Idle check failed for an SSH session", self.cfg.name)
 
+    async def _reconcile(self) -> None:
+        """Repair skew between the durable counter and the sessions actually held."""
+        try:
+            result = await self.interlock.ssh_reconcile(self.activity.reconcile_count)
+        except Exception as exc:
+            log.error("[%s] Cannot reconcile SSH activity: %s", self.cfg.name, exc)
+            return
+        if result is not None and result[0] != result[1]:
+            log.warning("[%s] SSH activity counter skew corrected: shared counter was %d, "
+                        "%d sessions held", self.cfg.name, *result)
+
     async def idle_watcher(self) -> None:
-        """Release idle claims and retry failed ones; never dies on an exception."""
+        """Release idle claims, retry failed ones and reconcile; never dies on an exception."""
+        ticks = 0
         while True:
             await self._sleep(IDLE_CHECK_SECONDS)
+            ticks += 1
             try:
                 await self._watch_once()
+                if ticks % RECONCILE_EVERY_TICKS == 0:
+                    await self._reconcile()
             except Exception:
                 log.exception("[%s] SSH idle watcher iteration failed", self.cfg.name)
