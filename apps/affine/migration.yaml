@@ -3,6 +3,10 @@ kind: Job
 metadata:
   name: affine-migration
   namespace: affine
+  annotations:
+    # A Job's pod template is immutable: recreate the Job when it changes (for example a
+    # Renovate image bump) instead of failing the sync. The migration is idempotent.
+    argocd.argoproj.io/sync-options: Replace=true,Force=true
 spec:
   backoffLimit: 6
   template:
