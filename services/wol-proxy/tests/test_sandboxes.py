@@ -52,6 +52,22 @@ class SandboxMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.monitor._get = AsyncMock(side_effect=[{"items": []}, {"items": []}])
         self.assertFalse(await self.monitor.any_workload())
 
+    async def test_unfinished_build_pods_block_sleep(self):
+        self.monitor.build_namespace = "builds"
+        self.monitor._get = AsyncMock(side_effect=[{"items": []}, {"items": [{}]}])
+        self.assertTrue(await self.monitor.any_workload())
+        self.monitor._get.assert_awaited_with(
+            "/api/v1/namespaces/builds/pods",
+            params={"fieldSelector": "status.phase!=Succeeded,status.phase!=Failed"},
+        )
+        self.monitor._get = AsyncMock(side_effect=[{"items": []}, {"items": []}])
+        self.assertFalse(await self.monitor.any_workload())
+        for result in ({}, {"items": [], "metadata": {"continue": "next"}}, OSError("API unavailable")):
+            with self.subTest(result=result):
+                self.monitor._get = AsyncMock(side_effect=[{"items": []}, result])
+                with self.assertRaises((ValueError, OSError)):
+                    await self.monitor.any_workload()
+
     async def test_unknown_coder_pod_state_cannot_authorize_sleep(self):
         self.monitor.coder_namespace = "coder"
         for result in ({}, {"items": [], "metadata": {"continue": "next"}}, OSError("API unavailable")):

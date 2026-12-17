@@ -25,6 +25,31 @@ subjects:
     name: wol-proxy
     namespace: wol-proxy
 ---
+# Image build pods keep the desktop awake (wol-proxy buildNamespace).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: dark-factory-wake-build-reader
+  namespace: dark-factory-builds
+rules:
+  - apiGroups: ['']
+    resources: [pods]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dark-factory-wake-build-reader
+  namespace: dark-factory-builds
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: dark-factory-wake-build-reader
+subjects:
+  - kind: ServiceAccount
+    name: wol-proxy
+    namespace: wol-proxy
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

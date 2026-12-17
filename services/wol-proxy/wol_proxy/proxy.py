@@ -443,11 +443,11 @@ class NodeGroupProxy:
             ):
                 raise ValueError("sandbox pool requires distinct, fully configured workers and a primary node")
             self._sandbox_monitor = PoolMonitor([
-                SandboxMonitor(cfg.sandbox_namespace, cfg.sandbox_instance, worker.node, cfg.coder_workspace_namespace) for worker in workers
+                SandboxMonitor(cfg.sandbox_namespace, cfg.sandbox_instance, worker.node, cfg.coder_workspace_namespace, cfg.build_namespace) for worker in workers
             ])
         else:
             self._sandbox_monitor = (
-                SandboxMonitor(cfg.sandbox_namespace, cfg.sandbox_instance, cfg.kubernetes_node, cfg.coder_workspace_namespace)
+                SandboxMonitor(cfg.sandbox_namespace, cfg.sandbox_instance, cfg.kubernetes_node, cfg.coder_workspace_namespace, cfg.build_namespace)
                 if sandbox_configured else None
             )
         if cfg.sandbox_workspace_storage_class and self._sandbox_monitor is not None:

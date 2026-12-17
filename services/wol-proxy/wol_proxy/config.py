@@ -102,6 +102,8 @@ class NodeGroupConfig:
     # Staged only: pod observation alone cannot protect an in-flight start.
     coder_workspace_namespace: str = ""
     coder_preflight_token_path: str = ""
+    # Dark Factory image build pods: running ones wake the node and block sleep.
+    build_namespace: str = ""
     power_ssh_user: str = "dark-factory-power"
     sandbox_pool: SandboxPoolConfig | None = None
 
@@ -186,6 +188,7 @@ def load_config(path: str) -> Config:
         "kubernetes_node": "kubernetesNode",
         "coder_workspace_namespace": "coderWorkspaceNamespace",
         "coder_preflight_token_path": "coderPreflightTokenPath",
+        "build_namespace": "buildNamespace",
         "power_ssh_user": "powerSshUser",
     }
     node_groups = []

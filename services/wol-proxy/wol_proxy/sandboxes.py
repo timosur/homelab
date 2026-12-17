@@ -27,13 +27,15 @@ def pod_list(response: dict) -> list:
 
 
 class SandboxMonitor:
-    def __init__(self, namespace: str, instance: str, node: str, coder_namespace: str = "") -> None:
+    def __init__(self, namespace: str, instance: str, node: str, coder_namespace: str = "",
+                 build_namespace: str = "") -> None:
         if not namespace or not instance or not node:
             raise ValueError("sandbox namespace, instance, and node are all required")
         self.namespace = namespace
         self.instance = instance
         self.node = node
         self.coder_namespace = coder_namespace
+        self.build_namespace = build_namespace
         # No gate or binding may pass until a durable workspace verifier is installed.
         self.workspace_check = None
         self.workspace_reserve = None
@@ -65,7 +67,7 @@ class SandboxMonitor:
         return bool(pod_list(pods))
 
     async def any_workload(self) -> bool:
-        """Treat factory pods and configured Coder pods as protected workloads."""
+        """Treat factory pods, configured Coder pods and running image builds as protected workloads."""
         namespace = quote(self.namespace, safe="")
         pods = await self._get(f"/api/v1/namespaces/{namespace}/pods")
         if pod_list(pods):
@@ -75,6 +77,15 @@ class SandboxMonitor:
             pods = await self._get(
                 f"/api/v1/namespaces/{namespace}/pods",
                 params={"labelSelector": "app.kubernetes.io/name=coder-workspace,app.kubernetes.io/component=development-workspace"},
+            )
+            if pod_list(pods):
+                return True
+        if self.build_namespace:
+            # Finished build pods hold no state; only pending or running builds need the node.
+            namespace = quote(self.build_namespace, safe="")
+            pods = await self._get(
+                f"/api/v1/namespaces/{namespace}/pods",
+                params={"fieldSelector": "status.phase!=Succeeded,status.phase!=Failed"},
             )
             return bool(pod_list(pods))
         return False

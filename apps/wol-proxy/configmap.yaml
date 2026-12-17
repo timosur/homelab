@@ -40,6 +40,8 @@ data:
         sandboxPowerInterlockEnabled: true
         coderWorkspaceNamespace: coder
         coderPreflightTokenPath: /run/coder-preflight/token
+        # Pending/running Dark Factory image builds are pinned to this node: wake it, keep it awake.
+        buildNamespace: dark-factory-builds
         # sandboxPool (desktop + homelab-gpu) and the gpu SSH target are removed while homelab-gpu
         # is down: the shared gate needs every pool worker ready, so a dead GPU blocked all sandboxes.
         # A pool needs >= 2 workers, so this falls back to single-node mode. Restore from git history.
