@@ -25,5 +25,7 @@ chmod 0644 "$key.pub"
 
 # The kubelet creates the hostPath home root-owned.
 chown dev:dev /home/dev
+# Linuxbrew's persistent hostPath prefix, also created root-owned.
+chown dev:dev /home/linuxbrew
 
 exec /usr/sbin/sshd -D -e

@@ -48,7 +48,10 @@ jobs:
             test "$(id -u dev)" = 1000
             test "$(id -g dev)" = 1000
             test "$(sudo -n id -u)" = 0
-            command -v ssh sshd git python3 uv node npm kubectl kustomize helm ansible
+            command -v ssh sshd git python3 uv node npm kubectl kustomize helm ansible zsh gpg pinentry-curses gcc make file
+            test "$(getent passwd dev | cut -d: -f7)" = /usr/bin/zsh
+            test -f /etc/dev-sandbox
+            test -d /home/linuxbrew
             kubectl version --client
             kustomize version
             # The public image must not ship SSH host keys: they would be shared

@@ -18,15 +18,28 @@ COPY --from=uv /uv /uvx /usr/local/bin/
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ansible \
+        build-essential \
         ca-certificates \
         curl \
+        file \
         git \
+        gnupg \
+        locales \
         openssh-client \
         openssh-server \
+        pinentry-curses \
+        procps \
         python3 \
         python3-venv \
         sudo \
+        zsh \
     && rm -rf /var/lib/apt/lists/* \
+    && sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen && locale-gen \
+    # Personal dotfiles (chezmoi) detect the sandbox by this marker and pick
+    # their dev-sandbox profile. Linuxbrew lives at its default prefix, which
+    # the sandbox manifests mount from a persistent hostPath.
+    && echo dev-sandbox > /etc/dev-sandbox \
+    && install --directory --mode=0755 /home/linuxbrew \
     # openssh-server's postinst generates host keys; baking them into a public
     # image would share one identity across every sandbox. The entrypoint
     # generates a per-node key on a persistent hostPath instead.
@@ -51,7 +64,7 @@ RUN apt-get update \
     && tar --extract --gzip --file /tmp/helm.tar.gz --strip-components=1 --directory /usr/local/bin linux-amd64/helm \
     && rm /tmp/helm.tar.gz \
     && groupadd --gid 1000 dev \
-    && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash dev \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /usr/bin/zsh dev \
     && usermod --password '*' dev \
     && echo 'dev ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/dev \
     && chmod 0440 /etc/sudoers.d/dev \

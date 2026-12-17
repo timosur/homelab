@@ -7,7 +7,7 @@ passwordless `sudo`) per connection. It deliberately contains no personal
 credentials, Kubernetes configuration, Git configuration, or SSH host keys.
 
 The image provides OpenSSH (public-key auth only, no passwords or root login),
-Git, Python and uv, Node.js, kubectl, Kustomize, Helm, and Ansible. kubectl,
+Git, GnuPG (pinentry-curses), zsh (the `dev` login shell), Homebrew build prerequisites, Python and uv, Node.js, kubectl, Kustomize, Helm, and Ansible. `/etc/dev-sandbox` marks the image for the personal dotfiles, and `/home/linuxbrew` is mounted from a persistent hostPath so Linuxbrew survives pod restarts. kubectl,
 Kustomize and Helm are pinned by checksum, so the image is amd64-only.
 
 SSH host keys are not baked in: the entrypoint (`entrypoint.sh`) generates an
