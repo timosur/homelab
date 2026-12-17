@@ -121,6 +121,13 @@
       ],
       "separateMultipleMinor": true,
       "automerge": false
+    },
+    {
+      "description": "Open WebUI migrations are forward-only: never auto-merge; back up the DB before merging",
+      "matchPackageNames": [
+        "ghcr.io/open-webui/open-webui"
+      ],
+      "automerge": false
     }
   ],
   "kubernetes": {
