@@ -38,8 +38,6 @@ data:
         kubernetesNode: homelab-amd-desktop
         sandboxAdmissionEnabled: true
         sandboxPowerInterlockEnabled: true
-        coderWorkspaceNamespace: coder
-        coderPreflightTokenPath: /run/coder-preflight/token
         # Pending/running Dark Factory image builds are pinned to this node: wake it, keep it awake.
         buildNamespace: dark-factory-builds
         # sandboxPool (desktop + homelab-gpu) and the gpu SSH target are removed while homelab-gpu

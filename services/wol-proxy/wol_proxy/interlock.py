@@ -1,6 +1,5 @@
 """Durable, optimistic ownership for pod release and desktop suspension."""
 
-import json
 import uuid
 
 
@@ -40,17 +39,9 @@ class Interlock:
             or not isinstance(anchor, str) or not anchor
         ):
             raise InterlockError("interlock state is invalid")
-        try:
-            coder_starts = json.loads(data.get("coder_starts", "[]"))
-            if not isinstance(coder_starts, list) or any(
-                not isinstance(value, str) or str(uuid.UUID(value)) != value for value in coder_starts
-            ) or len(set(coder_starts)) != len(coder_starts):
-                raise ValueError("invalid Coder reservations")
-        except (TypeError, ValueError, AttributeError) as exc:
-            raise InterlockError("Coder reservation state is invalid") from exc
         return {"epoch": int(epoch), "owner": owner, "phase": phase, "http_active": int(http_active),
                 "ssh_active": int(ssh_active), "revision": revision, "anchor": anchor, "metadata": meta,
-                "data": dict(data), "coder_starts": coder_starts}
+                "data": dict(data)}
 
     async def _replace(self, state, *, epoch, owner, phase, http_active=None, ssh_active=None):
         data = dict(state["data"])
@@ -90,46 +81,16 @@ class Interlock:
 
     async def transition(self, expected, target, *, allow_ssh=False):
         """Move phases; ``allow_ssh`` lets a partial suspend proceed past SSH sessions
-        the caller keeps awake, while HTTP activity and Coder starts still block it."""
+        the caller keeps awake, while HTTP activity still blocks it."""
         state = await self.read()
         if self.epoch is None or state["owner"] != self.owner or state["epoch"] != self.epoch or state["anchor"] != self.anchor:
             self.lost = True
             raise InterlockError("ownership was lost")
         if state["phase"] != expected:
             raise InterlockError(f"interlock is {state['phase']}, not {expected}")
-        if target == "suspending" and (state["http_active"] or state["coder_starts"]
-                                       or (state["ssh_active"] and not allow_ssh)):
-            raise InterlockError("proxy requests, Coder starts or SSH sessions are still active")
+        if target == "suspending" and (state["http_active"] or (state["ssh_active"] and not allow_ssh)):
+            raise InterlockError("proxy requests or SSH sessions are still active")
         await self._replace(state, epoch=self.epoch, owner=self.owner, phase=target)
-
-    async def coder_reservation(self, workspace_id, *, reserve):
-        """Persist a workspace start until its handoff is confirmed safe.
-
-        The caller must verify safe release; an uncertain create must retain its
-        reservation. Resource-version CAS serializes this with suspend and takeover.
-        """
-        try:
-            if not isinstance(workspace_id, str) or str(uuid.UUID(workspace_id)) != workspace_id:
-                raise ValueError("invalid workspace ID")
-        except (TypeError, ValueError, AttributeError) as exc:
-            raise InterlockError("invalid Coder workspace ID") from exc
-        if type(reserve) is not bool:
-            raise ValueError("reserve must be a boolean")
-        state = await self.read()
-        if self.epoch is None or state["owner"] != self.owner or state["epoch"] != self.epoch or state["anchor"] != self.anchor:
-            self.lost = True
-            raise InterlockError("ownership was lost")
-        if state["phase"] != "idle":
-            raise InterlockError("Coder reservation requires an idle interlock")
-        starts = set(state["coder_starts"])
-        if reserve:
-            starts.add(workspace_id)
-        else:
-            starts.discard(workspace_id)
-        if starts == set(state["coder_starts"]):
-            return
-        state["data"]["coder_starts"] = json.dumps(sorted(starts), separators=(",", ":"))
-        await self._replace(state, epoch=self.epoch, owner=self.owner, phase=state["phase"])
 
     async def retire_suspend_epoch(self):
         """Fence a suspend request that might still be in transit after SSH ends."""

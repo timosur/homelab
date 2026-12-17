@@ -184,16 +184,13 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.call.await_count, 1)
 
     async def test_degraded_sleep_respects_protected_activity(self):
-        for kind in ("workload", "reservation", "http", "durable-http", "wake", "recent"):
+        for kind in ("workload", "http", "durable-http", "wake", "recent"):
             with self.subTest(kind=kind):
                 await self.asyncSetUp()
                 self.first.node_ready.return_value = False
                 self.proxy.idle_seconds = 301
                 if kind == "workload":
                     self.first.any_workload.return_value = True
-                elif kind == "reservation":
-                    await self.interlock.claim()
-                    await self.interlock.coder_reservation("11111111-1111-1111-1111-111111111111", reserve=True)
                 elif kind == "http":
                     self.proxy._active_requests = 1
                 elif kind == "durable-http":
@@ -286,8 +283,6 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(started.wait(), timeout=1)
         self.assertFalse(self.coordinator.accepting)
         self.assertEqual(self.kubernetes.data["phase"], "suspending")
-        with self.assertRaises(InterlockError):
-            await self.interlock.coder_reservation("11111111-1111-1111-1111-111111111111", reserve=True)
         with self.assertRaises(InterlockError):
             await self.interlock.http_change(1)
         self.proxy._wake_requested, self.proxy.idle_seconds = True, 0

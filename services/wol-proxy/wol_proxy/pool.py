@@ -50,15 +50,6 @@ class PoolMonitor:
     async def can_release(self, pod):
         return await self.monitors[0].can_release(pod)
 
-    async def can_release_coder(self, pod):
-        return await self.monitors[0].can_release_coder(pod)
-
-    async def coder_binding_pod(self, name, uid):
-        return await self.monitors[0].coder_binding_pod(name, uid)
-
-    async def coder_pods(self):
-        return await self.monitors[0].coder_pods()
-
     async def can_delete_workspace(self, claim):
         return await self.monitors[0].can_delete_workspace(claim)
 
