@@ -75,7 +75,7 @@ spec:
               mountPath: /power-key
       containers:
         - name: wol-proxy
-          image: ghcr.io/timosur/homelab/wol-proxy:sha-cde57fe@sha256:ec7a87f4a2a7a014ac5fc5f3e889cf04a36bd8d5f275dce035ffd108990faafe
+          image: ghcr.io/timosur/homelab/wol-proxy:sha-9590bb1@sha256:90ef64f6f3c80a9d87009a5011d025b8341d67c5b8d74de516257151611ca594
           ports:
             - containerPort: 11434
               name: ollama
