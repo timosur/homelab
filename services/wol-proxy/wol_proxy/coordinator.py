@@ -139,6 +139,10 @@ class SleepCoordinator:
             await self.interlock.retire_suspend_epoch()
             self.needs_retire = False
             state["epoch"] = self.interlock.epoch
+        # A wake nobody renewed within the idle timeout is stale, e.g. a pool peer that
+        # ignores WoL never lets the wake finish; it must not keep the other workers up.
+        if self.proxy._wake_requested and self.proxy.idle_seconds >= self.proxy.cfg.idle_timeout_minutes * 60:
+            self.proxy._wake_requested = False
         active = await self.monitor.any_workload() or bool(state["coder_starts"])
         demand = active or self.proxy._wake_requested or self.proxy._active_requests > 0
         if active:
