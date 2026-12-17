@@ -80,16 +80,18 @@ spec:
             - name: host-keys
               mountPath: /etc/ssh/host-keys
       volumes:
-        # /home on homelab-amd-desktop is the dedicated data disk
-        # (home_mount_device in ansible/inventory.yml); the directory survives
-        # sandbox recreation and node reboots.
+        # On the node's SSD (/srv, LV ubuntu-vg/lv-0). The dedicated /home data
+        # disk (sda, an old HDD) fails writes with ATA ABRT / ext4 I/O errors
+        # (2026-12-17), which stalled the Kata VM until it was replaced. Move back
+        # to /home only after the disk is replaced. Survives sandbox recreation
+        # and node reboots.
         - name: home
           hostPath:
-            path: /home/dev-sandbox/desktop
+            path: /srv/dev-sandbox/desktop
             type: DirectoryOrCreate
         - name: linuxbrew
           hostPath:
-            path: /home/dev-sandbox/desktop-linuxbrew
+            path: /srv/dev-sandbox/desktop-linuxbrew
             type: DirectoryOrCreate
         - name: authorized-keys
           configMap:
