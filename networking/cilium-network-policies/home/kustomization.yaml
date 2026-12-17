@@ -2,8 +2,6 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
 resources:
-  - coder-workspace-agent-gateway.yaml
-  - coder-workspace-egress.yaml
   - dark-factory-webhook-gateway.yaml
   - dev-sandbox-home-gateway.yaml
   - gateway-lan-only.yaml

@@ -18,12 +18,6 @@ resources:
   - reference-grant.yaml
 
 configMapGenerator:
-  - name: authentik-coder-email
-    files:
-      - coder-email/blueprint.yaml
-      - coder-email/snapshot.expr
-      - coder-email/record.expr
-      - coder-email/scope.expr
   - name: authentik-oidc-blueprints
     files:
       - blueprints/open-webui.yaml

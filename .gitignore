@@ -4,4 +4,3 @@ backup
 __pycache__
 .env
 .terraform/
-.local/coder-secrets/

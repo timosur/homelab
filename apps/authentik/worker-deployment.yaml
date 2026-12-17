@@ -93,9 +93,6 @@ spec:
           volumeMounts:
             - name: media
               mountPath: /media
-            - name: coder-email-blueprint
-              mountPath: /blueprints/coder-email
-              readOnly: true
             - name: oidc-blueprints
               mountPath: /blueprints/oidc
               readOnly: true
@@ -110,9 +107,6 @@ spec:
         - name: media
           persistentVolumeClaim:
             claimName: authentik-media
-        - name: coder-email-blueprint
-          configMap:
-            name: authentik-coder-email
         - name: oidc-blueprints
           configMap:
             name: authentik-oidc-blueprints

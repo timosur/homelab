@@ -1,7 +1,7 @@
 # OIDC app blueprints
 
 New OAuth2/OIDC providers are declared as authentik blueprints in this directory
-(not via `scripts/setup_authentik_homelab.py --provision-oidc`, which only covers Coder and Dark Factory).
+(not via `scripts/setup_authentik_homelab.py --provision-oidc`, which only covers Dark Factory).
 Reference: `open-webui.yaml`. Blueprint schema: https://docs.goauthentik.io/customize/blueprints/v1/structure/
 (`!Env`, `!File`, `!Find`, `!KeyOf` tags).
 

@@ -22,7 +22,7 @@ spec:
             summary: "central-postgres has no ready instance"
             description: >-
               No central-postgres instance has been ready for 3 minutes. Every app on the shared
-              cluster (authentik, vaultwarden, coder, paperless, ...) is affected. Check
+              cluster (authentik, vaultwarden, paperless, ...) is affected. Check
               `kubectl -n postgres logs central-postgres-1`; "input/output error" on pgdata
               means the iSCSI volume went read-only (see FilesystemReadOnly).
 
