@@ -124,7 +124,9 @@ class PoolWiringTests(unittest.IsolatedAsyncioTestCase):
             config = Path(directory) / "config.yaml"
             config.write_text("\n".join(staged))
             groups, backends = build_proxies(load_config(str(config)))
-        self.assertEqual([worker.node for worker in groups[0].cfg.sandbox_pool.workers],
-                         ["homelab-amd-desktop", "homelab-gpu"])
+        # shortcut: homelab-gpu is out of the pool while it is down, so the deployed group runs
+        # single-node; restore the two-worker pool assertions when the GPU pool is re-added.
+        self.assertIsNone(groups[0].cfg.sandbox_pool)
+        self.assertEqual(groups[0].cfg.kubernetes_node, "homelab-amd-desktop")
         self.assertIsNotNone(groups[0]._coordinator)
-        self.assertTrue(backends[0]._sleep_managed)
+        self.assertFalse(backends[0]._sleep_managed)
