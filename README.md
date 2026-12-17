@@ -30,7 +30,6 @@ homelab/
 │   │   ├── amdgpu-runtime-pm.yml
 │   │   ├── argocd-gitops-setup.yml
 │   │   ├── cluster-backup.yml
-│   │   ├── coder-workspace-seccomp.yml
 │   │   ├── dark-factory-kata.yml
 │   │   ├── dark-factory-power-guard.yml
 │   │   ├── home-mount.yml
@@ -46,7 +45,6 @@ homelab/
 │       ├── argocd-install/
 │       ├── cilium/
 │       ├── cluster-backup/
-│       ├── coder-workspace-seccomp/
 │       ├── dark-factory-kata/
 │       ├── dark-factory-power-guard/
 │       ├── gitops-setup/
@@ -74,7 +72,6 @@ homelab/
 │   ├── bike-weather*/         # Bike weather app (backend, auth, preview)
 │   ├── cert-manager/          # Certificate management (DNS-01)
 │   ├── cloudnative-pg/        # PostgreSQL operator
-│   ├── coder/                 # Coder development workspaces (board-member template)
 │   ├── crossplane/            # Crossplane app database composition
 │   ├── dark-factory/          # Dark Factory chart values, runtime class, alerts
 │   ├── dark-factory-personas/ # Git-owned Dark Factory personas
@@ -116,7 +113,7 @@ homelab/
 │   ├── runbooks/              # Operational runbooks (Pangolin migration)
 │   └── specs/                 # Design specs
 ├── infrastructure/             # Terraform (Hetzner VM for self-hosted Pangolin; installed by ansible/roles/pangolin)
-├── images/                     # Container images (coder-workspace, dev-sandbox)
+├── images/                     # Container images (dev-sandbox)
 ├── openspec/                   # OpenSpec specs and change records
 ├── product/                    # Product glossary (GLOSSARY.md)
 ├── scripts/                    # Utility scripts
@@ -219,7 +216,6 @@ The homelab runs several applications managed through ArgoCD:
 - **monitoring, tetragon, trivy-operator, kured**: Observability, runtime security, vulnerability scanning, node reboots
 - **authentik, vaultwarden**: Identity and password management
 - **postgres**: Shared CloudNativePG clusters (e.g. `central-postgres`)
-- **coder, coder-power**: Coder development workspaces and their power coordination
 - **dark-factory, dark-factory-prerequisites, dark-factory-wake, dark-factory-personas, wol-proxy**: Dark Factory (see below)
 - **agent-sandbox**: Agent sandbox controller
 
@@ -230,48 +226,18 @@ Dark Factory runs autonomous agent workspaces in Kata sandboxes. `wol-proxy`
 ownership and admission; `dark-factory-wake` provides the admission webhooks and
 the power interlock for automatic sleep. The `dark-factory`, `dark-factory-prerequisites`
 and `dark-factory-wake` ArgoCD apps (as well as `agent-sandbox`) require manual sync;
-`wol-proxy`, `dark-factory-personas` and `coder-power` auto-sync. Sandbox admission and the
+`wol-proxy` and `dark-factory-personas` auto-sync. Sandbox admission and the
 power interlock are enabled in `apps/wol-proxy/configmap.yaml`; `wol-proxy` wakes and sleeps the
 desktop and GPU workers (`homelab-amd-desktop`, `homelab-gpu`) as a pool. See
 [docs/dark-factory-onboarding.md](docs/dark-factory-onboarding.md) before syncing.
 
 Up to 8 sandboxes run concurrently, of which 2 can be chats (`apps/dark-factory/values.yaml`).
 
-### Coder development workspaces
+### Development sandboxes
 
-Personal development workspaces are separate from Dark Factory's Kata sandboxes. From the home
-network, sign in at [coder.home.timosur.com](https://coder.home.timosur.com/) with Authentik and
-authorize GitHub if prompted. Select the existing `homelab` workspace, or create one using the
-`board-member` template.
-
-With the Coder CLI and Zed installed, use a separate CLI and SSH configuration to avoid replacing
-another Coder login:
-
-```bash
-mkdir -p "$HOME/.config/coder-homelab" "$HOME/.ssh"
-chmod 700 "$HOME/.config/coder-homelab"
-coder --global-config "$HOME/.config/coder-homelab" login https://coder.home.timosur.com
-coder --global-config "$HOME/.config/coder-homelab" list
-coder --global-config "$HOME/.config/coder-homelab" start homelab
-coder --global-config "$HOME/.config/coder-homelab" config-ssh \
-  --ssh-config-file "$HOME/.ssh/coder-homelab.conf" --ssh-host-prefix coder-home.
-```
-
-The separate CLI directory stores a session token in a file; keep it private and do not share it.
-In Zed, choose **Remote Projects → Connect New Server** and enter
-`ssh -F /absolute/path/to/.ssh/coder-homelab.conf coder-home.homelab`, replacing the path with
-your generated SSH config. Open `/home/coder` or a project beneath it. Replace `homelab` with your
-workspace name in the commands if different.
-
-Stop a workspace from Coder or run
-`coder --global-config "$HOME/.config/coder-homelab" stop homelab`. It also stops after 30 minutes
-without detected activity; an open SSH or Zed session can keep it active. `/home/coder` persists,
-but APT packages and other changes outside it do not survive a rebuild.
-
-Cilium blocks direct access to the private LAN, nodes, Kubernetes API and unrelated cluster
-services; public internet, DNS and Coder remain available. Tetragon adds runtime defenses, but
-these shared-kernel pods are not VM isolation. The home public IP remains reachable, including
-any UniFi management interface exposed there.
+Personal development sandboxes are plain-SSH Kata sandboxes, one per worker node, reached through
+wol-proxy's wake-on-connect SSH ports on the home LAN. See
+[apps/dev-sandbox/README.md](apps/dev-sandbox/README.md).
 
 ### User Applications
 

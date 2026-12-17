@@ -29,10 +29,10 @@
 ## 5. Retire Coder (only after 4.x is validated)
 
 - [ ] 5.1 Copy any worthwhile data out of the Coder workspace volumes into the new sandboxes, then decommission the Coder volumes; verify the data is readable in the sandboxes before volume deletion
-- [ ] 5.2 Delete `apps/coder`, its ArgoCD app entry, `networking/httproutes/home/coder*.yaml`, `networking/gateways/home/coder-*`, and `networking/cilium-network-policies/home/coder-*`; verify ArgoCD renders clean with no coder references and no coder routes remain
-- [ ] 5.3 Remove the Coder hooks from wol-proxy (`coder_admission.py`, `coder_preflight.py`, `coder_trust.py`, interlock coder fields, related tests); verify the wol-proxy test suite passes with Dark Factory behavior unchanged
-- [ ] 5.4 Delete `images/coder-workspace` and the Coder ansible roles/playbooks (`coder-workspace-seccomp` and related); verify ansible lint/playbook syntax and that no repo references to coder remain outside docs/archive
-- [ ] 5.5 Update the repo README (architecture, repository structure, and Coder sections) to describe the SSH dev sandboxes; verify no stale Coder mentions remain in active docs
+- [x] 5.2 Delete `apps/coder`, its ArgoCD app entry, `networking/httproutes/home/coder*.yaml`, `networking/gateways/home/coder-*`, and `networking/cilium-network-policies/home/coder-*`; verify ArgoCD renders clean with no coder references and no coder routes remain
+- [x] 5.3 Remove the Coder hooks from wol-proxy (`coder_admission.py`, `coder_preflight.py`, `coder_trust.py`, interlock coder fields, related tests); verify the wol-proxy test suite passes with Dark Factory behavior unchanged
+- [x] 5.4 Delete `images/coder-workspace` and the Coder ansible roles/playbooks (`coder-workspace-seccomp` and related); verify ansible lint/playbook syntax and that no repo references to coder remain outside docs/archive
+- [x] 5.5 Update the repo README (architecture, repository structure, and Coder sections) to describe the SSH dev sandboxes; verify no stale Coder mentions remain in active docs
 
 ## 6. Post-merge rollout (images are not pinned yet)
 
