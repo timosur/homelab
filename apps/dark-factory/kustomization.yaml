@@ -9,3 +9,4 @@ resources:
   - runtime-class.yaml
   - alerts.yaml
   - webhook-route.yaml
+  - build-namespace.yaml

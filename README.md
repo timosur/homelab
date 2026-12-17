@@ -116,7 +116,7 @@ homelab/
 │   ├── runbooks/              # Operational runbooks (Pangolin migration)
 │   └── specs/                 # Design specs
 ├── infrastructure/             # Terraform (Hetzner VM for self-hosted Pangolin; installed by ansible/roles/pangolin)
-├── images/                     # Container images (dark-factory-project, coder-workspace)
+├── images/                     # Container images (coder-workspace, dev-sandbox)
 ├── openspec/                   # OpenSpec specs and change records
 ├── product/                    # Product glossary (GLOSSARY.md)
 ├── scripts/                    # Utility scripts

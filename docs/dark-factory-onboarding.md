@@ -220,16 +220,28 @@ suspend can require manual recovery; do not assume an SSH disconnect means suspe
   with fake workloads before any real agent.
 - Check Authentik login and the home-only route. Configure credential references to
   `dark-factory-github` and `dark-factory-claude` in the UI, and configure the GitHub project for
-  `https://github.com/timosur/homelab`. Build the credential-free, amd64-only
-  `ghcr.io/timosur/homelab-dark-factory-project` image from the released
-  `claude-project:2026.12.2` base (previously `2026.11.9`). Pull requests validate it without
-  publishing; `main` publishes
-  `sha-<commit>` and `latest`. The first published SHA tag resolves to
-  `sha256:5f5c70cb625703f4422afbd40cf1b3053b63fec9803180645e17cf01e9bac1ae`; configure
-  the project with `ghcr.io/timosur/homelab-dark-factory-project` at that immutable digest, never
-  `latest`. The released upstream base was observed at digest
-  `sha256:a30a807e4786a4cc12ded532879d9de9d0ba07d87381588cae011a71786da646` (`2026.12.2`); after the
-  rebuilt image publishes, update the project's image digest in the UI.
+  `https://github.com/timosur/homelab`.
+- **Project image, built by the factory.** The credential-free, amd64-only project image is
+  `.dark-factory/Containerfile` (released `claude-project:2026.12.2` base, digest
+  `sha256:a30a807e4786a4cc12ded532879d9de9d0ba07d87381588cae011a71786da646`). Dark Factory builds
+  it itself (`imageBuild` in `apps/dark-factory/values.yaml`): a Kaniko pod in
+  `dark-factory-builds` (PSA baseline, egress to the internet only, no pod/service/LAN ranges)
+  pushes `ghcr.io/timosur/dark-factory/<project key>:<context hash>-<build>` and runs pin it by
+  digest. Pull requests touching `.dark-factory/**` still run the tooling checks in
+  `.github/workflows/validate-dark-factory-project.yml`; GitHub Actions no longer publishes.
+  Setup:
+  1. Create a classic GitHub PAT with only `write:packages` and store it in Key Vault as
+     `dark-factory-ghcr-push-token`. `dark-factory-prerequisites` creates the
+     `dark-factory-builds` namespace and renders it into the `dark-factory-ghcr-push`
+     dockerconfigjson Secret there; sync it before the chart, whose control plane refuses to
+     start while the namespace is missing.
+  2. Sync `dark-factory`. In the project's **Sandbox** settings choose **Build from repository**;
+     that starts build 1. A board member starts later builds after merging Containerfile changes
+     (`.dark-factory/**` is a protected path, so agent pushes there need approval).
+  3. New GHCR packages are private and the sandboxes have no pull Secret: after the first build,
+     make the `dark-factory/<project key>` package public (as the old
+     `homelab-dark-factory-project` package is), or runs fail to pull it.
+  Tasks of the project stay queued until its latest build succeeds.
 - Verify branch protection requires human review, prevents direct pushes and PAT bypass, and
   prohibits agent merges. Review PR-triggered workflows. The Git proxy is not a substitute for
   repository branch protection.

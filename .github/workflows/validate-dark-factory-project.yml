@@ -1,0 +1,54 @@
+# Dark Factory itself builds and publishes the project image from .dark-factory/ ("Build from
+# repository"); this workflow only validates the Containerfile on pull requests.
+name: Validate Dark Factory project image
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/validate-dark-factory-project.yml'
+      - '.dark-factory/**'
+
+env:
+  LOCAL_IMAGE: dark-factory-project:validation
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build project image
+        uses: docker/build-push-action@v7
+        with:
+          context: .dark-factory
+          file: .dark-factory/Containerfile
+          load: true
+          platforms: linux/amd64
+          push: false
+          tags: ${{ env.LOCAL_IMAGE }}
+          cache-from: type=gha,scope=dark-factory-project
+          cache-to: type=gha,mode=max,scope=dark-factory-project
+
+      - name: Validate project tooling and isolation
+        run: |
+          docker run --rm --platform linux/amd64 --entrypoint sh "${LOCAL_IMAGE}" -ec '
+            test "$(id -u)" = 1000
+            test "$(id -g)" = 1000
+            test "$PWD" = /workspace
+            command -v python3 uv node npm openspec helm kubectl ansible
+            openspec --version
+            mkdir /tmp/kustomize
+            printf "apiVersion: kustomize.config.k8s.io/v1beta1\\nkind: Kustomization\\nconfigMapGenerator:\\n- name: validation\\n  literals:\\n  - ok=true\\n" > /tmp/kustomize/kustomization.yaml
+            kubectl kustomize /tmp/kustomize
+            test ! -e "$HOME/.ssh"
+            test ! -e "$HOME/.gitconfig"
+          '
+

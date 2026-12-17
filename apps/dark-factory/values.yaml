@@ -82,6 +82,27 @@ runs:
   maxConcurrent: 8
   maxConcurrentChats: 2
 
+# Projects build their image from `.dark-factory/` of their repository (this repo:
+# .dark-factory/Containerfile). Images land at <registryPrefix>/<project key>:<hash>-<n>.
+imageBuild:
+  enabled: true
+  registryPrefix: ghcr.io/timosur/dark-factory
+  pushSecret: dark-factory-ghcr-push
+  maxConcurrent: 2
+  # The Containerfile downloads amd64-only binaries; the sandboxes are amd64 too.
+  nodeSelector:
+    kubernetes.io/arch: amd64
+
+# Namespace and push Secret come from dark-factory-prerequisites (build-namespace.yaml).
+buildNamespace:
+  create: false
+  name: dark-factory-builds
+  # Builds need only the internet: block the pod/service ranges (10.50/10.51) and the LAN.
+  excludedCidrs:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+
 plugins:
   forgejo: null
   github:

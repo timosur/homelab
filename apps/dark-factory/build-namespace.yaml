@@ -1,0 +1,35 @@
+# Namespace of the image build pods (Kaniko runs as root, hence baseline). Created here rather
+# than by the chart so the push Secret below can exist before the chart's control plane starts.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dark-factory-builds
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/audit: baseline
+    pod-security.kubernetes.io/warn: baseline
+---
+# GHCR push credential; only the pusher container of a build pod mounts it.
+# Key Vault entry: classic GitHub PAT with write:packages only.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: dark-factory-ghcr-push
+  namespace: dark-factory-builds
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    name: azure-keyvault-store
+    kind: ClusterSecretStore
+  target:
+    name: dark-factory-ghcr-push
+    creationPolicy: Owner
+    template:
+      engineVersion: v2
+      type: kubernetes.io/dockerconfigjson
+      data:
+        .dockerconfigjson: '{"auths":{"ghcr.io":{"auth":"{{ printf "timosur:%s" .token | b64enc }}"}}}'
+  data:
+    - secretKey: token
+      remoteRef:
+        key: dark-factory-ghcr-push-token
