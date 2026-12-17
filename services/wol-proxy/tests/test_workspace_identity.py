@@ -139,6 +139,42 @@ class WorkspaceVerifierTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.verifier.check(self.pod))
         self.client._put.assert_not_awaited()
 
+    def ephemeral_chat(self):
+        self.pod["metadata"]["labels"]["dark-factory.io/task-key"] = "DF-1-CHAT"
+        self.pod["spec"]["volumes"] = [
+            {"name": "task-data", "emptyDir": {"sizeLimit": "10Gi"}},
+            {"name": "tmpfs", "emptyDir": {"medium": "Memory"}},
+            {"name": "tls", "csi": {"driver": "csi.cert-manager.io", "readOnly": True}},
+        ]
+
+    async def test_ephemeral_chat_has_no_workspace_to_reserve(self):
+        self.ephemeral_chat()
+        self.assertTrue(await self.verifier.check(self.pod))
+        await self.verifier.reserve(self.pod, 3, "coordinator", "anchor")
+        self.client._get.assert_not_awaited()
+        self.client._put.assert_not_awaited()
+
+    async def test_ephemeral_chat_is_still_validated(self):
+        changes = (
+            lambda p: p["spec"]["volumes"].pop(0),
+            lambda p: p["spec"]["volumes"].__setitem__(0, {"name": "task-data", "hostPath": {"path": "/"}}),
+            lambda p: p["spec"]["volumes"].append({"name": "bypass", "nfs": {"server": "nas"}}),
+            lambda p: p["spec"]["securityContext"].update(runAsUser=0),
+            lambda p: p["metadata"]["labels"].update({"dark-factory.io/instance": "other"}),
+            lambda p: p["metadata"].update(namespace="other"),
+            lambda p: p["metadata"].update(deletionTimestamp="now"),
+        )
+        for index, change in enumerate(changes):
+            with self.subTest(case=index):
+                self.pod, _ = fixtures()
+                self.ephemeral_chat()
+                change(self.pod)
+                with self.assertRaises(ValueError):
+                    await self.verifier.check(self.pod)
+                with self.assertRaises(ValueError):
+                    await self.verifier.reserve(self.pod, 3, "coordinator", "anchor")
+        self.client._put.assert_not_awaited()
+
     async def test_previous_pod_uid_must_be_absent_or_replaced(self):
         previous = {"pod_name": "old-run", "pod_uid": "old-uid"}
         self.client._get = AsyncMock(return_value={"metadata": {

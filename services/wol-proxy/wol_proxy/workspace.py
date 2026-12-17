@@ -14,36 +14,20 @@ class WorkspaceBusy(InterlockError):
     """The previous pod still exists; this is a normal handoff delay."""
 
 
-def workspace_identity(pod, claim, namespace, instance, storage_class):
-    """Validate a persisted sandbox pod and its single task claim without side effects."""
-    if (not all(isinstance(value, str) and value for value in (namespace, instance, storage_class))
-            or not isinstance(pod, dict) or not isinstance(claim, dict)):
-        raise ValueError("invalid workspace context")
-    pod_meta, claim_meta = pod.get("metadata"), claim.get("metadata")
-    pod_spec, claim_spec = pod.get("spec"), claim.get("spec")
-    if not all(isinstance(value, dict) for value in (pod_meta, claim_meta, pod_spec, claim_spec)):
-        raise ValueError("incomplete workspace objects")
-    if not workspace_security(pod_spec):
-        raise ValueError("sandbox workspace security context is incompatible")
-    if any(meta.get("namespace") != namespace or meta.get("deletionTimestamp")
-           or not all(isinstance(meta.get(key), str) and meta[key] for key in ("name", "uid"))
-           for meta in (pod_meta, claim_meta)):
+def _object_identity(meta, namespace):
+    if (meta.get("namespace") != namespace or meta.get("deletionTimestamp")
+            or not all(isinstance(meta.get(key), str) and meta[key] for key in ("name", "uid"))):
         raise ValueError("invalid workspace object identity")
-    pod_labels, claim_labels = pod_meta.get("labels"), claim_meta.get("labels")
-    if not isinstance(pod_labels, dict) or not isinstance(claim_labels, dict):
-        raise ValueError("workspace labels are missing")
-    task_key = claim_labels.get("dark-factory.io/task-key")
-    if (not isinstance(task_key, str) or not task_key or not task_key.isascii()
-            or claim_meta["name"] != f"task-{task_key.lower()}"):
-        raise ValueError("invalid workspace task identity")
-    for labels in (pod_labels, claim_labels):
-        if (labels.get("app.kubernetes.io/managed-by") != "dark-factory"
-                or labels.get("dark-factory.io/instance") != instance
-                or labels.get("dark-factory.io/task-key") != task_key):
-            raise ValueError("workspace labels do not match")
-    if (claim_spec.get("storageClassName") != storage_class
-            or claim_spec.get("accessModes") != ["ReadWriteOncePod"]):
-        raise ValueError("workspace claim is incompatible")
+
+
+def _labels_match(labels, instance, task_key):
+    if (not isinstance(labels, dict) or labels.get("app.kubernetes.io/managed-by") != "dark-factory"
+            or labels.get("dark-factory.io/instance") != instance
+            or labels.get("dark-factory.io/task-key") != task_key):
+        raise ValueError("workspace labels do not match")
+
+
+def _sandbox_volumes(pod_spec):
     volumes = pod_spec.get("volumes")
     if not isinstance(volumes, list) or not all(isinstance(volume, dict) for volume in volumes):
         raise ValueError("sandbox volumes are invalid")
@@ -57,6 +41,62 @@ def workspace_identity(pod, claim, namespace, instance, storage_class):
         if source == "csi" and (volume[source].get("driver") != "csi.cert-manager.io"
                                 or volume[source].get("readOnly") is not True):
             raise ValueError("sandbox CSI volume is not the read-only certificate volume")
+    return volumes
+
+
+def _sandbox_pod(pod, namespace, instance, task_key):
+    """Validate the sandbox pod itself; returns its volumes and metadata."""
+    pod_meta, pod_spec = pod.get("metadata"), pod.get("spec")
+    if not isinstance(pod_meta, dict) or not isinstance(pod_spec, dict):
+        raise ValueError("incomplete workspace objects")
+    if not workspace_security(pod_spec):
+        raise ValueError("sandbox workspace security context is incompatible")
+    _object_identity(pod_meta, namespace)
+    _labels_match(pod_meta.get("labels"), instance, task_key)
+    return _sandbox_volumes(pod_spec), pod_meta
+
+
+def ephemeral_workspace(pod, namespace, instance):
+    """True for a valid sandbox whose task-data is an emptyDir and that mounts no claim.
+
+    Dark Factory chats run this way. Without a claim there is no shared workspace to reserve.
+    """
+    if not all(isinstance(value, str) and value for value in (namespace, instance)) or not isinstance(pod, dict):
+        raise ValueError("invalid workspace context")
+    volumes = pod.get("spec", {}).get("volumes") if isinstance(pod.get("spec"), dict) else None
+    if (not isinstance(volumes, list) or any(isinstance(volume, dict) and "persistentVolumeClaim" in volume
+                                             for volume in volumes)):
+        return False
+    labels = pod.get("metadata", {}).get("labels") if isinstance(pod.get("metadata"), dict) else None
+    task_key = labels.get("dark-factory.io/task-key") if isinstance(labels, dict) else None
+    if not isinstance(task_key, str) or not task_key or not task_key.isascii():
+        raise ValueError("invalid workspace task identity")
+    volumes, _ = _sandbox_pod(pod, namespace, instance, task_key)
+    data = [volume for volume in volumes if volume.get("name") == "task-data"]
+    if len(data) != 1 or set(data[0]) != {"name", "emptyDir"}:
+        raise ValueError("sandbox without a claim must use an emptyDir task-data volume")
+    return True
+
+
+def workspace_identity(pod, claim, namespace, instance, storage_class):
+    """Validate a persisted sandbox pod and its single task claim without side effects."""
+    if (not all(isinstance(value, str) and value for value in (namespace, instance, storage_class))
+            or not isinstance(pod, dict) or not isinstance(claim, dict)):
+        raise ValueError("invalid workspace context")
+    claim_meta, claim_spec = claim.get("metadata"), claim.get("spec")
+    if not isinstance(claim_meta, dict) or not isinstance(claim_spec, dict):
+        raise ValueError("incomplete workspace objects")
+    _object_identity(claim_meta, namespace)
+    claim_labels = claim_meta.get("labels")
+    task_key = claim_labels.get("dark-factory.io/task-key") if isinstance(claim_labels, dict) else None
+    if (not isinstance(task_key, str) or not task_key or not task_key.isascii()
+            or claim_meta["name"] != f"task-{task_key.lower()}"):
+        raise ValueError("invalid workspace task identity")
+    _labels_match(claim_labels, instance, task_key)
+    if (claim_spec.get("storageClassName") != storage_class
+            or claim_spec.get("accessModes") != ["ReadWriteOncePod"]):
+        raise ValueError("workspace claim is incompatible")
+    volumes, pod_meta = _sandbox_pod(pod, namespace, instance, task_key)
     claims = [volume for volume in volumes if "persistentVolumeClaim" in volume]
     if (len(claims) != 1 or claims[0].get("name") != "task-data"
             or not isinstance(claims[0]["persistentVolumeClaim"], dict)
@@ -161,6 +201,8 @@ class WorkspaceVerifier:
         # Task keys are `<PROJECT>-<n>`; chats (Dark Factory >= v2026.11.x) use `<PROJECT>-<n>-CHAT`.
         if not isinstance(key, str) or re.fullmatch(r"[A-Z][A-Z0-9]{1,9}-[1-9][0-9]{0,19}(-CHAT)?", key) is None:
             raise ValueError("invalid sandbox task identity")
+        if ephemeral_workspace(pod, self.namespace, self.instance):
+            return None
         name = "task-" + key.lower()
         claim = await self.client._get(
             f"/api/v1/namespaces/{quote(self.namespace, safe='')}/persistentvolumeclaims/{quote(name, safe='')}"
@@ -168,7 +210,8 @@ class WorkspaceVerifier:
         return workspace_identity(pod, claim, self.namespace, self.instance, self.storage_class)
 
     async def check(self, pod):
-        return await self.reservations.matches(*(await self.identity(pod)))
+        identity = await self.identity(pod)
+        return True if identity is None else await self.reservations.matches(*identity)
 
     async def previous_gone(self, previous):
         name, uid = previous.get("pod_name"), previous.get("pod_uid")
@@ -194,6 +237,8 @@ class WorkspaceVerifier:
                 or not isinstance(owner, str) or not owner or not isinstance(anchor, str) or not anchor):
             raise ValueError("release ownership identity is required")
         identity = await self.identity(pod)
+        if identity is None:
+            return
         interlock = Interlock(self.client)
         interlock.epoch, interlock.owner, interlock.anchor = epoch, owner, anchor
         reservations = WorkspaceReservations(interlock, self.reservations.nodes)
