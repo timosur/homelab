@@ -24,6 +24,9 @@ spec:
         app.kubernetes.io/name: dev-sandbox
     spec:
       runtimeClassName: kata-dark-factory
+      # kubectl in the sandbox uses this account's projected token (rbac-desktop.yaml).
+      serviceAccountName: dev-desktop
+      automountServiceAccountToken: true
       nodeSelector:
         kubernetes.io/hostname: homelab-amd-desktop
       tolerations:
