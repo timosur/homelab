@@ -46,13 +46,25 @@ data:
     model = "gpt-6.2-sol"
 
     [[models]]
-    alias = "platform-lab-qwen4-spark"
-    name = "Platform Lab Qwen 4 (Spark)"
-    description = "Platform Lab Qwen 4 (Spark) via AgentGateway"
-    model = "platform-lab-qwen4-spark"
+    alias = "platform-lab-qwen4"
+    name = "Platform Lab Qwen 4 (any host)"
+    description = "Platform Lab Qwen 4 (any host) via AgentGateway"
+    model = "platform-lab-qwen4"
 
     [[models]]
-    alias = "platform-lab-qwen4-macs"
-    name = "Platform Lab Qwen 4 (Macs)"
-    description = "Platform Lab Qwen 4 (Macs) via AgentGateway"
-    model = "platform-lab-qwen4-macs"
+    alias = "platform-lab-qwen4-35b-a3b-q8-spark01"
+    name = "Platform Lab Qwen 4 35B-A3B Q8 (Spark 01)"
+    description = "Platform Lab Qwen 4 35B-A3B Q8 (Spark 01) via AgentGateway"
+    model = "platform-lab-qwen4-35b-a3b-q8-spark01"
+
+    [[models]]
+    alias = "platform-lab-qwen4-35b-a3b-oq4e-mac-studio01"
+    name = "Platform Lab Qwen 4 35B-A3B oQ4e (Mac Studio 01)"
+    description = "Platform Lab Qwen 4 35B-A3B oQ4e (Mac Studio 01) via AgentGateway"
+    model = "platform-lab-qwen4-35b-a3b-oq4e-mac-studio01"
+
+    [[models]]
+    alias = "platform-lab-qwen4-35b-a3b-oq4e-mac-mini01"
+    name = "Platform Lab Qwen 4 35B-A3B oQ4e (Mac mini 01)"
+    description = "Platform Lab Qwen 4 35B-A3B oQ4e (Mac mini 01) via AgentGateway"
+    model = "platform-lab-qwen4-35b-a3b-oq4e-mac-mini01"

@@ -1,8 +1,9 @@
-# Platform Lab model, exposed as platform-lab-qwen4-spark and forwarded as qwen4-spark.
+# All Platform Lab models: platform-lab-<id> is forwarded as <id>, so new upstream models work
+# without changes here. /v1/models lists the pattern itself, not the upstream IDs.
 apiVersion: agentgateway.dev/v1alpha1
 kind: AgentgatewayModel
 metadata:
-  name: platform-lab-qwen4-spark
+  name: platform-lab
   namespace: agentgateway-system
 spec:
   parentRefs:
@@ -10,6 +11,8 @@ spec:
       kind: Gateway
       name: agentgateway-proxy
       sectionName: https
+  match:
+    model: platform-lab-*
   provider: OpenAI
   baseURL: https://agentgateway.app.lab.internal
   policies:
@@ -21,4 +24,4 @@ spec:
         - name: platform-lab-ca
     transformations:
       - field: model
-        expression: '"qwen4-spark"'
+        expression: 'llmRequest.model.stripPrefix("platform-lab-")'

@@ -50,5 +50,5 @@ which delegates only to fallback personas.
 
 | Persona | Model |
 | --- | --- |
-| Orchestrator, Implementer, Reviewer (fallback) | `platform-lab-qwen4-spark` |
-| Explorer, QA (fallback) | `platform-lab-qwen4-macs` |
+| Orchestrator, Implementer, Reviewer (fallback) | `platform-lab-qwen4-35b-a3b-q8-spark01` |
+| Explorer, QA (fallback) | `platform-lab-qwen4` |
