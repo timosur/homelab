@@ -1,0 +1,22 @@
+# Let the dev sandboxes reach home services (Vaultwarden for rbw, etc.) through
+# the intranet gateway. intranet-gateway-lan-only admits the pod CIDR via
+# fromCIDR, which Cilium does not match for pods with a security identity, so
+# cluster pods need an identity-based rule. HTTPS only (Envoy listener 10443).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-dev-sandbox-home-gateway
+  namespace: envoy-gateway-system
+spec:
+  endpointSelector:
+    matchLabels:
+      gateway.envoyproxy.io/owning-gateway-name: envoy-gateway-home
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: dev-sandbox
+            app.kubernetes.io/name: dev-sandbox
+      toPorts:
+        - ports:
+            - port: "10443"
+              protocol: TCP
