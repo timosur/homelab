@@ -225,8 +225,8 @@ suspend can require manual recovery; do not assume an SSH disconnect means suspe
   `.dark-factory/Containerfile` (released `claude-project:2026.12.2` base, digest
   `sha256:a30a807e4786a4cc12ded532879d9de9d0ba07d87381588cae011a71786da646`). Dark Factory builds
   it itself (`imageBuild` in `apps/dark-factory/values.yaml`): a Kaniko pod in
-  `dark-factory-builds` (PSA baseline, egress to the internet only, no pod/service/LAN ranges)
-  pushes `ghcr.io/timosur/dark-factory/<project key>:<context hash>-<build>` and runs pin it by
+  `dark-factory-builds` (PSA baseline, egress to the internet only, no pod/service/LAN ranges),
+  pinned to `homelab-amd-desktop` with an 8 GiB ephemeral-storage limit, pushes `ghcr.io/timosur/dark-factory/<project key>:<context hash>-<build>` and runs pin it by
   digest. Pull requests touching `.dark-factory/**` still run the tooling checks in
   `.github/workflows/validate-dark-factory-project.yml`; GitHub Actions no longer publishes.
   Setup:
@@ -241,7 +241,10 @@ suspend can require manual recovery; do not assume an SSH disconnect means suspe
   3. New GHCR packages are private and the sandboxes have no pull Secret: after the first build,
      make the `dark-factory/<project key>` package public (as the old
      `homelab-dark-factory-project` package is), or runs fail to pull it.
-  Tasks of the project stay queued until its latest build succeeds.
+  Tasks of the project stay queued until its latest build succeeds. Builds never run on
+  `homelab-amd`: on 2026-12-17 a build filled its disk and the resulting evictions took down
+  `central-postgres`, Authentik and Coder. `wol-proxy` (`buildNamespace`) wakes the desktop for a
+  pending build and blocks its sleep until the build pod finishes.
 - Verify branch protection requires human review, prevents direct pushes and PAT bypass, and
   prohibits agent merges. Review PR-triggered workflows. The Git proxy is not a substitute for
   repository branch protection.

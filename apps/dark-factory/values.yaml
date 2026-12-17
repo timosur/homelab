@@ -88,10 +88,23 @@ imageBuild:
   enabled: true
   registryPrefix: ghcr.io/timosur/dark-factory
   pushSecret: dark-factory-ghcr-push
-  maxConcurrent: 2
-  # The Containerfile downloads amd64-only binaries; the sandboxes are amd64 too.
+  maxConcurrent: 1
+  # Never on homelab-amd: a build there filled its disk and evicted central-postgres (2026-12-17).
+  # The desktop is amd64 (the Containerfile downloads amd64-only binaries); wol-proxy wakes it for
+  # pending builds and keeps it awake while one runs (buildNamespace in apps/wol-proxy).
   nodeSelector:
-    kubernetes.io/arch: amd64
+    kubernetes.io/hostname: homelab-amd-desktop
+  tolerations:
+    - key: availability
+      operator: Equal
+      value: daytime
+      effect: NoSchedule
+  # A build over its ephemeral-storage limit is evicted alone, before the node reaches disk pressure.
+  resources:
+    requests:
+      ephemeral-storage: 4Gi
+    limits:
+      ephemeral-storage: 8Gi
 
 # Namespace and push Secret come from dark-factory-prerequisites (build-namespace.yaml).
 buildNamespace:
