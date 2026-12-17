@@ -88,6 +88,22 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.kubernetes.data["phase"], "suspending")
                 self.assertEqual(self.interlock.epoch, 2)
 
+    async def test_stale_wake_for_unwakeable_peer_lets_ready_worker_sleep(self):
+        self.second.node_ready.return_value = False
+        self.proxy._wake_requested = True
+        await self.coordinator.tick()
+        self.wake.assert_awaited_once()
+        self.clients[0].call.assert_not_awaited()
+
+        self.wake.reset_mock()
+        self.proxy.idle_seconds = 301
+        await self.coordinator.tick()
+        self.assertFalse(self.proxy._wake_requested)
+        self.wake.assert_not_awaited()
+        self.clients[1].call.assert_not_awaited()
+        self.assertEqual([call.args[0] for call in self.clients[0].call.await_args_list], ["fence", "suspend"])
+        self.assertFalse(self.coordinator.accepting)
+
     async def test_idle_pool_continues_after_peer_power_failure(self):
         for failed in (0, 1):
             for operation in ("fence", "suspend"):
@@ -184,7 +200,8 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                     await self.interlock.claim()
                     await self.interlock.http_change(1)
                 elif kind == "wake":
-                    self.proxy._wake_requested = True
+                    # A request sets the wake flag and touches the idle timer together.
+                    self.proxy._wake_requested, self.proxy.idle_seconds = True, 0
                 else:
                     self.proxy.idle_seconds = 299
                 await self.coordinator.tick()
@@ -273,7 +290,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
             await self.interlock.coder_reservation("11111111-1111-1111-1111-111111111111", reserve=True)
         with self.assertRaises(InterlockError):
             await self.interlock.http_change(1)
-        self.proxy._wake_requested = True
+        self.proxy._wake_requested, self.proxy.idle_seconds = True, 0
         finish.set()
         await tick
         await self.coordinator.tick()
@@ -314,7 +331,7 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.coordinator.needs_retire)
         self.assertEqual(self.kubernetes.data["phase"], "suspending")
         self.interlock.retire_suspend_epoch = original_retire
-        self.proxy._wake_requested = True
+        self.proxy._wake_requested, self.proxy.idle_seconds = True, 0
         await self.coordinator.tick()
         self.assertEqual(self.interlock.epoch, 2)
         self.assertFalse(self.coordinator.accepting)
