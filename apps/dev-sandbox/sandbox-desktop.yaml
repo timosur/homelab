@@ -50,7 +50,7 @@ spec:
           effect: NoExecute
       containers:
         - name: sshd
-          image: ghcr.io/timosur/homelab/dev-sandbox:sha-6e33f5e25f3b65b823b6b41bd3295b088b26c340@sha256:ae02b6d89a7d3fb1431f5715311b73a181a2990cebee21f52a042bf6e482af0d
+          image: ghcr.io/timosur/homelab/dev-sandbox:sha-d29531ccb6acee35b02dcb703182eba49c022b12@sha256:602b51ec38f18c2e9bd4373b5df0d0e53c980ff96fd68877697b8e619e097c8c
           ports:
             - name: ssh
               containerPort: 22
@@ -68,6 +68,10 @@ spec:
           volumeMounts:
             - name: home
               mountPath: /home/dev
+            # Linuxbrew needs its default prefix (/home/linuxbrew/.linuxbrew) for
+            # prebuilt bottles; keep it persistent next to the home directory.
+            - name: linuxbrew
+              mountPath: /home/linuxbrew
             - name: authorized-keys
               mountPath: /etc/ssh/authorized_keys
             - name: host-keys
@@ -79,6 +83,10 @@ spec:
         - name: home
           hostPath:
             path: /home/dev-sandbox/desktop
+            type: DirectoryOrCreate
+        - name: linuxbrew
+          hostPath:
+            path: /home/dev-sandbox/desktop-linuxbrew
             type: DirectoryOrCreate
         - name: authorized-keys
           configMap:
