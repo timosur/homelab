@@ -35,6 +35,9 @@ spec:
             # storm -> OOMKilled). FTL binds :53 as the pihole user via file caps.
             - name: FTLCONF_dns_listeningMode
               value: "all"
+            # Platform Lab zone, reached over the UniFi site-to-site tunnel.
+            - name: FTLCONF_misc_dnsmasq_lines
+              value: "server=/lab.internal/10.42.10.1"
             - name: FTLCONF_webserver_port
               value: "8080"
             - name: WEBPASSWORD
