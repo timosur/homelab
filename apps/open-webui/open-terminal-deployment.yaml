@@ -19,8 +19,8 @@ spec:
         kubernetes.io/hostname: homelab-amd
       containers:
         - name: open-terminal
-          image: ghcr.io/open-webui/open-terminal:latest
-          imagePullPolicy: Always
+          image: ghcr.io/open-webui/open-terminal:0.19.3@sha256:74e2f81fccdaf20e0b2e0bf2188ccfe4dbe826e4cce615644ffeefce503cf19c
+          imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
           resources:
