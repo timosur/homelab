@@ -17,7 +17,7 @@ spec:
         - name: ghcr-io-pull-secret
       containers:
         - name: house-builder
-          image: ghcr.io/timosur/house-builder:sha-79be282
+          image: ghcr.io/timosur/house-builder:sha-c1f71ba
           ports:
             - containerPort: 80
           livenessProbe:
