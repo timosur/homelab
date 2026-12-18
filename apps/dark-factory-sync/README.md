@@ -62,7 +62,6 @@ Qwen 4 (provider `agentgateway`, created in the UI) through OpenCode.
 | --- | --- |
 | Orchestrator | `claude-opus-5-5` |
 | Reviewer | `claude-sonnet-5-5` |
-| Implementer | `platform-lab-qwen4-35b-a3b-q8-spark01` |
-| Explorer, QA | `platform-lab-qwen4` |
+| Explorer, Implementer, QA | `platform-lab-qwen4` |
 
 The Orchestrator's prompt holds the flow of each project (which subtasks, which checks).
