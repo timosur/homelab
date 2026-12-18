@@ -79,5 +79,5 @@ for file in /personas/*.md; do
 done
 echo "synced $count personas"
 
-psql --no-psqlrc --quiet -v ON_ERROR_STOP=1 -f /sync/mcp-servers.sql
-echo "synced MCP servers"
+psql --no-psqlrc --quiet -v ON_ERROR_STOP=1 -f /sync/config.sql
+echo "synced projects and MCP servers"

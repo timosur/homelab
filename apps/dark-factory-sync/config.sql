@@ -1,8 +1,58 @@
--- MCP servers of Dark Factory, owned by Git: edit the three lists below and push. sync.sh runs
--- this after the personas. Same effect as the UI (Settings → MCP servers, project tab MCP
--- servers), without audit entries.
+-- Projects and MCP servers of Dark Factory, owned by Git: edit the lists below and push. sync.sh
+-- runs this after the personas. Same effect as the UI, without audit entries.
 SET search_path TO dark_factory;
 BEGIN;
+
+-- Projects with a fixed sandbox image. Git owns name, repository, base branch, image and forge
+-- credential; everything else (push policy, skills, webhooks) stays in the UI. The key never
+-- changes (task keys and branches derive from it). Projects not listed (HOME, which builds its
+-- image from .dark-factory/) are left alone: this sync cannot start image builds.
+-- shortcut: all use HOME's built image (Node 24, Python, uv; no Rust), switch a project to its
+-- own `.dark-factory/Containerfile` (image source "Build from repository", in the UI) when it
+-- needs more.
+\set home_image 'ghcr.io/timosur/dark-factory/home:c01eebe347f05fe3c210dc52209cb7e88d1072b0e98899e5cc9663f65461b46c-2@sha256:b5c83fd829dda4b97b77ebfdeeaab5ef2ee0e63246ad7582c6ec5a21b4b42e4c'
+CREATE TEMP TABLE want_projects (
+    key text PRIMARY KEY, name text NOT NULL, repo_url text NOT NULL, base_branch text NOT NULL,
+    image text NOT NULL, forge_credential text NOT NULL
+) ON COMMIT DROP;
+INSERT INTO want_projects VALUES
+    ('BIKE',  'bike-weather',  'https://github.com/timosur/bike-weather',  'main', :'home_image', 'github-token'),
+    ('GENRE', 'genre-sorter',  'https://github.com/timosur/genre-sorter',  'main', :'home_image', 'github-token'),
+    ('VINYL', 'vinyl-manager', 'https://github.com/timosur/vinyl-manager', 'main', :'home_image', 'github-token'),
+    ('DOT',   'dotfiles',      'https://github.com/timosur/dotfiles',      'main', :'home_image', 'github-token');
+
+DO $$
+DECLARE bad text;
+BEGIN
+    SELECT string_agg(p.key || ' -> ' || p.forge_credential, ', ') INTO bad FROM want_projects p
+    LEFT JOIN credential_refs c ON c.name = p.forge_credential
+    WHERE c.id IS NULL OR c.id IN (SELECT credential_ref_id FROM mcp_servers);
+    IF bad IS NOT NULL THEN RAISE EXCEPTION 'forge credential missing or used by an MCP server: %', bad; END IF;
+
+    SELECT string_agg(key, ', ') INTO bad FROM projects
+    WHERE key IN (SELECT key FROM want_projects) AND image_source = 'build';
+    IF bad IS NOT NULL THEN RAISE EXCEPTION 'projects that build their image are managed in the UI: %', bad; END IF;
+END $$;
+
+INSERT INTO projects (id, key, name, repo_url, base_branch, image, image_source, forge_credential_id)
+SELECT encode(set_bit(set_bit(overlay(uuid_send(gen_random_uuid())
+           placing substring(int8send(floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint) FROM 3)
+           FROM 1 FOR 6), 52, 1), 53, 1), 'hex')::uuid,
+       p.key, p.name, p.repo_url, p.base_branch, p.image, 'image', c.id
+FROM want_projects p JOIN credential_refs c ON c.name = p.forge_credential
+ON CONFLICT (key) DO UPDATE SET
+    name = EXCLUDED.name,
+    repo_url = EXCLUDED.repo_url,
+    base_branch = EXCLUDED.base_branch,
+    image = EXCLUDED.image,
+    image_source = 'image',
+    forge_credential_id = EXCLUDED.forge_credential_id,
+    updated_at = now()
+WHERE (projects.name, projects.repo_url, projects.base_branch, projects.image,
+       projects.image_source, projects.forge_credential_id)
+      IS DISTINCT FROM
+      (EXCLUDED.name, EXCLUDED.repo_url, EXCLUDED.base_branch, EXCLUDED.image, 'image',
+       EXCLUDED.forge_credential_id);
 
 -- Token credential references: a key of a Secret in the dark-factory namespace. An MCP server
 -- needs its own reference; it may not share the one of a model provider or a project's forge.
@@ -21,7 +71,11 @@ INSERT INTO want_servers VALUES
 -- Enablement per project key. Git only adds: disable a server in the UI after removing it here.
 CREATE TEMP TABLE want_enabled (project text, server text, PRIMARY KEY (project, server)) ON COMMIT DROP;
 INSERT INTO want_enabled VALUES
-    ('HOME', 'agentgateway');
+    ('HOME', 'agentgateway'),
+    ('BIKE', 'agentgateway'),
+    ('GENRE', 'agentgateway'),
+    ('VINYL', 'agentgateway'),
+    ('DOT', 'agentgateway');
 
 -- Typos fail the sync instead of doing nothing.
 DO $$
