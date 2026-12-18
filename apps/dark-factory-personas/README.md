@@ -18,6 +18,14 @@ persona file changes the ConfigMap hash, which makes the auto-synced application
 - The Job writes directly to the Dark Factory schema with the owner role. Upstream is pre-MVP;
   check `upsert.sql` against the `personas` table after every Dark Factory upgrade.
 
+## MCP servers
+
+`mcp-servers.sql` holds the MCP servers, their token credential references and which projects
+enable them, as three lists at the top of the file. The same Job applies it after the personas and
+notifies the gateways, like a save in the UI (no audit entries). Git only adds enablements; servers
+created in the UI with OAuth are left alone. Projects themselves are still created in the UI; add
+their key to `want_enabled` afterwards.
+
 ## File format
 
 ```markdown

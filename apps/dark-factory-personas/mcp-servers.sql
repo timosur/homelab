@@ -1,0 +1,95 @@
+-- MCP servers of Dark Factory, owned by Git: edit the three lists below and push. sync.sh runs
+-- this after the personas. Same effect as the UI (Settings → MCP servers, project tab MCP
+-- servers), without audit entries.
+SET search_path TO dark_factory;
+BEGIN;
+
+-- Token credential references: a key of a Secret in the dark-factory namespace. An MCP server
+-- needs its own reference; it may not share the one of a model provider or a project's forge.
+CREATE TEMP TABLE want_credentials (name text PRIMARY KEY, secret_ref text NOT NULL) ON COMMIT DROP;
+INSERT INTO want_credentials VALUES
+    ('agentgateway-mcp', 'k8s://dark-factory-agentgateway/token');
+
+-- Servers, all with Bearer auth. Agents see their tools as `<name>__<tool>`; never rename one.
+-- private_network: the URL resolves to a LAN address (the gateway refuses those otherwise).
+CREATE TEMP TABLE want_servers (
+    name text PRIMARY KEY, url text NOT NULL, credential text NOT NULL, private_network boolean NOT NULL
+) ON COMMIT DROP;
+INSERT INTO want_servers VALUES
+    ('agentgateway', 'https://mcp.ai.home.timosur.com/mcp', 'agentgateway-mcp', true);
+
+-- Enablement per project key. Git only adds: disable a server in the UI after removing it here.
+CREATE TEMP TABLE want_enabled (project text, server text, PRIMARY KEY (project, server)) ON COMMIT DROP;
+INSERT INTO want_enabled VALUES
+    ('HOME', 'agentgateway');
+
+-- Typos fail the sync instead of doing nothing.
+DO $$
+DECLARE bad text;
+BEGIN
+    SELECT string_agg(s.name || ' -> ' || s.credential, ', ') INTO bad FROM want_servers s
+    WHERE s.credential NOT IN (SELECT name FROM want_credentials);
+    IF bad IS NOT NULL THEN RAISE EXCEPTION 'servers with a credential not in want_credentials: %', bad; END IF;
+
+    SELECT string_agg(e.project || '/' || e.server, ', ') INTO bad FROM want_enabled e
+    WHERE e.project NOT IN (SELECT key FROM projects) OR e.server NOT IN (SELECT name FROM want_servers);
+    IF bad IS NOT NULL THEN RAISE EXCEPTION 'unknown project or server in want_enabled: %', bad; END IF;
+END $$;
+
+-- Dark Factory uses UUIDv7 ids; PostgreSQL 17 has no uuidv7() (same expression as upsert.sql).
+INSERT INTO credential_refs (id, name, secret_ref, kind)
+SELECT encode(set_bit(set_bit(overlay(uuid_send(gen_random_uuid())
+           placing substring(int8send(floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint) FROM 3)
+           FROM 1 FOR 6), 52, 1), 53, 1), 'hex')::uuid,
+       name, secret_ref, 'token'
+FROM want_credentials
+ON CONFLICT (name) DO UPDATE SET secret_ref = EXCLUDED.secret_ref, updated_at = now()
+WHERE credential_refs.kind = 'token' AND credential_refs.secret_ref IS DISTINCT FROM EXCLUDED.secret_ref;
+
+-- Upstream refuses a reference that a model provider or a project's forge already uses.
+DO $$
+DECLARE bad text;
+BEGIN
+    SELECT string_agg(DISTINCT c.name, ', ') INTO bad FROM want_credentials w
+    JOIN credential_refs c ON c.name = w.name
+    WHERE c.kind <> 'token'
+       OR c.id IN (SELECT credential_ref_id FROM model_providers)
+       OR c.id IN (SELECT forge_credential_id FROM projects WHERE forge_credential_id IS NOT NULL);
+    IF bad IS NOT NULL THEN RAISE EXCEPTION 'credential references not usable by an MCP server: %', bad; END IF;
+END $$;
+
+-- config_version makes the gateways end their open upstream sessions; bump it only on a change.
+-- Servers created in the UI with OAuth (owns_credential) are left alone.
+INSERT INTO mcp_servers (id, name, url, credential_ref_id, credential_scheme, private_network)
+SELECT encode(set_bit(set_bit(overlay(uuid_send(gen_random_uuid())
+           placing substring(int8send(floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint) FROM 3)
+           FROM 1 FOR 6), 52, 1), 53, 1), 'hex')::uuid,
+       s.name, s.url, c.id, 'bearer', s.private_network
+FROM want_servers s JOIN credential_refs c ON c.name = s.credential
+ON CONFLICT (name) DO UPDATE SET
+    url = EXCLUDED.url,
+    credential_ref_id = EXCLUDED.credential_ref_id,
+    credential_scheme = 'bearer',
+    credential_header = NULL,
+    credential_prefix = NULL,
+    credential_query_param = NULL,
+    private_network = EXCLUDED.private_network,
+    config_version = mcp_servers.config_version + 1,
+    updated_at = now()
+WHERE NOT mcp_servers.owns_credential
+  AND (mcp_servers.url, mcp_servers.credential_ref_id, mcp_servers.credential_scheme,
+       mcp_servers.credential_header, mcp_servers.credential_prefix,
+       mcp_servers.credential_query_param, mcp_servers.private_network)
+      IS DISTINCT FROM
+      (EXCLUDED.url, EXCLUDED.credential_ref_id, 'bearer', NULL, NULL, NULL, EXCLUDED.private_network);
+
+INSERT INTO project_mcp_servers (project_id, server_id)
+SELECT p.id, s.id FROM want_enabled e
+JOIN projects p ON p.key = e.project
+JOIN mcp_servers s ON s.name = e.server
+ON CONFLICT DO NOTHING;
+
+-- What the UI does after every change: gateways reload their policy (delivered on commit).
+SELECT pg_notify('egress_policy', '{}');
+
+COMMIT;

@@ -78,3 +78,6 @@ for file in /personas/*.md; do
   count=$((count + 1))
 done
 echo "synced $count personas"
+
+psql --no-psqlrc --quiet -v ON_ERROR_STOP=1 -f /sync/mcp-servers.sql
+echo "synced MCP servers"

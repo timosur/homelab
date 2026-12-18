@@ -22,6 +22,7 @@ configMapGenerator:
     files:
       - sync.sh
       - upsert.sql
+      - mcp-servers.sql
 
 resources:
   - job.yaml
