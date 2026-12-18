@@ -3,23 +3,31 @@
 SET search_path TO dark_factory;
 BEGIN;
 
--- Projects with a fixed sandbox image. Git owns name, repository, base branch, image and forge
--- credential; everything else (push policy, skills, webhooks) stays in the UI. The key never
--- changes (task keys and branches derive from it). Projects not listed (HOME, which builds its
--- image from .dark-factory/) are left alone: this sync cannot start image builds.
--- shortcut: all use HOME's built image (Node 24, Python, uv; no Rust), switch a project to its
--- own `.dark-factory/Containerfile` (image source "Build from repository", in the UI) when it
--- needs more.
-\set home_image 'ghcr.io/timosur/dark-factory/home:c01eebe347f05fe3c210dc52209cb7e88d1072b0e98899e5cc9663f65461b46c-2@sha256:b5c83fd829dda4b97b77ebfdeeaab5ef2ee0e63246ad7582c6ec5a21b4b42e4c'
+-- Projects. Each builds its sandbox image from `.dark-factory/Containerfile` of its repository.
+-- Git owns name, repository, base branch and forge credential; everything else (push policy,
+-- skills, webhooks) stays in the UI. The key never changes (task keys and branches derive from it).
+-- The sync starts a project's first build; after a Containerfile change, start the next one with
+-- "Build image" in the UI.
 CREATE TEMP TABLE want_projects (
     key text PRIMARY KEY, name text NOT NULL, repo_url text NOT NULL, base_branch text NOT NULL,
-    image text NOT NULL, forge_credential text NOT NULL
+    forge_credential text NOT NULL
 ) ON COMMIT DROP;
 INSERT INTO want_projects VALUES
-    ('BIKE',  'bike-weather',  'https://github.com/timosur/bike-weather',  'main', :'home_image', 'github-token'),
-    ('GENRE', 'genre-sorter',  'https://github.com/timosur/genre-sorter',  'main', :'home_image', 'github-token'),
-    ('VINYL', 'vinyl-manager', 'https://github.com/timosur/vinyl-manager', 'main', :'home_image', 'github-token'),
-    ('DOT',   'dotfiles',      'https://github.com/timosur/dotfiles',      'main', :'home_image', 'github-token');
+    ('HOME',  'homelab',       'https://github.com/timosur/homelab',       'main', 'github-token'),
+    ('BIKE',  'bike-weather',  'https://github.com/timosur/bike-weather',  'main', 'github-token'),
+    ('GENRE', 'genre-sorter',  'https://github.com/timosur/genre-sorter',  'main', 'github-token'),
+    ('VINYL', 'vinyl-manager', 'https://github.com/timosur/vinyl-manager', 'main', 'github-token'),
+    ('DOT',   'dotfiles',      'https://github.com/timosur/dotfiles',      'main', 'github-token');
+
+-- Hosts a project's runs may reach on top of the instance rules (package registries the image
+-- cannot preload, as the build context is only `.dark-factory/`). Git only adds rules.
+CREATE TEMP TABLE want_egress (project text, host text, port int, PRIMARY KEY (project, host, port)) ON COMMIT DROP;
+INSERT INTO want_egress VALUES
+    ('BIKE',  'registry.npmjs.org', 443),
+    ('VINYL', 'registry.npmjs.org', 443),
+    ('GENRE', 'registry.npmjs.org', 443),
+    ('GENRE', 'index.crates.io',    443),
+    ('GENRE', 'static.crates.io',   443);
 
 DO $$
 DECLARE bad text;
@@ -29,30 +37,58 @@ BEGIN
     WHERE c.id IS NULL OR c.id IN (SELECT credential_ref_id FROM mcp_servers);
     IF bad IS NOT NULL THEN RAISE EXCEPTION 'forge credential missing or used by an MCP server: %', bad; END IF;
 
-    SELECT string_agg(key, ', ') INTO bad FROM projects
-    WHERE key IN (SELECT key FROM want_projects) AND image_source = 'build';
-    IF bad IS NOT NULL THEN RAISE EXCEPTION 'projects that build their image are managed in the UI: %', bad; END IF;
+    SELECT string_agg(project, ', ') INTO bad FROM want_egress
+    WHERE project NOT IN (SELECT key FROM want_projects);
+    IF bad IS NOT NULL THEN RAISE EXCEPTION 'egress rules for unknown projects: %', bad; END IF;
 END $$;
 
 INSERT INTO projects (id, key, name, repo_url, base_branch, image, image_source, forge_credential_id)
 SELECT encode(set_bit(set_bit(overlay(uuid_send(gen_random_uuid())
            placing substring(int8send(floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint) FROM 3)
            FROM 1 FOR 6), 52, 1), 53, 1), 'hex')::uuid,
-       p.key, p.name, p.repo_url, p.base_branch, p.image, 'image', c.id
+       p.key, p.name, p.repo_url, p.base_branch, NULL, 'build', c.id
 FROM want_projects p JOIN credential_refs c ON c.name = p.forge_credential
 ON CONFLICT (key) DO UPDATE SET
     name = EXCLUDED.name,
     repo_url = EXCLUDED.repo_url,
     base_branch = EXCLUDED.base_branch,
-    image = EXCLUDED.image,
-    image_source = 'image',
+    image = NULL,
+    image_source = 'build',
     forge_credential_id = EXCLUDED.forge_credential_id,
     updated_at = now()
 WHERE (projects.name, projects.repo_url, projects.base_branch, projects.image,
        projects.image_source, projects.forge_credential_id)
       IS DISTINCT FROM
-      (EXCLUDED.name, EXCLUDED.repo_url, EXCLUDED.base_branch, EXCLUDED.image, 'image',
+      (EXCLUDED.name, EXCLUDED.repo_url, EXCLUDED.base_branch, NULL, 'build',
        EXCLUDED.forge_credential_id);
+
+-- First build of a project that has none (cancelled ones do not count), as saving "Build from
+-- repository" in the UI does. The notification wakes the control plane's build worker.
+WITH started AS (
+    INSERT INTO image_builds (id, project_id, number, created_by)
+    SELECT encode(set_bit(set_bit(overlay(uuid_send(gen_random_uuid())
+               placing substring(int8send(floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint) FROM 3)
+               FROM 1 FOR 6), 52, 1), 53, 1), 'hex')::uuid,
+           p.id,
+           (SELECT COALESCE(MAX(number), 0) + 1 FROM image_builds b WHERE b.project_id = p.id),
+           'dark-factory-sync'
+    FROM projects p
+    WHERE p.key IN (SELECT key FROM want_projects)
+      AND NOT EXISTS (SELECT 1 FROM image_builds b WHERE b.project_id = p.id AND b.state <> 'cancelled')
+    RETURNING id
+)
+SELECT pg_notify('image_build_changed', json_build_object('build_id', id)::text) FROM started;
+
+INSERT INTO egress_allowlist (id, scope, project_id, kind, host, port)
+SELECT encode(set_bit(set_bit(overlay(uuid_send(gen_random_uuid())
+           placing substring(int8send(floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint) FROM 3)
+           FROM 1 FOR 6), 52, 1), 53, 1), 'hex')::uuid,
+       'project', p.id, 'http-host', e.host, e.port
+FROM want_egress e JOIN projects p ON p.key = e.project
+WHERE NOT EXISTS (
+    SELECT 1 FROM egress_allowlist a
+    WHERE a.scope = 'project' AND a.project_id = p.id AND a.kind = 'http-host'
+      AND a.host = e.host AND a.port = e.port);
 
 -- Token credential references: a key of a Secret in the dark-factory namespace. An MCP server
 -- needs its own reference; it may not share the one of a model provider or a project's forge.

@@ -20,13 +20,16 @@ persona file changes the ConfigMap hash, which makes the auto-synced application
 
 ## Projects and MCP servers
 
-`config.sql` holds, as lists at the top of the file: projects with a fixed sandbox image, MCP
-servers with their token credential references, and which projects enable which server. The same
-Job applies it after the personas and notifies the gateways, like a save in the UI (no audit
-entries). Git owns a listed project's name, repository, base branch, image and forge credential;
-everything else stays in the UI. Projects that build their image from `.dark-factory/` (HOME) are
-managed in the UI, as this Job cannot start builds. Git only adds MCP enablements; servers created
-in the UI with OAuth are left alone.
+`config.sql` holds, as lists at the top of the file: projects, their extra egress rules, MCP servers
+with their token credential references, and which projects enable which server. The same Job
+applies it after the personas and notifies the control plane and gateways, like a save in the UI
+(no audit entries).
+
+- Every project builds its sandbox image from `.dark-factory/Containerfile` in its repository. The
+  sync starts a project's first build; after a Containerfile change, use **Build image** in the UI.
+- Git owns a listed project's name, repository, base branch and forge credential; everything else
+  stays in the UI. Egress rules and MCP enablements are only added, never removed.
+- MCP servers created in the UI with OAuth are left alone.
 
 ## File format
 
@@ -50,15 +53,16 @@ System prompt …
 
 Add new files to `configMapGenerator` in `kustomization.yaml`.
 
-## Fallback personas
+## Models
 
-`* (fallback)` personas mirror the team on Platform Lab Qwen models (provider `agentgateway`,
-created in the UI), for when the Claude subscription reaches its usage limit. Dark Factory does not
-switch personas automatically: start the task with `Orchestrator (fallback)` or pick a fallback
-persona. They reuse the regular prompts through `prompt_from`, except the fallback Orchestrator,
-which delegates only to fallback personas.
+Claude tokens go where judgment matters and volume is low; the token-heavy work runs on Platform Lab
+Qwen 4 (provider `agentgateway`, created in the UI) through OpenCode.
 
 | Persona | Model |
 | --- | --- |
-| Orchestrator, Implementer, Reviewer (fallback) | `platform-lab-qwen4-35b-a3b-q8-spark01` |
-| Explorer, QA (fallback) | `platform-lab-qwen4` |
+| Orchestrator | `claude-opus-5-5` |
+| Reviewer | `claude-sonnet-5-5` |
+| Implementer | `platform-lab-qwen4-35b-a3b-q8-spark01` |
+| Explorer, QA | `platform-lab-qwen4` |
+
+The Orchestrator's prompt holds the flow of each project (which subtasks, which checks).

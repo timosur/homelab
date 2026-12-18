@@ -33,3 +33,28 @@ spec:
     - secretKey: token
       remoteRef:
         key: dark-factory-ghcr-push-token
+---
+# GHCR pull credential of the sandbox pods: project images (dark-factory/<key>) are private.
+# Reuses the push token; the kubelet uses it, sandboxes get no API access to read it.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: dark-factory-ghcr-pull
+  namespace: dark-factory-sandboxes
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    name: azure-keyvault-store
+    kind: ClusterSecretStore
+  target:
+    name: dark-factory-ghcr-pull
+    creationPolicy: Owner
+    template:
+      engineVersion: v2
+      type: kubernetes.io/dockerconfigjson
+      data:
+        .dockerconfigjson: '{"auths":{"ghcr.io":{"auth":"{{ printf "timosur:%s" .token | b64enc }}"}}}'
+  data:
+    - secretKey: token
+      remoteRef:
+        key: dark-factory-ghcr-push-token

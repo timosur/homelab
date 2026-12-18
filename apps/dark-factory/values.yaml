@@ -42,6 +42,9 @@ telemetry:
 
 sandbox:
   runtimeClassName: kata-dark-factory
+  # Project images on GHCR are private (dark-factory-prerequisites, build-namespace.yaml).
+  imagePullSecrets:
+    - name: dark-factory-ghcr-pull
   # Replaces the sandbox LimitRange the chart dropped in v2026.11.8. The memory request reflects a
   # realistic agent working set, so the scheduler spreads sandboxes across both workers.
   resources:
