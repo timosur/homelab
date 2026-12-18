@@ -74,7 +74,7 @@ homelab/
 │   ├── cloudnative-pg/        # PostgreSQL operator
 │   ├── crossplane/            # Crossplane app database composition
 │   ├── dark-factory/          # Dark Factory chart values, runtime class, alerts
-│   ├── dark-factory-personas/ # Git-owned Dark Factory personas
+│   ├── dark-factory-sync/     # Git-owned Dark Factory personas and MCP servers
 │   ├── dark-factory-wake/     # Sandbox admission webhooks and power interlock
 │   ├── external-secrets/      # External secrets operator
 │   ├── garden/                # Garden management app
@@ -216,7 +216,7 @@ The homelab runs several applications managed through ArgoCD:
 - **monitoring, tetragon, trivy-operator, kured**: Observability, runtime security, vulnerability scanning, node reboots
 - **authentik, vaultwarden**: Identity and password management
 - **postgres**: Shared CloudNativePG clusters (e.g. `central-postgres`)
-- **dark-factory, dark-factory-prerequisites, dark-factory-wake, dark-factory-personas, wol-proxy**: Dark Factory (see below)
+- **dark-factory, dark-factory-prerequisites, dark-factory-wake, dark-factory-sync, wol-proxy**: Dark Factory (see below)
 - **agent-sandbox**: Agent sandbox controller
 
 ### Dark Factory
@@ -226,7 +226,7 @@ Dark Factory runs autonomous agent workspaces in Kata sandboxes. `wol-proxy`
 ownership and admission; `dark-factory-wake` provides the admission webhooks and
 the power interlock for automatic sleep. The `dark-factory`, `dark-factory-prerequisites`
 and `dark-factory-wake` ArgoCD apps (as well as `agent-sandbox`) require manual sync;
-`wol-proxy` and `dark-factory-personas` auto-sync. Sandbox admission and the
+`wol-proxy` and `dark-factory-sync` auto-sync. Sandbox admission and the
 power interlock are enabled in `apps/wol-proxy/configmap.yaml`; `wol-proxy` wakes and sleeps the
 desktop and GPU workers (`homelab-amd-desktop`, `homelab-gpu`) as a pool. See
 [docs/dark-factory-onboarding.md](docs/dark-factory-onboarding.md) before syncing.

@@ -6,7 +6,7 @@ namespace: dark-factory
 # Persona definitions are the source of truth: every change syncs them into the Dark Factory
 # database (matched by name). Edits made in the UI are overwritten on the next sync.
 configMapGenerator:
-  - name: dark-factory-personas
+  - name: dark-factory-sync-personas
     files:
       - personas/orchestrator.md
       - personas/explorer.md
@@ -18,7 +18,7 @@ configMapGenerator:
       - personas/implementer-fallback.md
       - personas/reviewer-fallback.md
       - personas/qa-fallback.md
-  - name: dark-factory-personas-sync
+  - name: dark-factory-sync
     files:
       - sync.sh
       - upsert.sql

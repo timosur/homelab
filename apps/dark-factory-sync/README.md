@@ -1,10 +1,10 @@
-# Dark Factory personas
+# Dark Factory sync
 
 Version-controlled Dark Factory personas, modelled on the pi subagent workflow
 (orchestrator + explorer / implementer / reviewer / QA).
 
 Dark Factory has no CRD or API for personas; they live only in its database. The
-`dark-factory-personas` ArgoCD application therefore renders each file in `personas/` into a
+`dark-factory-sync` ArgoCD application therefore renders each file in `personas/` into a
 ConfigMap and runs a `PostSync` Job that upserts them into the database by handle. A change to a
 persona file changes the ConfigMap hash, which makes the auto-synced application run the Job again.
 
