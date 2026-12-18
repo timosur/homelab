@@ -11,6 +11,7 @@ resources:
   - agentgateway-proxy.yaml
   - inference-certificate.yaml
   - inference-policy.yaml
+  - kubernetes-mcp.yaml
   - mcp-backends.yaml
   - mcp-route.yaml
   - mcp-tool-policy.yaml

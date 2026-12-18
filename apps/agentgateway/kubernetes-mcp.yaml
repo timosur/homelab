@@ -1,0 +1,121 @@
+# Read-only cluster access for agents (Dark Factory sandboxes, Claude Code) through the MCP
+# endpoint. Three locks: `view` RBAC (no Secrets, no exec), read_only tool registration, and the
+# tool allowlist in mcp-tool-policy.yaml.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubernetes-mcp
+  namespace: agentgateway-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agentgateway-kubernetes-mcp-view
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
+subjects:
+  - kind: ServiceAccount
+    name: kubernetes-mcp
+    namespace: agentgateway-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kubernetes-mcp
+  namespace: agentgateway-system
+data:
+  # Only `core`: the `config` toolset would expose the kubeconfig.
+  config.toml: |
+    port = "8080"
+    read_only = true
+    toolsets = ["core"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubernetes-mcp
+  namespace: agentgateway-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kubernetes-mcp
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kubernetes-mcp
+    spec:
+      serviceAccountName: kubernetes-mcp
+      nodeSelector:
+        kubernetes.io/hostname: homelab-amd
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kubernetes-mcp
+          image: quay.io/containers/kubernetes_mcp_server:v0.2.0@sha256:2435ffc744a763df4df29369b222ff4dac98a23ac10493ecf464b7ececd483e0
+          args:
+            - --config
+            - /etc/kubernetes-mcp-server/config.toml
+          ports:
+            - name: mcp
+              containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/kubernetes-mcp-server
+              readOnly: true
+          readinessProbe:
+            tcpSocket:
+              port: mcp
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+      volumes:
+        - name: config
+          configMap:
+            name: kubernetes-mcp
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kubernetes-mcp
+  namespace: agentgateway-system
+spec:
+  selector:
+    app.kubernetes.io/name: kubernetes-mcp
+  ports:
+    - name: mcp
+      port: 8080
+      targetPort: mcp
+      appProtocol: agentgateway.dev/mcp
+---
+# No auth on the server itself: only agentgateway (which enforces the API key) may reach it.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-agentgateway-to-kubernetes-mcp
+  namespace: agentgateway-system
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: kubernetes-mcp
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            app.kubernetes.io/name: agentgateway-proxy
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP

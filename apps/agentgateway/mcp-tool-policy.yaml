@@ -14,4 +14,4 @@ spec:
         action: Deny
         policy:
           matchExpressions:
-            - '!(mcp.tool.name in ["kagi_search_fetch", "resolve-library-id", "query-docs", "browser_navigate", "browser_snapshot", "browser_markdown", "browser_links", "browser_extract", "browser_screenshot", "execute_code", "high_level_overview", "penpot_api_info", "export_shape"])'
+            - '!(mcp.tool.name in ["kagi_search_fetch", "resolve-library-id", "query-docs", "browser_navigate", "browser_snapshot", "browser_markdown", "browser_links", "browser_extract", "browser_screenshot", "execute_code", "high_level_overview", "penpot_api_info", "export_shape", "events_list", "namespaces_list", "nodes_log", "nodes_stats_summary", "nodes_top", "pods_list", "pods_list_in_namespace", "pods_get", "pods_top", "pods_log", "resources_list", "resources_get", "api_resources_list"])'

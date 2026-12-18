@@ -22,6 +22,11 @@ spec:
                     header:
                       name: Authorization
                       prefix: "Bearer "
+      - name: kubernetes
+        static:
+          host: kubernetes-mcp.agentgateway-system.svc.cluster.local
+          port: 8080
+          protocol: StreamableHTTP
       - name: context7
         static:
           host: mcp.context7.com
