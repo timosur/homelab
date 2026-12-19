@@ -42,7 +42,7 @@ spec:
           containers:
             - name: backup
               # Keep the major version in sync with the cluster's imageName.
-              image: ghcr.io/cloudnative-pg/postgresql:17.0
+              image: ghcr.io/cloudnative-pg/postgresql:17.11
               env:
                 - name: PGHOST
                   value: central-postgres-rw
