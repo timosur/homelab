@@ -5,7 +5,7 @@ WORKDIR /src
 
 # Cache dependencies first: the manifest and lock file alone trigger a
 # re-build only when they change.
-COPY Cargo.toml Cargo.lock Cargo.lock
+COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && echo "fn main() {}" > src/main.rs \
     && cargo build --release --locked \
     && rm -rf src target/release/.fingerprint/wol-proxy-*
