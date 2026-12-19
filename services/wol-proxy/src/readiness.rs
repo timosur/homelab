@@ -6,10 +6,10 @@ use crate::config::NodeConfig;
 
 /// Probe a `host:port` TCP target.
 pub async fn tcp_probe(target: &str, timeout: Duration) -> bool {
-    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(target)).await {
-        Ok(Ok(_stream)) => true,
-        _ => false,
-    }
+    matches!(
+        tokio::time::timeout(timeout, tokio::net::TcpStream::connect(target)).await,
+        Ok(Ok(_stream))
+    )
 }
 
 /// True when every configured readiness check passes. With no `ready` section
