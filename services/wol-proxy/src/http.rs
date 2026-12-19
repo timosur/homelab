@@ -641,3 +641,666 @@ async fn relay_websocket(
 fn bad_gateway() -> Response {
     (StatusCode::BAD_GATEWAY, "Upstream service unavailable").into_response()
 }
+
+#[cfg(test)]
+mod tests {
+    // Ports the request-handling behavior of NodeGroupProxy
+    // (wol_proxy/proxy.py: handle_request/_handle_request, proxy_headers,
+    // proxy_websocket/relay_websocket) and the wake-page/coordinated
+    // responses covered by wol_proxy/tests/test_coordinated_backend.py.
+    // Every test runs an in-process upstream (fake node service) and drives
+    // the trigger through a real TCP listener with a fake node.
+
+    use super::*;
+    use crate::config::{HostRouteConfig, NodeConfig, PathRouteConfig};
+    use axum::body::Bytes;
+    use axum::http::HeaderValue;
+    use std::sync::Mutex;
+    use tokio_tungstenite::tungstenite::client::{ClientRequestBuilder, IntoClientRequest};
+
+    /// Response header the fake upstreams add, to check response relay.
+    const HEADER_FOR_TEST: &str = "x-test-header";
+
+    fn wake_ok(_: Arc<NodeConfig>) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn always_ready(_: Arc<NodeConfig>) -> futures_util::future::BoxFuture<'static, bool> {
+        Box::pin(async { true })
+    }
+
+    fn node_config() -> NodeConfig {
+        NodeConfig {
+            name: "desktop".to_string(),
+            mac: "02:00:00:00:00:01".to_string(),
+            broadcast: None,
+            kubernetes_node: None,
+            wake: vec![],
+            ready: None,
+            wake_timeout_seconds: 2,
+            ready_poll_seconds: 1,
+        }
+    }
+
+    fn host_config(target: String) -> HostRouteConfig {
+        HostRouteConfig {
+            hostname: "app.example".to_string(),
+            target,
+            path_routes: Vec::new(),
+        }
+    }
+
+    /// Start a trigger listener on an ephemeral port with the given node and
+    /// routing; returns its base URL and state.
+    async fn start_trigger(
+        mode: WakeMode,
+        node: Node,
+        hosts: Vec<HostRouteConfig>,
+        cached_paths: Vec<String>,
+    ) -> (String, TriggerState) {
+        let config = HttpTriggerConfig {
+            listen: "127.0.0.1:0".to_string(),
+            node: "desktop".to_string(),
+            wake_mode: mode,
+            hosts,
+            cached_paths,
+            cached_path_defaults: BTreeMap::new(),
+            wake_page: WakePage::default(),
+        };
+        let activity = Arc::new(InMemoryActivity::new());
+        let state = TriggerState::new(&config, node, activity).unwrap();
+        // Bind on an ephemeral port and serve in the background.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state_for_task = state.clone();
+        tokio::spawn(async move {
+            let app = Router::new().fallback(handle).with_state(state_for_task);
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), state)
+    }
+
+    #[tokio::test]
+    async fn unknown_host_is_a_404_with_the_python_message() {
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (base, _state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config("127.0.0.1:1".to_string())],
+            vec![],
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let response = client
+            .get(format!("{base}/anything"))
+            .header("host", "missing.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response.text().await.unwrap(),
+            "Unknown host: missing.example"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_endpoint_reports_the_node_state() {
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (base, state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config("127.0.0.1:1".to_string())],
+            vec![],
+        )
+        .await;
+        let client = reqwest::Client::new();
+        // Sleeping before the first wake.
+        let response = client
+            .get(format!("{base}{STATUS_PATH}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["state"], json!("sleeping"));
+        assert_eq!(body["node"], json!("desktop"));
+        // Ready once the state machine ran a wake.
+        state.inner.node.wake().await.unwrap();
+        let response = client
+            .get(format!("{base}{STATUS_PATH}"))
+            .send()
+            .await
+            .unwrap();
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(body["state"], json!("ready"));
+    }
+
+    #[tokio::test]
+    async fn dead_upstream_after_a_successful_wake_is_a_502() {
+        // The wake succeeds (fake node), but nothing listens upstream: the
+        // proxy answers 502 "Upstream service unavailable" (Python).
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (base, _state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config("127.0.0.1:1".to_string())],
+            vec![],
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let response = client
+            .get(format!("{base}/anything"))
+            .header("host", "app.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            response.text().await.unwrap(),
+            "Upstream service unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn blocking_wake_failure_is_a_503() {
+        let node = Node::with_fns(
+            node_config(),
+            |_| Box::pin(async { Err("no route to host".to_string()) }),
+            |_| Box::pin(async { false }),
+        );
+        let (base, _state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config("127.0.0.1:1".to_string())],
+            vec![],
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let response = client
+            .get(format!("{base}/anything"))
+            .header("host", "app.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.text().await.unwrap().contains("no route to host"));
+    }
+
+    #[tokio::test]
+    async fn wake_page_mode_serves_html_to_get_and_503_otherwise() {
+        // The wake never finishes, so the node stays asleep/waking.
+        let node = Node::with_fns(
+            node_config(),
+            |_| Box::pin(std::future::pending::<Result<(), String>>()),
+            |_| Box::pin(std::future::pending::<bool>()),
+        );
+        let (base, _state) = start_trigger(
+            WakeMode::WakePage,
+            node,
+            vec![host_config("127.0.0.1:1".to_string())],
+            vec![],
+        )
+        .await;
+        let client = reqwest::Client::new();
+        // GET: the wake page (which polls /wol-proxy/status).
+        let response = client
+            .get(format!("{base}/anything"))
+            .header("host", "app.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[CONTENT_TYPE],
+            HeaderValue::from_static("text/html; charset=utf-8")
+        );
+        let body = response.text().await.unwrap();
+        assert!(body.contains("fetch('/wol-proxy/status')"), "{body}");
+
+        // Non-GET: retryable 503 with Retry-After: 5.
+        let response = client
+            .post(format!("{base}/anything"))
+            .header("host", "app.example")
+            .body("payload")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers()[RETRY_AFTER],
+            HeaderValue::from_static("5")
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_paths_answer_get_while_the_node_is_asleep() {
+        let node = Node::with_fns(
+            node_config(),
+            |_| Box::pin(async { Err("asleep".to_string()) }),
+            |_| Box::pin(async { false }),
+        );
+        let (base, state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config("127.0.0.1:1".to_string())],
+            vec!["/api/health".to_string()],
+        )
+        .await;
+        // Seed the cache like a previous successful response would.
+        state
+            .inner
+            .cache
+            .lock()
+            .unwrap()
+            .insert("/api/health".to_string(), r#"{"status": "ok"}"#.to_string());
+
+        let client = reqwest::Client::new();
+        let response = client
+            .get(format!("{base}/api/health"))
+            .header("host", "app.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.text().await.unwrap(), r#"{"status": "ok"}"#);
+
+        // Non-cached paths still get the wake failure.
+        let response = client
+            .get(format!("{base}/api/other"))
+            .header("host", "app.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // POST is never served from the cache.
+        let response = client
+            .post(format!("{base}/api/health"))
+            .header("host", "app.example")
+            .body("x")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn requests_are_routed_by_host_and_path_prefix() {
+        // Two upstreams record the paths they receive.
+        let api_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let web_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let api_recorder = api_seen.clone();
+        let api_server = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let api_recorder = api_recorder.clone();
+            async move {
+                api_recorder
+                    .lock()
+                    .unwrap()
+                    .push(req.uri().path().to_string());
+                "api-target"
+            }
+        });
+        let web_recorder = web_seen.clone();
+        let web_server = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let web_recorder = web_recorder.clone();
+            async move {
+                web_recorder
+                    .lock()
+                    .unwrap()
+                    .push(req.uri().path().to_string());
+                "web-target"
+            }
+        });
+
+        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = api_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(api_listener, api_server).await.unwrap();
+        });
+        let web_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_addr = web_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(web_listener, web_server).await.unwrap();
+        });
+
+        let host = HostRouteConfig {
+            hostname: "app.example".to_string(),
+            target: web_addr.to_string(),
+            path_routes: vec![PathRouteConfig {
+                prefix: "/api".to_string(),
+                target: api_addr.to_string(),
+            }],
+        };
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (base, _state) = start_trigger(WakeMode::Blocking, node, vec![host], vec![]).await;
+
+        let client = reqwest::Client::new();
+        let response = client
+            .get(format!("{base}/api/v1/items?page=2"))
+            .header("host", "app.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.text().await.unwrap(), "api-target");
+
+        let response = client
+            .get(format!("{base}/"))
+            .header("host", "app.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.text().await.unwrap(), "web-target");
+
+        assert_eq!(*api_seen.lock().unwrap(), vec!["/api/v1/items".to_string()]);
+        assert_eq!(*web_seen.lock().unwrap(), vec!["/".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn hop_by_hop_and_connection_headers_are_stripped_both_ways() {
+        let seen: Arc<Mutex<HeaderMap>> = Arc::new(Mutex::new(HeaderMap::new()));
+        let seen_server = seen.clone();
+        let upstream = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let seen_server = seen_server.clone();
+            async move {
+                seen_server.lock().unwrap().clone_from(req.headers());
+                ([(HEADER_FOR_TEST, "yes")], "proxied")
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (base, _state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config(addr.to_string())],
+            vec![],
+        )
+        .await;
+
+        let client = reqwest::Client::new();
+        let response = client
+            .get(format!("{base}/x"))
+            .header("host", "app.example")
+            // Hop-by-hop request headers: must not reach the upstream.
+            .header("connection", "keep-alive, x-custom-hop")
+            .header("x-custom-hop", "secret")
+            .header("keep-alive", "timeout=5")
+            .header("proxy-authorization", "Bearer nope")
+            // Regular headers: must survive.
+            .header("x-app", "kept")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // The response header set by the upstream is relayed back.
+        assert_eq!(response.headers()[HEADER_FOR_TEST], "yes");
+        assert_eq!(response.text().await.unwrap(), "proxied");
+
+        let received = seen.lock().unwrap().clone();
+        for name in HOP_BY_HOP_HEADERS {
+            assert!(received.get(name).is_none(), "{name} must be stripped");
+        }
+        assert!(
+            received.get("x-custom-hop").is_none(),
+            "Connection-listed header must go"
+        );
+        assert!(received.get("connection").is_none());
+        assert_eq!(
+            received.get("x-app"),
+            Some(&HeaderValue::from_static("kept"))
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_response_body_is_fully_relayed_and_counted_active() {
+        const CHUNKS: [&str; 3] = ["hello ", "streaming ", "world"];
+        let upstream = axum::Router::new().fallback(|| async {
+            let stream = futures_util::stream::unfold(0usize, |index| async move {
+                if index < CHUNKS.len() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    Some((
+                        Ok::<_, std::io::Error>(Bytes::from_static(CHUNKS[index].as_bytes())),
+                        index + 1,
+                    ))
+                } else {
+                    None
+                }
+            });
+            (
+                StatusCode::OK,
+                [(CONTENT_TYPE, "text/plain")],
+                axum::body::Body::from_stream(stream),
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (base, state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config(addr.to_string())],
+            vec![],
+        )
+        .await;
+
+        let client = reqwest::Client::new();
+        let response = client
+            .get(format!("{base}/stream"))
+            .header("host", "app.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // The chunks are streamed through, not buffered into one body.
+        assert_eq!(response.text().await.unwrap(), "hello streaming world");
+
+        // The streamed body finishes the request: nothing is in flight.
+        for _ in 0..50 {
+            if state.inner.activity.active_requests("desktop") == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(state.inner.activity.active_requests("desktop"), 0);
+    }
+
+    #[tokio::test]
+    async fn websocket_relay_round_trips_text_and_binary() {
+        // Upstream WebSocket server: echo every message with a prefix.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    use tokio_tungstenite::tungstenite::Message;
+                    let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Ok(Some(Ok(message))) =
+                        tokio::time::timeout(std::time::Duration::from_secs(5), socket.next()).await
+                    {
+                        match message {
+                            Message::Text(text) => {
+                                let _ = socket
+                                    .send(Message::Text(format!("echo:{text}").into()))
+                                    .await;
+                            }
+                            Message::Binary(data) => {
+                                let mut out = vec![0xffu8];
+                                out.extend_from_slice(&data);
+                                let _ = socket.send(Message::Binary(out.into())).await;
+                            }
+                            Message::Close(_) => break,
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (base, _state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config(addr.to_string())],
+            vec![],
+        )
+        .await;
+
+        // Connect a WebSocket client through the proxy. The client sends
+        // the listener address as Host, so the test rewrites it to present
+        // the configured hostname.
+        let url = format!("ws://{}/ws", base.strip_prefix("http://").unwrap());
+        let mut request = ClientRequestBuilder::new(url.parse().unwrap())
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().remove("host");
+        request
+            .headers_mut()
+            .insert("host", HeaderValue::from_static("app.example"));
+        let (mut client_socket, client_response) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("upgrade through the proxy must succeed");
+        assert_eq!(client_response.status(), 101);
+
+        use tokio_tungstenite::tungstenite::Message;
+        client_socket
+            .send(Message::Text("ping".into()))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), client_socket.next())
+            .await
+            .expect("reply in time")
+            .expect("socket alive")
+            .expect("no error");
+        match reply {
+            Message::Text(text) => assert_eq!(text.as_str(), "echo:ping"),
+            other => panic!("expected text, got {other:?}"),
+        }
+
+        client_socket
+            .send(Message::Binary(vec![1, 2, 3].into()))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), client_socket.next())
+            .await
+            .expect("reply in time")
+            .expect("socket alive")
+            .expect("no error");
+        match reply {
+            Message::Binary(data) => assert_eq!(data.to_vec(), vec![0xffu8, 1, 2, 3]),
+            other => panic!("expected binary, got {other:?}"),
+        }
+
+        let _ = client_socket.close(None).await;
+    }
+
+    #[tokio::test]
+    async fn websocket_subprotocol_negotiation_is_relayed() {
+        // Upstream picks the first subprotocol the client offered.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+                    let callback = |request: &Request, response: Response| {
+                        let mut response = response;
+                        if let Some(value) = request
+                            .headers()
+                            .get("sec-websocket-protocol")
+                            .and_then(|value| value.to_str().ok())
+                        {
+                            if let Some(first) = value
+                                .split(',')
+                                .next()
+                                .map(|protocol| protocol.trim())
+                                .filter(|protocol| !protocol.is_empty())
+                            {
+                                if let Ok(header) = first.parse() {
+                                    response
+                                        .headers_mut()
+                                        .insert("sec-websocket-protocol", header);
+                                }
+                            }
+                        }
+                        Ok(response)
+                    };
+                    let Ok(mut socket) =
+                        tokio_tungstenite::accept_hdr_async(stream, callback).await
+                    else {
+                        return;
+                    };
+                    // Hold the connection until the client goes away.
+                    while socket.next().await.is_some() {}
+                });
+            }
+        });
+
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (base, _state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config(addr.to_string())],
+            vec![],
+        )
+        .await;
+
+        // The client offers two subprotocols; the upstream's choice is what
+        // the client sees in the upgrade response.
+        let url = format!("ws://{}/ws", base.strip_prefix("http://").unwrap());
+        let mut request = ClientRequestBuilder::new(url.parse().unwrap())
+            .with_sub_protocol("chat")
+            .with_sub_protocol("chat-v2")
+            .into_client_request()
+            .unwrap();
+        // Present the configured hostname instead of the listener address.
+        request.headers_mut().remove("host");
+        request
+            .headers_mut()
+            .insert("host", HeaderValue::from_static("app.example"));
+        let (_client_socket, response) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("upgrade through the proxy must succeed");
+        assert_eq!(response.status(), 101);
+        assert_eq!(
+            response.headers().get("sec-websocket-protocol"),
+            Some(&HeaderValue::from_static("chat"))
+        );
+    }
+
+    #[tokio::test]
+    async fn websocket_to_a_dead_upstream_is_a_502_not_a_broken_upgrade() {
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (base, _state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config("127.0.0.1:1".to_string())],
+            vec![],
+        )
+        .await;
+        // A WebSocket handshake to a dead upstream must answer 502, not
+        // finalize the upgrade.
+        let url = format!("ws://{}/ws", base.strip_prefix("http://").unwrap());
+        let result = tokio_tungstenite::connect_async(&url).await;
+        assert!(result.is_err(), "upgrade must not be finalized: {result:?}");
+    }
+}
