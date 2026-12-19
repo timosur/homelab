@@ -587,9 +587,10 @@ async fn proxy_websocket_inner(
 }
 
 /// Relay messages in both directions until either side finishes (Python
-/// `relay_websocket` + `asyncio.wait(FIRST_COMPLETED)`, then close). Text
-/// and binary messages are forwarded; ping/pong are handled by the WebSocket
-/// implementations; a close from either side ends the relay.
+/// `relay_websocket` + `asyncio.wait(FIRST_COMPLETED)`, then close). Text and
+/// binary messages are forwarded; control frames (ping/pong) are activity and
+/// keep the connection open; a close from either side is forwarded to the
+/// other with its code and reason, then ends the relay.
 async fn relay_websocket(
     activity: Arc<InMemoryActivity>,
     node: String,
@@ -598,7 +599,10 @@ async fn relay_websocket(
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
 ) {
-    use axum::extract::ws::{Message as DownMessage, Utf8Bytes as DownUtf8};
+    use axum::extract::ws::{
+        CloseFrame as DownClose, Message as DownMessage, Utf8Bytes as DownUtf8,
+    };
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame as UpClose;
     use tokio_tungstenite::tungstenite::Message as UpMessage;
 
     loop {
@@ -609,12 +613,31 @@ async fn relay_websocket(
                     // Upstream ended (or errored): stop relaying.
                     _ => break,
                 };
+                // Every frame from upstream is activity, control frames too.
                 activity.touch(&node);
                 let message = match message {
                     UpMessage::Text(text) => DownMessage::Text(DownUtf8::from(text.as_str())),
                     UpMessage::Binary(data) => DownMessage::Binary(data),
-                    // Close ends the relay; ping/pong are answered by the stacks.
-                    UpMessage::Close(_) | UpMessage::Ping(_) | UpMessage::Pong(_) | UpMessage::Frame(_) => break,
+                    // Control frames travel through; the WebSocket stacks
+                    // answer pings and acknowledge pongs themselves.
+                    UpMessage::Ping(data) => DownMessage::Ping(data),
+                    UpMessage::Pong(data) => DownMessage::Pong(data),
+                    // Raw frames carry no semantic content; ignore them
+                    // (tungstenite's own recommendation) but stay alive.
+                    UpMessage::Frame(_) => continue,
+                    // A close from upstream ends the relay after being
+                    // forwarded with its code and reason.
+                    UpMessage::Close(frame) => {
+                        let message = match frame {
+                            Some(frame) => DownMessage::Close(Some(DownClose {
+                                code: frame.code.into(),
+                                reason: DownUtf8::from(frame.reason.as_str()),
+                            })),
+                            None => DownMessage::Close(None),
+                        };
+                        let _ = downstream.send(message).await;
+                        break;
+                    }
                 };
                 if downstream.send(message).await.is_err() {
                     break;
@@ -630,7 +653,21 @@ async fn relay_websocket(
                 let message = match message {
                     DownMessage::Text(text) => UpMessage::Text(text.as_str().into()),
                     DownMessage::Binary(data) => UpMessage::Binary(data),
-                    DownMessage::Close(_) | DownMessage::Ping(_) | DownMessage::Pong(_) => break,
+                    DownMessage::Ping(data) => UpMessage::Ping(data),
+                    DownMessage::Pong(data) => UpMessage::Pong(data),
+                    // A close from downstream ends the relay after being
+                    // forwarded with its code and reason.
+                    DownMessage::Close(frame) => {
+                        let message = match frame {
+                            Some(frame) => UpMessage::Close(Some(UpClose {
+                                code: frame.code.into(),
+                                reason: frame.reason.as_str().into(),
+                            })),
+                            None => UpMessage::Close(None),
+                        };
+                        let _ = upstream.send(message).await;
+                        break;
+                    }
                 };
                 if upstream.send(message).await.is_err() {
                     break;
@@ -1128,9 +1165,18 @@ mod tests {
         assert_eq!(state.inner.activity.active_requests("desktop"), 0);
     }
 
-    #[tokio::test]
-    async fn websocket_relay_round_trips_text_and_binary() {
-        // Upstream WebSocket server: echo every message with a prefix.
+    /// A test upstream WebSocket server whose handler runs per connection.
+    /// The handler receives the accepted socket and relays/inspects from
+    /// there; the server task outlives the handler.
+    async fn spawn_ws_upstream<F, Fut>(handler: F) -> std::net::SocketAddr
+    where
+        F: Fn(tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Fut
+            + Send
+            + Sync
+            + Clone
+            + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1138,32 +1184,64 @@ mod tests {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
+                let handler = handler.clone();
                 tokio::spawn(async move {
-                    use tokio_tungstenite::tungstenite::Message;
-                    let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                    let Ok(socket) = tokio_tungstenite::accept_async(stream).await else {
                         return;
                     };
-                    while let Ok(Some(Ok(message))) =
-                        tokio::time::timeout(std::time::Duration::from_secs(5), socket.next()).await
-                    {
-                        match message {
-                            Message::Text(text) => {
-                                let _ = socket
-                                    .send(Message::Text(format!("echo:{text}").into()))
-                                    .await;
-                            }
-                            Message::Binary(data) => {
-                                let mut out = vec![0xffu8];
-                                out.extend_from_slice(&data);
-                                let _ = socket.send(Message::Binary(out.into())).await;
-                            }
-                            Message::Close(_) => break,
-                            _ => {}
-                        }
-                    }
+                    handler(socket).await;
                 });
             }
         });
+        addr
+    }
+
+    /// Connect a tungstenite client through the proxy as `Host: app.example`.
+    async fn ws_connect(
+        base: &str,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        let url = format!("ws://{}/ws", base.strip_prefix("http://").unwrap());
+        let mut request = ClientRequestBuilder::new(url.parse().unwrap())
+            .into_client_request()
+            .unwrap();
+        // Present the configured hostname instead of the listener address.
+        request.headers_mut().remove("host");
+        request
+            .headers_mut()
+            .insert("host", HeaderValue::from_static("app.example"));
+        let (socket, response) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("upgrade through the proxy must succeed");
+        assert_eq!(response.status(), 101);
+        socket
+    }
+
+    #[tokio::test]
+    async fn websocket_relay_round_trips_text_and_binary() {
+        // Upstream WebSocket server: echo every message with a prefix.
+        let addr = spawn_ws_upstream(|mut socket| async move {
+            use tokio_tungstenite::tungstenite::Message;
+            while let Ok(Some(Ok(message))) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), socket.next()).await
+            {
+                match message {
+                    Message::Text(text) => {
+                        let _ = socket
+                            .send(Message::Text(format!("echo:{text}").into()))
+                            .await;
+                    }
+                    Message::Binary(data) => {
+                        let mut out = vec![0xffu8];
+                        out.extend_from_slice(&data);
+                        let _ = socket.send(Message::Binary(out.into())).await;
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
 
         let node = Node::with_fns(node_config(), wake_ok, always_ready);
         let (base, _state) = start_trigger(
@@ -1174,21 +1252,7 @@ mod tests {
         )
         .await;
 
-        // Connect a WebSocket client through the proxy. The client sends
-        // the listener address as Host, so the test rewrites it to present
-        // the configured hostname.
-        let url = format!("ws://{}/ws", base.strip_prefix("http://").unwrap());
-        let mut request = ClientRequestBuilder::new(url.parse().unwrap())
-            .into_client_request()
-            .unwrap();
-        request.headers_mut().remove("host");
-        request
-            .headers_mut()
-            .insert("host", HeaderValue::from_static("app.example"));
-        let (mut client_socket, client_response) = tokio_tungstenite::connect_async(request)
-            .await
-            .expect("upgrade through the proxy must succeed");
-        assert_eq!(client_response.status(), 101);
+        let mut client_socket = ws_connect(&base).await;
 
         use tokio_tungstenite::tungstenite::Message;
         client_socket
@@ -1220,6 +1284,118 @@ mod tests {
         }
 
         let _ = client_socket.close(None).await;
+    }
+
+    #[tokio::test]
+    async fn websocket_ping_does_not_end_the_relay_and_text_still_works() {
+        // The upstream stays silent except for a ping; the relay must keep
+        // the connection open, and a text message after the ping must still
+        // travel both ways.
+        let addr = spawn_ws_upstream(|mut socket| async move {
+            use tokio_tungstenite::tungstenite::Message;
+            let _ = socket.send(Message::Ping(vec![7u8].into())).await;
+            // Wait for the first text message (the pong answering the ping
+            // arrives first), reply, then hold until the client goes away.
+            while let Some(Ok(msg)) = socket.next().await {
+                if let Message::Text(_) = msg {
+                    let _ = socket.send(Message::Text("after-ping".into())).await;
+                    break;
+                }
+            }
+            while socket.next().await.is_some() {}
+        })
+        .await;
+
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (base, _state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config(addr.to_string())],
+            vec![],
+        )
+        .await;
+
+        let mut client_socket = ws_connect(&base).await;
+        use tokio_tungstenite::tungstenite::Message;
+
+        // The upstream ping must arrive (not kill the connection).
+        let ping = tokio::time::timeout(std::time::Duration::from_secs(5), client_socket.next())
+            .await
+            .expect("ping must arrive in time")
+            .expect("socket alive")
+            .expect("no error");
+        assert!(matches!(ping, Message::Ping(_)), "got {ping:?}");
+
+        // A text message after the ping round-trips: the relay is alive.
+        client_socket
+            .send(Message::Text("still-here".into()))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), client_socket.next())
+            .await
+            .expect("reply in time")
+            .expect("socket alive")
+            .expect("no error");
+        match reply {
+            Message::Text(text) => assert_eq!(text.as_str(), "after-ping"),
+            other => panic!("expected text, got {other:?}"),
+        }
+
+        let _ = client_socket.close(None).await;
+    }
+
+    #[tokio::test]
+    async fn websocket_close_code_and_reason_reach_the_other_side() {
+        // The client closes with a custom code and reason; the upstream must
+        // see the same code and reason.
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let seen: Arc<Mutex<Option<(u16, String)>>> = Arc::new(Mutex::new(None));
+        let seen_upstream = seen.clone();
+        let addr = spawn_ws_upstream(move |mut socket| {
+            let seen_upstream = seen_upstream.clone();
+            async move {
+                if let Some(Ok(Message::Close(frame))) = socket.next().await {
+                    if let Some(frame) = frame {
+                        *seen_upstream.lock().unwrap() =
+                            Some((frame.code.into(), frame.reason.to_string()));
+                    }
+                }
+            }
+        })
+        .await;
+
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (base, _state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config(addr.to_string())],
+            vec![],
+        )
+        .await;
+
+        let mut client_socket = ws_connect(&base).await;
+        client_socket
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::from(4001u16),
+                reason: "bye".into(),
+            })))
+            .await
+            .unwrap();
+        // Let the close travel upstream.
+        for _ in 0..100 {
+            if seen.lock().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some((4001u16, "bye".to_string())),
+            "close code and reason must be relayed"
+        );
     }
 
     #[tokio::test]
