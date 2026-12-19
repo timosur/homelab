@@ -3,7 +3,7 @@
 # Persistent plain-SSH Kata development sandbox image (one sandbox per worker
 # node; see openspec/changes/replace-coder-with-ssh-dev-sandboxes). Keep the
 # toolchain bases pinned so published image digests are reproducible.
-FROM node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7 AS node
+FROM node:26-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS node
 FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
 FROM debian:trixie-slim
