@@ -53,9 +53,17 @@ struct Inner {
     config: NodeConfig,
     /// Guarded by `state`; the lock is never held across an await point.
     state: StdMutex<InnerState>,
+    /// Time of the last `Ready` re-check via [`Node::ensure_ready`]; the
+    /// re-check runs at most once per [`READY_RECHECK_WINDOW`].
+    ready_checked: StdMutex<Option<std::time::Instant>>,
     wake: WakeFn,
     ready: ReadyFn,
 }
+
+/// Window for the `Ready` re-check of [`Node::ensure_ready`]: a node that
+/// claims to be ready is verified at most once per this window, so request
+/// traffic cannot turn the readiness check into a per-request probe.
+const READY_RECHECK_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 
 enum InnerState {
     Sleeping,
@@ -80,6 +88,7 @@ impl Node {
                 }),
                 config,
                 state: StdMutex::new(InnerState::Sleeping),
+                ready_checked: StdMutex::new(None),
             }),
         }
     }
@@ -97,6 +106,7 @@ impl Node {
                 ready: Arc::new(ready),
                 config,
                 state: StdMutex::new(InnerState::Sleeping),
+                ready_checked: StdMutex::new(None),
             }),
         }
     }
@@ -213,6 +223,60 @@ impl Node {
             drop(state);
             metrics::set_phase(self.name(), 0);
         }
+    }
+
+    /// Like [`wake`](Self::wake) but for callers that only care about the
+    /// node being ready: while the phase is `Ready` the readiness check is
+    /// re-run at most once per 10 seconds (so a node that died does not
+    /// hammer the readiness check on every request) and a failed re-check
+    /// falls through into the wake flow. Other phases return as-is:
+    /// `Waking` (an in-flight wake finishes it) and `Sleeping`
+    /// ([`wake`](Self::wake) handles it, including the single flight).
+    ///
+    /// Returns whether the node is ready after the call.
+    pub async fn ensure_ready(&self) -> bool {
+        if !matches!(
+            *self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()),
+            InnerState::Ready
+        ) {
+            return false;
+        }
+        // Re-check Ready at most once per 10 seconds. The Instant is taken
+        // before the (possibly slow) readiness check, so concurrent callers
+        // within the window do not all run their own check.
+        let due = {
+            let mut last = self
+                .inner
+                .ready_checked
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let now = std::time::Instant::now();
+            if last.is_some_and(|last| now.duration_since(last) < READY_RECHECK_WINDOW) {
+                false
+            } else {
+                *last = Some(now);
+                true
+            }
+        };
+        if due {
+            if self.check_ready().await {
+                return true;
+            }
+            tracing::info!(node = %self.name(), "readiness re-check failed; waking again");
+            self.mark_asleep();
+        }
+        matches!(
+            *self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()),
+            InnerState::Ready
+        )
     }
 
     /// Send the wake packet(s), then wait for readiness. The whole run —
@@ -443,6 +507,61 @@ mod tests {
         assert_eq!(node.phase(), Phase::Sleeping);
         node.mark_asleep();
         assert_eq!(node.phase(), Phase::Sleeping);
+    }
+
+    #[tokio::test]
+    async fn ensure_ready_rechecks_a_ready_node_at_most_once_per_window() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let checks = Arc::new(AtomicUsize::new(0));
+        let counter = checks.clone();
+        let node = Node::with_fns(
+            node_config(),
+            |_| Box::pin(async { Ok(()) }),
+            move |_config| {
+                let counter = counter.clone();
+                Box::pin(async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    true
+                })
+            },
+        );
+        node.wake().await.unwrap();
+        assert_eq!(node.phase(), Phase::Ready);
+        // The wake run checked readiness once; the first ensure_ready
+        // re-checks (Ready is not trusted blindly).
+        assert!(node.ensure_ready().await);
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+        // Within the 10s window: no further readiness check, still Ready.
+        assert!(node.ensure_ready().await);
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn ensure_ready_falls_back_when_a_ready_node_died() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let awake = Arc::new(AtomicBool::new(true));
+        let flag = awake.clone();
+        let node = Node::with_fns(
+            node_config(),
+            |_| Box::pin(async { Ok(()) }),
+            move |_config| {
+                let flag = flag.clone();
+                Box::pin(async move { flag.load(Ordering::SeqCst) })
+            },
+        );
+        node.wake().await.unwrap();
+        assert_eq!(node.phase(), Phase::Ready);
+
+        // The node goes away: the re-check fails and the node falls back
+        // to Sleeping (the caller then runs the wake flow).
+        awake.store(false, Ordering::SeqCst);
+        assert!(!node.ensure_ready().await);
+        assert_eq!(node.phase(), Phase::Sleeping);
+
+        // Not Ready: ensure_ready reports false without checking anything.
+        assert!(!node.ensure_ready().await);
     }
 
     #[tokio::test]

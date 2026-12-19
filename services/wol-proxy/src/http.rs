@@ -172,33 +172,48 @@ async fn handle(State(state): State<TriggerState>, req: Request) -> Response {
                     .into_response();
             }
         }
-        WakeMode::WakePage => match state.inner.node.phase() {
-            Phase::Ready => {}
-            Phase::Waking => return starting_response(&state, &req, &host),
-            Phase::Sleeping => {
-                // Kick off the wake in the background; `Node` makes it
-                // single-flight, so concurrent requests share one wake.
+        WakeMode::WakePage => {
+            // `Ready` is not trusted blindly: `ensure_ready` re-checks the
+            // readiness at most once per window and falls back into the
+            // wake flow when the node went away. Not-ready answers with
+            // the wake flow; the wake itself is single-flight in `Node`.
+            if !state.inner.node.ensure_ready().await {
                 let node = state.inner.node.clone();
                 tokio::spawn(async move {
                     let _ = node.wake().await;
                 });
                 return starting_response(&state, &req, &host);
             }
-        },
+        }
     }
 
     let target = route.resolve_target(&path).to_string();
+    let method = req.method().clone();
+    let websocket = is_websocket(&req);
     // One guard per proxied request: it finishes the request when dropped,
     // however the request ends (handled, aborted, or dropped future).
     let mut guard = Some(ActivityGuard::new(
         state.inner.activity.clone(),
         &state.node_name(),
     ));
-    if is_websocket(&req) {
+    let mut response = if websocket {
         proxy_websocket(&state, &target, req, &mut guard).await
     } else {
         proxy_http(&state, &target, req, &path, &mut guard).await
+    };
+    if response.extensions().get::<UpstreamGone>().is_some()
+        && matches!(state.inner.wake_mode, WakeMode::WakePage)
+    {
+        // The upstream refused the connection: the node went away after
+        // the wake flow believed it was ready (the proxy paths already
+        // marked it asleep). Run the wake flow for this request.
+        let node = state.inner.node.clone();
+        tokio::spawn(async move {
+            let _ = node.wake().await;
+        });
+        response = starting_response_for(&state, &method, websocket, &host);
     }
+    response
 }
 
 /// `GET /wol-proxy/status`: the node phase and name, polled by the wake page.
@@ -215,7 +230,20 @@ fn status_response(state: &TriggerState) -> Response {
 /// everything else a retryable 503 (Python: `Retry-After: 5`).
 fn starting_response(state: &TriggerState, req: &Request, host: &str) -> Response {
     state.inner.activity.touch(&state.node_name());
-    if req.method() == Method::GET && !is_websocket(req) {
+    starting_response_for(state, req.method(), is_websocket(req), host)
+}
+
+/// The not-ready response for a request whose method and upgrade state are
+/// already known (used by the upstream-gone fallback after the request was
+/// consumed).
+fn starting_response_for(
+    state: &TriggerState,
+    method: &Method,
+    websocket: bool,
+    host: &str,
+) -> Response {
+    state.inner.activity.touch(&state.node_name());
+    if *method == Method::GET && !websocket {
         (
             StatusCode::OK,
             [(CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -315,11 +343,15 @@ async fn proxy_http_inner(
         Ok(upstream) => upstream,
         Err(err) => {
             tracing::warn!(node = %node, target = %target, "upstream request failed: {err}");
+            // The node went away: whoever saw this marks it asleep so the
+            // next request runs the wake flow (wake-page mode turns this
+            // request itself into the wake page).
+            state.inner.node.mark_asleep();
             // A cached GET may still answer while the upstream is down.
             if let Some(response) = cached_response(state, &method, path) {
                 return response;
             }
-            return (StatusCode::BAD_GATEWAY, "Upstream service unavailable").into_response();
+            return upstream_gone();
         }
     };
 
@@ -718,6 +750,18 @@ fn bad_gateway() -> Response {
     (StatusCode::BAD_GATEWAY, "Upstream service unavailable").into_response()
 }
 
+/// Response extension: the upstream could not be reached, so the node is
+/// marked asleep. Wake-page mode turns the request into the wake page;
+/// blocking mode keeps the 502 (the cached GET fallback happens earlier).
+#[derive(Clone, Copy)]
+struct UpstreamGone;
+
+fn upstream_gone() -> Response {
+    let mut response = bad_gateway();
+    response.extensions_mut().insert(UpstreamGone);
+    response
+}
+
 #[cfg(test)]
 mod tests {
     // Ports the request-handling behavior of NodeGroupProxy
@@ -910,6 +954,85 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(response.text().await.unwrap().contains("no route to host"));
+    }
+
+    #[tokio::test]
+    async fn wake_page_ready_node_that_died_answers_the_wake_page_and_wakes() {
+        // The node is Ready, its upstream then dies. `Ready` must not be
+        // trusted blindly: the request falls into the wake flow (wake page
+        // + triggered wake). The triggered wake never finishes here, so
+        // the node stays Waking and the next GET is served the wake page.
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dead = Arc::new(AtomicBool::new(false));
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dead_for_wake = dead.clone();
+        let wake_counter = wakes.clone();
+        let node = Node::with_fns(
+            node_config(),
+            move |_config| {
+                let dead_for_wake = dead_for_wake.clone();
+                let wake_counter = wake_counter.clone();
+                Box::pin(async move {
+                    wake_counter.fetch_add(1, Ordering::SeqCst);
+                    if dead_for_wake.load(Ordering::SeqCst) {
+                        // The node is gone: the wake never completes.
+                        std::future::pending::<Result<(), String>>().await;
+                    }
+                    Ok(())
+                })
+            },
+            |_| Box::pin(async { true }),
+        );
+        // Nothing listens on the target port: the upstream is gone.
+        let (base, state) = start_trigger(
+            WakeMode::WakePage,
+            node,
+            vec![host_config("127.0.0.1:1".to_string())],
+            vec![],
+        )
+        .await;
+        // Bring the node up once (a previous request woke it).
+        state.inner.node.wake().await.unwrap();
+        assert_eq!(state.inner.node.phase(), Phase::Ready);
+        // From now on the node is gone: wakes hang.
+        dead.store(true, Ordering::SeqCst);
+
+        // The upstream is gone: the request falls into the wake flow.
+        let client = test_client();
+        let response = client
+            .get(format!("{base}/anything"))
+            .header("host", "app.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the dead upstream must turn into the wake page"
+        );
+        let body = response.text().await.unwrap();
+        assert!(body.contains("fetch('/wol-proxy/status')"), "{body}");
+        // The wake was triggered: the initial wake plus the fallback wake
+        // (single-flight: it stays in flight from here on).
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            2,
+            "the wake flow must run exactly one more time"
+        );
+
+        // The next GET is served the wake page immediately (Waking).
+        let response = client
+            .get(format!("{base}/anything"))
+            .header("host", "app.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.text().await.unwrap();
+        assert!(body.contains("fetch('/wol-proxy/status')"), "{body}");
+        // The in-flight wake is shared: no further wake ran.
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
