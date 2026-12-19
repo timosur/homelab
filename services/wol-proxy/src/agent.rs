@@ -41,16 +41,8 @@ struct Agent {
 pub async fn serve(config: &AgentConfig) -> Result<(), String> {
     let listen =
         parse_listen_addr(&config.listen, "agent listen").map_err(|err| format!("agent: {err}"))?;
-    let token = config
-        .token
-        .clone()
-        .or_else(|| {
-            config
-                .token_file
-                .as_ref()
-                .and_then(|path| std::fs::read_to_string(path).ok())
-                .map(|token| token.trim().to_string())
-        })
+    let token = crate::config::resolve_agent_token(config)
+        .map_err(|err| format!("agent: {err}"))?
         .filter(|token| !token.is_empty())
         .ok_or_else(|| "agent: a bearer token is required (token or tokenFile)".to_string())?;
 

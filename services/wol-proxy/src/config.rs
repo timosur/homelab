@@ -245,6 +245,29 @@ fn parse_ipv4(value: &str) -> Option<Ipv4Addr> {
     value.parse().ok()
 }
 
+/// Resolve the agent bearer token from `token` or `tokenFile`. I/O and
+/// empty-file problems are reported with the file path, never swallowed.
+pub fn resolve_agent_token(agent: &AgentConfig) -> Result<Option<String>, String> {
+    if let Some(token) = agent
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        return Ok(Some(token.to_string()));
+    }
+    if let Some(path) = &agent.token_file {
+        let content = std::fs::read_to_string(path)
+            .map_err(|err| format!("agent tokenFile {path}: {err}"))?;
+        let token = content.trim();
+        if token.is_empty() {
+            return Err(format!("agent tokenFile {path} is empty"));
+        }
+        return Ok(Some(token.to_string()));
+    }
+    Ok(None)
+}
+
 /// Safety check for an ssh destination user or host: only `[A-Za-z0-9._:-]`
 /// characters and no leading `-`, so a configured value can never be
 /// interpreted as an ssh option.
@@ -319,6 +342,11 @@ impl Config {
                     "agent: a bearer token is required when agent.urls is set (token or tokenFile)"
                         .to_string(),
                 );
+            }
+            // The token file must exist and be readable wherever the
+            // configuration is validated.
+            if let Err(err) = resolve_agent_token(agent) {
+                errors.push(err);
             }
             for url in &agent.urls {
                 if let Err(err) = validate_agent_url(url) {
@@ -846,6 +874,53 @@ nodes:
     }
 
     #[test]
+    fn missing_token_file_fails_validation_with_the_path() {
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+agent:
+  tokenFile: /nonexistent/wol-proxy/agent-token
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+"#
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors.iter().any(
+                |e| e.contains("tokenFile") && e.contains("/nonexistent/wol-proxy/agent-token")
+            ),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn empty_token_file_fails_validation() {
+        let dir = std::env::temp_dir().join("wol-proxy-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("empty-token");
+        std::fs::write(&path, "  \n").unwrap();
+        let path = path.display().to_string();
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+agent:
+  tokenFile: {path}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+"#
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("empty")), "{errors:?}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
     fn full_example_config_is_valid() {
         let text = format!(
             r#"
@@ -854,7 +929,7 @@ admin:
   listen: "0.0.0.0:9109"
 agent:
   listen: "0.0.0.0:9110"
-  tokenFile: /etc/wol-proxy/agent-token
+  token: "local-testing-only"
   defaultBroadcast: "192.0.2.255"
   urls:
     - http://192.0.2.10:9110

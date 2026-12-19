@@ -119,7 +119,7 @@ async fn agent_cmd(path: &Path) -> Result<(), String> {
 
 async fn wake_cmd(path: &Path, node_name: &str) -> Result<(), String> {
     let config = Config::load(path)?;
-    let agent = agent_client_settings(&config);
+    let agent = agent_client_settings(&config)?;
     metrics::init();
     let node = config
         .nodes
@@ -146,17 +146,15 @@ async fn wake_cmd(path: &Path, node_name: &str) -> Result<(), String> {
     }
 }
 
-/// Build the `wol-agent` client settings from the configuration.
-fn agent_client_settings(config: &Config) -> Arc<wake::AgentClientSettings> {
-    let (urls, token) = config.agent.as_ref().map_or((Vec::new(), None), |agent| {
-        let token = agent.token.clone().or_else(|| {
-            agent
-                .token_file
-                .as_ref()
-                .and_then(|path| std::fs::read_to_string(path).ok())
-                .map(|token| token.trim().to_string())
-        });
-        (agent.urls.clone(), token.filter(|token| !token.is_empty()))
-    });
-    Arc::new(wake::AgentClientSettings { urls, token })
+/// Build the `wol-agent` client settings from the configuration. Token-file
+/// problems are reported with the path and the I/O error.
+fn agent_client_settings(config: &Config) -> Result<Arc<wake::AgentClientSettings>, String> {
+    let (urls, token) = match config.agent.as_ref() {
+        None => (Vec::new(), None),
+        Some(agent) => {
+            let token = crate::config::resolve_agent_token(agent)?;
+            (agent.urls.clone(), token)
+        }
+    };
+    Ok(Arc::new(wake::AgentClientSettings { urls, token }))
 }
