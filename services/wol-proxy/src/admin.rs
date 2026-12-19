@@ -7,6 +7,7 @@ use axum::Router;
 use serde_json::json;
 
 use crate::config::parse_listen_addr;
+use crate::metrics;
 
 /// Endpoints on the admin port. `/healthz` is liveness: 200 while the process
 /// runs. `/readyz` is readiness: 200 once the server is up and serving (the
@@ -45,14 +46,17 @@ async fn readyz() -> impl IntoResponse {
     )
 }
 
+/// The metrics endpoint renders the Open Metrics text exposition. The classic
+/// Prometheus content type keeps every scrape configuration working; the
+/// Open Metrics `# EOF` marker is inert for plain-text scrapers.
+const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
 async fn metrics() -> impl IntoResponse {
-    let encoder = prometheus::TextEncoder::new();
-    let mut buffer = Vec::new();
-    match encoder.encode(&prometheus::gather(), &mut buffer) {
-        Ok(()) => (
+    match crate::metrics::render() {
+        Ok(body) => (
             StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, encoder.format_type())],
-            String::from_utf8_lossy(&buffer).into_owned(),
+            [(axum::http::header::CONTENT_TYPE, METRICS_CONTENT_TYPE)],
+            body,
         ),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
