@@ -15,7 +15,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::config::{parse_listen_addr, AgentConfig};
+use crate::config::{parse_target_addr, AgentConfig};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,7 +40,7 @@ struct Agent {
 /// Run the agent server until shutdown.
 pub async fn serve(config: &AgentConfig) -> Result<(), String> {
     let listen =
-        parse_listen_addr(&config.listen, "agent listen").map_err(|err| format!("agent: {err}"))?;
+        parse_target_addr(&config.listen, "agent listen").map_err(|err| format!("agent: {err}"))?;
     let token = crate::config::resolve_agent_token(config)
         .map_err(|err| format!("agent: {err}"))?
         .filter(|token| !token.is_empty())

@@ -12,7 +12,6 @@ use serde::Deserialize;
 
 pub const API_VERSION: &str = "wol-proxy.io/v1alpha1";
 pub const DEFAULT_ADMIN_LISTEN: &str = "0.0.0.0:9109";
-pub const DEFAULT_AGENT_LISTEN: &str = "0.0.0.0:9110";
 pub const DEFAULT_WAKE_TIMEOUT_SECONDS: u64 = 120;
 pub const DEFAULT_READY_POLL_SECONDS: u64 = 3;
 
@@ -47,7 +46,8 @@ fn default_admin_listen() -> String {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
-    #[serde(default = "default_agent_listen")]
+    /// Bind address, `host:port`. Required — the agent never binds an
+    /// implicit `0.0.0.0`; write the bind address explicitly.
     pub listen: String,
     /// Bearer token for `POST /v1/wake`; mutually required with `tokenFile`.
     #[serde(default)]
@@ -61,10 +61,6 @@ pub struct AgentConfig {
     /// Agent base URLs the `wol-agent` wake method tries, in order.
     #[serde(default)]
     pub urls: Vec<String>,
-}
-
-fn default_agent_listen() -> String {
-    DEFAULT_AGENT_LISTEN.to_string()
 }
 
 /// One wakeable machine.
@@ -333,7 +329,8 @@ impl Config {
             }
         }
         if let Some(agent) = &self.agent {
-            match parse_listen_addr(&agent.listen, "agent listen") {
+            // The agent bind address is explicit: no implicit 0.0.0.0.
+            match parse_target_addr(&agent.listen, "agent listen") {
                 Ok(addr) => listen_ports.push((addr.port, "agent listen")),
                 Err(err) => errors.push(err),
             }
@@ -784,6 +781,7 @@ nodes:
             r#"
 apiVersion: {API_VERSION}
 agent:
+  listen: "127.0.0.1:9110"
   urls:
     - http://agent.example:9110
 nodes:
@@ -806,6 +804,7 @@ nodes:
             r#"
 apiVersion: {API_VERSION}
 agent:
+  listen: "127.0.0.1:9110"
   token: "t"
   urls:
     - ftp://agent.example:9110
@@ -874,11 +873,54 @@ nodes:
     }
 
     #[test]
+    fn agent_listen_is_required_and_must_be_explicit() {
+        // No listen: the agent section fails to parse.
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+agent:
+  token: "t"
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+"#
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("listen")),
+            "listen must be required: {errors:?}"
+        );
+
+        // ":9110" would bind every interface implicitly: rejected.
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+agent:
+  listen: ":9110"
+  token: "t"
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+"#
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("agent listen")),
+            "an implicit bind must be rejected: {errors:?}"
+        );
+    }
+
+    #[test]
     fn missing_token_file_fails_validation_with_the_path() {
         let text = format!(
             r#"
 apiVersion: {API_VERSION}
 agent:
+  listen: "127.0.0.1:9110"
   tokenFile: /nonexistent/wol-proxy/agent-token
 nodes:
   - name: desktop
@@ -907,6 +949,7 @@ nodes:
             r#"
 apiVersion: {API_VERSION}
 agent:
+  listen: "127.0.0.1:9110"
   tokenFile: {path}
 nodes:
   - name: desktop

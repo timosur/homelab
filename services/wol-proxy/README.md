@@ -32,7 +32,10 @@ Methods are tried in configured order until one succeeds:
   broadcast address, port 9.
 - `wol-agent` — call a `wol-proxy agent` over HTTP(S) with a bearer token; the
   agent sends the UDP packet from its own network position. Requires
-  `agent.urls` and a bearer token (`agent.token` or `agent.tokenFile`).
+  `agent.urls` and a bearer token (`agent.token` or `agent.tokenFile`). The
+  agent server binds the explicit `agent.listen` address (there is no
+  implicit `0.0.0.0` bind). **`http://` agent URLs send the bearer token in
+  clear text — only use them on trusted networks; prefer `https://`.**
 - `ssh-relay` — run `ssh <host> wakeonlan -i <broadcast> <mac>` with strict
   host-key checking (`StrictHostKeyChecking=yes`) against a `knownHosts` file
   from the configuration.
