@@ -221,9 +221,9 @@ fn agent_client_settings(config: &Config) -> Result<Arc<wake::AgentClientSetting
             (agent.urls.clone(), token, agent.default_broadcast.clone())
         }
     };
-    Ok(Arc::new(wake::AgentClientSettings {
+    Ok(Arc::new(wake::AgentClientSettings::new(
         urls,
         token,
         default_broadcast,
-    }))
+    )))
 }

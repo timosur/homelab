@@ -95,6 +95,31 @@ pub struct AgentClientSettings {
     /// `agent.defaultBroadcast`: broadcast fallback for nodes without their
     /// own, used by the udp and ssh methods.
     pub default_broadcast: Option<String>,
+    /// The HTTP client for `wake_agent`, built once instead of per call.
+    client: Option<reqwest::Client>,
+}
+
+impl AgentClientSettings {
+    /// Build the settings with their one HTTP client.
+    pub fn new(
+        urls: Vec<String>,
+        token: Option<String>,
+        default_broadcast: Option<String>,
+    ) -> AgentClientSettings {
+        // Targets are in-cluster/LAN agent endpoints, never through any
+        // egress proxy the environment might advertise.
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .no_proxy()
+            .build()
+            .expect("reqwest client builds with default configuration");
+        AgentClientSettings {
+            urls,
+            token,
+            default_broadcast,
+            client: Some(client),
+        }
+    }
 }
 
 impl AgentClientSettings {
@@ -119,10 +144,10 @@ async fn wake_agent(config: &NodeConfig, agent: &AgentClientSettings) -> Result<
         "mac": crate::config::format_mac(&mac),
         "broadcast": config.broadcast,
     });
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|err| format!("cannot build HTTP client: {err}"))?;
+    let client = agent
+        .client
+        .as_ref()
+        .ok_or_else(|| "agent HTTP client not initialized".to_string())?;
     let mut errors = Vec::new();
     for url in &agent.urls {
         let wake_url = format!("{}/v1/wake", url.trim_end_matches('/'));
@@ -419,11 +444,7 @@ mod tests {
             .await
             .is_err());
         // A url but no token: fails with a clear error, no request.
-        let settings = AgentClientSettings {
-            urls: vec!["http://127.0.0.1:1".to_string()],
-            token: None,
-            default_broadcast: None,
-        };
+        let settings = AgentClientSettings::new(vec!["http://127.0.0.1:1".to_string()], None, None);
         let err = wake_agent(&config, &settings).await.unwrap_err();
         assert!(err.contains("bearer token"), "{err}");
     }
@@ -431,11 +452,11 @@ mod tests {
     #[tokio::test]
     async fn wake_tries_methods_in_order_until_one_succeeds() {
         // wol-udp to 127.0.0.1 works locally; put a failing agent first.
-        let settings = AgentClientSettings {
-            urls: vec!["http://127.0.0.1:1".to_string()],
-            token: Some("t".to_string()),
-            default_broadcast: None,
-        };
+        let settings = AgentClientSettings::new(
+            vec!["http://127.0.0.1:1".to_string()],
+            Some("t".to_string()),
+            None,
+        );
         let config = Arc::new(crate::config::NodeConfig {
             name: "desktop".to_string(),
             mac: "02:00:00:00:00:01".to_string(),
