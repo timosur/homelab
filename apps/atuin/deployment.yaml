@@ -19,7 +19,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: atuin
-          image: ghcr.io/atuinsh/atuin:18.24.8@sha256:2bc3a558b236283cd64ce64cf9aa463c24e34f97fc36a4b1a5b2b1853a5dcb49
+          image: ghcr.io/atuinsh/atuin:18.29.0@sha256:b489e06ee1b0273856e93ee82ff27060b62ee85f986f28b5f46f1bf237b29e93
           args:
             - start
           ports:
