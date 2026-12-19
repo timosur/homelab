@@ -644,7 +644,7 @@ nodes:
 
     #[test]
     fn timeouts_must_be_positive() {
-        for field in ("wakeTimeoutSeconds", "readyPollSeconds") {
+        for field in ["wakeTimeoutSeconds", "readyPollSeconds"] {
             let text = node_yaml(&format!(
                 r#"  - name: desktop
     mac: "02:00:00:00:00:01"

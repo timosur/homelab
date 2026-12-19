@@ -7,7 +7,6 @@ use axum::Router;
 use serde_json::json;
 
 use crate::config::parse_listen_addr;
-use crate::metrics;
 
 /// Endpoints on the admin port. `/healthz` is liveness: 200 while the process
 /// runs. `/readyz` is readiness: 200 once the server is up and serving (the

@@ -40,7 +40,7 @@ pub fn init() {
     STATE.get_or_init(|| {
         let mut registry = Registry::default();
         let attempts = Family::<NodeMethod, Counter>::default();
-        let failures = Family<NodeMethod, Counter>::default();
+        let failures = Family::<NodeMethod, Counter>::default();
         let success = Family::<Node, Counter>::default();
         let phase = Family::<Node, Gauge>::default();
         // Counter families get the `_total` sample suffix automatically

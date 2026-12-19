@@ -85,11 +85,11 @@ mod tests {
     fn broadcast_selection_prefers_node_then_default_then_limited() {
         assert_eq!(
             broadcast_for(Some("192.0.2.255"), Some("198.51.100.255")),
-            "192.0.2.255".parse().unwrap()
+            "192.0.2.255".parse::<Ipv4Addr>().unwrap()
         );
         assert_eq!(
             broadcast_for(None, Some("198.51.100.255")),
-            "198.51.100.255".parse().unwrap()
+            "198.51.100.255".parse::<Ipv4Addr>().unwrap()
         );
         assert_eq!(broadcast_for(None, None), Ipv4Addr::new(255, 255, 255, 255));
     }

@@ -28,7 +28,6 @@ pub enum Phase {
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum WakeError {
     #[error("wake failed: {0}")]
-    #[from]
     Failed(String),
     #[error("node did not become ready within {0}s")]
     Timeout(u64),
@@ -163,7 +162,9 @@ impl Node {
     /// Send the wake packet(s), then wait for readiness.
     async fn run(&self) -> Result<(), WakeError> {
         let config = Arc::new(self.inner.config.clone());
-        (self.inner.wake)(config.clone()).await?;
+        (self.inner.wake)(config.clone())
+            .await
+            .map_err(WakeError::Failed)?;
         let deadline =
             tokio::time::Instant::now() + std::time::Duration::from_secs(config.wake_timeout_seconds);
         let poll = std::time::Duration::from_secs(config.ready_poll_seconds);
@@ -399,11 +400,10 @@ mod tests {
         let _ = waker.await;
 
         // The waiter must be released with Interrupted, not hang.
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+        let waiter = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
             .await
-            .expect("waiter must be released when the waker is cancelled")
-            .unwrap()
-            .expect("waiter task must not panic");
+            .expect("waiter must be released when the waker is cancelled");
+        let outcome = waiter.expect("waiter task must not panic");
         assert!(matches!(outcome, Err(WakeError::Interrupted)));
         assert_eq!(node.phase(), Phase::Sleeping);
     }
