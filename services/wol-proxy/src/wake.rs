@@ -145,9 +145,9 @@ pub fn set_agent_settings(urls: Vec<String>, token: Option<String>) {
 /// SSH relay: run `wakeonlan` on the relay host with strict host keys.
 ///
 /// The arguments are passed to ssh without a shell, so configured values are
-/// never interpreted as shell code. The remote command runs `wakeonlan` with
-/// `-i <broadcast> <mac>`; `wakeonlan(1)` takes the address as a literal
-/// argument, but to be safe against odd MAC strings we re-validate here.
+/// never interpreted as shell code. `ssh_args` re-validates every value
+/// (see [`crate::config::validate_ssh_ident`]) and puts `--` before the
+/// destination so nothing can be read as an ssh option.
 async fn wake_ssh_relay(
     config: &NodeConfig,
     host: &str,
@@ -161,24 +161,17 @@ async fn wake_ssh_relay(
     let mac_arg = crate::config::format_mac(&mac);
     let broadcast = wol::broadcast_for(config.broadcast.as_deref(), None).to_string();
 
+    let args = ssh_args(
+        host,
+        user,
+        key_path,
+        known_hosts,
+        connect_timeout_seconds,
+        &broadcast,
+        &mac_arg,
+    )?;
     let mut command = tokio::process::Command::new("ssh");
-    command
-        .arg("-o")
-        .arg("StrictHostKeyChecking=yes")
-        .arg("-o")
-        .arg(format!("UserKnownHostsFile={known_hosts}"))
-        .arg("-o")
-        .arg(format!("ConnectTimeout={connect_timeout_seconds}"))
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("LogLevel=ERROR");
-    if let Some(key_path) = key_path {
-        command.arg("-i").arg(key_path);
-    }
-    command.arg(format!("{user}@{host}"));
-    command.arg("wakeonlan");
-    command.arg("-i").arg(&broadcast).arg(&mac_arg);
+    command.args(&args);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let timeout = Duration::from_secs(connect_timeout_seconds) + Duration::from_secs(15);
@@ -197,6 +190,54 @@ async fn wake_ssh_relay(
     }
 }
 
+/// Build the ssh argument list for the relay wake. Everything the config
+/// supplies is validated first: `host` and `user` against
+/// `[A-Za-z0-9._:-]` with no leading `-`, the file paths against a leading
+/// `-`. The destination is preceded by `--`, and no shell is involved, so a
+/// hostile configuration cannot inject options or commands.
+fn ssh_args(
+    host: &str,
+    user: &str,
+    key_path: Option<&str>,
+    known_hosts: &str,
+    connect_timeout_seconds: u64,
+    broadcast: &str,
+    mac: &str,
+) -> Result<Vec<String>, String> {
+    crate::config::validate_ssh_ident(host, "ssh-relay host")?;
+    crate::config::validate_ssh_ident(user, "ssh-relay user")?;
+    crate::config::validate_no_leading_dash(known_hosts, "ssh-relay knownHosts")?;
+    if let Some(key_path) = key_path {
+        crate::config::validate_no_leading_dash(key_path, "ssh-relay keyPath")?;
+    }
+
+    let mut args: Vec<String> = vec![
+        "-o".to_string(),
+        "StrictHostKeyChecking=yes".to_string(),
+        "-o".to_string(),
+        format!("UserKnownHostsFile={known_hosts}"),
+        "-o".to_string(),
+        format!("ConnectTimeout={connect_timeout_seconds}"),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "LogLevel=ERROR".to_string(),
+    ];
+    if let Some(key_path) = key_path {
+        args.push("-i".to_string());
+        args.push(key_path.to_string());
+    }
+    // Terminate ssh's own options; everything after is the destination and
+    // the remote command.
+    args.push("--".to_string());
+    args.push(format!("{user}@{host}"));
+    args.push("wakeonlan".to_string());
+    args.push("-i".to_string());
+    args.push(broadcast.to_string());
+    args.push(mac.to_string());
+    Ok(args)
+}
+
 #[cfg(test)]
 mod tests {
     // Port behaviors of wol_proxy/wol.py (send_wol_packet via SSH) and the
@@ -205,23 +246,114 @@ mod tests {
     // tests for wol.py; these assert the contract directly.
 
     use super::*;
-    use crate::config::WakeMethod;
 
-    fn ssh_method() -> WakeMethod {
-        WakeMethod::SshRelay {
-            host: "192.0.2.10".to_string(),
-            user: "relay".to_string(),
-            key_path: Some("/run/keys/relay".to_string()),
-            known_hosts: "/etc/known_hosts".to_string(),
-            connect_timeout_seconds: 5,
-        }
+    #[test]
+    fn ssh_args_use_strict_host_keys_and_terminate_options() {
+        let args = ssh_args(
+            "relay.example",
+            "relay",
+            Some("/run/keys/relay"),
+            "/etc/known_hosts",
+            5,
+            "192.0.2.255",
+            "02:00:00:00:00:01",
+        )
+        .unwrap();
+        let joined = args.join(" ");
+        assert!(joined.contains("StrictHostKeyChecking=yes"), "{args:?}");
+        assert!(
+            joined.contains("UserKnownHostsFile=/etc/known_hosts"),
+            "{args:?}"
+        );
+        assert!(joined.contains("BatchMode=yes"), "{args:?}");
+        // The destination comes after `--`; nothing can be read as an option.
+        let separator = args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("`--` present");
+        assert_eq!(args[separator + 1], "relay@relay.example");
+        assert_eq!(
+            &args[separator + 2..],
+            ["wakeonlan", "-i", "192.0.2.255", "02:00:00:00:00:01"]
+        );
+        // No shell is involved: the remote command stays one argv entry.
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "sh" || arg == "-c" || arg == "bash"),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn ssh_args_reject_option_injection_via_config_values() {
+        // A leading `-` in host/user would be read as an ssh option.
+        assert!(ssh_args(
+            "-oProxyCommand=x",
+            "relay",
+            None,
+            "/etc/known_hosts",
+            5,
+            "192.0.2.255",
+            "02:00:00:00:00:01"
+        )
+        .is_err());
+        assert!(ssh_args(
+            "relay.example",
+            "--foo=bar",
+            None,
+            "/etc/known_hosts",
+            5,
+            "192.0.2.255",
+            "02:00:00:00:00:01"
+        )
+        .is_err());
+        // Spaces and shell metacharacters never survive validation.
+        assert!(ssh_args(
+            "relay.example; rm -rf /",
+            "relay",
+            None,
+            "/etc/known_hosts",
+            5,
+            "192.0.2.255",
+            "02:00:00:00:00:01"
+        )
+        .is_err());
+        assert!(ssh_args(
+            "relay.example",
+            "re lay",
+            None,
+            "/etc/known_hosts",
+            5,
+            "192.0.2.255",
+            "02:00:00:00:00:01"
+        )
+        .is_err());
+        // File paths must not start with `-` either.
+        assert!(ssh_args(
+            "relay.example",
+            "relay",
+            None,
+            "-oFoo=bar",
+            5,
+            "192.0.2.255",
+            "02:00:00:00:00:01"
+        )
+        .is_err());
+        assert!(ssh_args(
+            "relay.example",
+            "relay",
+            Some("-i"),
+            "/etc/known_hosts",
+            5,
+            "192.0.2.255",
+            "02:00:00:00:00:01"
+        )
+        .is_err());
     }
 
     #[tokio::test]
-    async fn ssh_relay_uses_strict_host_keys_and_passes_no_shell() {
-        // ssh will fail to connect (no such host in tests); the important
-        // part is the argument construction, which this exercises end to end
-        // with the real binary when available, or errors out cleanly.
+    async fn wake_ssh_relay_fails_cleanly_when_ssh_cannot_connect() {
         let config = Arc::new(crate::config::NodeConfig {
             name: "desktop".to_string(),
             mac: "02:00:00:00:00:01".to_string(),

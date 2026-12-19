@@ -245,6 +245,32 @@ fn parse_ipv4(value: &str) -> Option<Ipv4Addr> {
     value.parse().ok()
 }
 
+/// Safety check for an ssh destination user or host: only `[A-Za-z0-9._:-]`
+/// characters and no leading `-`, so a configured value can never be
+/// interpreted as an ssh option.
+pub fn validate_ssh_ident(value: &str, what: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+    {
+        return Err(format!(
+            "{what} {value:?} must not be empty, must not start with '-' and may only contain [A-Za-z0-9._:-]"
+        ));
+    }
+    Ok(())
+}
+
+/// Safety check for a file path passed to ssh (`knownHosts`, `keyPath`):
+/// no leading `-`, so the value can never be read as an ssh option.
+pub fn validate_no_leading_dash(value: &str, what: &str) -> Result<(), String> {
+    if value.starts_with('-') {
+        return Err(format!("{what} {value:?} must not start with '-'"));
+    }
+    Ok(())
+}
+
 impl Config {
     /// Parse a YAML configuration file.
     pub fn load(path: &Path) -> Result<Config, String> {
@@ -361,7 +387,7 @@ impl Config {
                         if self
                             .agent
                             .as_ref()
-                            .map_or(true, |agent| agent.urls.is_empty())
+                            .is_none_or(|agent| agent.urls.is_empty())
                         {
                             errors.push(format!(
                                 "{label}: wake method wol-agent requires agent.urls to be configured"
@@ -371,20 +397,38 @@ impl Config {
                     WakeMethod::SshRelay {
                         host,
                         user,
+                        key_path,
                         known_hosts,
                         connect_timeout_seconds,
                         ..
                     } => {
-                        if host.is_empty() {
-                            errors.push(format!("{label}: ssh-relay requires a host"));
+                        if let Err(err) =
+                            validate_ssh_ident(host, &format!("{label} ssh-relay host"))
+                        {
+                            errors.push(err);
                         }
-                        if user.is_empty() {
-                            errors.push(format!("{label}: ssh-relay requires a user"));
+                        if let Err(err) =
+                            validate_ssh_ident(user, &format!("{label} ssh-relay user"))
+                        {
+                            errors.push(err);
                         }
                         if known_hosts.is_empty() {
                             errors.push(format!(
                                 "{label}: ssh-relay requires knownHosts (host keys are verified strictly)"
                             ));
+                        } else if let Err(err) = validate_no_leading_dash(
+                            known_hosts,
+                            &format!("{label} ssh-relay knownHosts"),
+                        ) {
+                            errors.push(err);
+                        }
+                        if let Some(key_path) = key_path {
+                            if let Err(err) = validate_no_leading_dash(
+                                key_path,
+                                &format!("{label} ssh-relay keyPath"),
+                            ) {
+                                errors.push(err);
+                            }
                         }
                         if *connect_timeout_seconds == 0 {
                             errors.push(format!(
