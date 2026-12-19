@@ -18,6 +18,7 @@ mod metrics;
 mod node;
 mod readiness;
 mod wake;
+mod wake_page;
 mod wol;
 
 use config::Config;

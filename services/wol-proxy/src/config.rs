@@ -4,11 +4,13 @@
 //! endpoints and timeouts all come from the file; nothing environment-specific
 //! is hard-coded.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::Path;
 
 use serde::Deserialize;
+
+use crate::wake_page::WakePage;
 
 pub const API_VERSION: &str = "wol-proxy.io/v1alpha1";
 pub const DEFAULT_ADMIN_LISTEN: &str = "0.0.0.0:9109";
@@ -27,6 +29,8 @@ pub struct Config {
     pub agent: Option<AgentConfig>,
     #[serde(default)]
     pub nodes: Vec<NodeConfig>,
+    #[serde(default)]
+    pub triggers: Vec<TriggerConfig>,
 }
 
 /// Admin endpoints: `/healthz`, `/readyz`, `/metrics`.
@@ -110,6 +114,87 @@ pub struct ReadyConfig {
     /// Require the Kubernetes Node condition `Ready`.
     #[serde(rename = "kubernetesNodeReady", default)]
     pub kubernetes_node_ready: Option<bool>,
+}
+
+/// One trigger entry; every entry binds one listener.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggerConfig {
+    pub http: HttpTriggerConfig,
+}
+
+/// An HTTP listener that wakes a node on demand and reverse-proxies requests
+/// to it (port of `NodeGroupProxy` from `wol_proxy/proxy.py`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpTriggerConfig {
+    /// Bind address, `host:port`. Required — like the agent, the listener
+    /// never binds an implicit `0.0.0.0`.
+    pub listen: String,
+    /// Name of the `nodes` entry this listener wakes.
+    pub node: String,
+    /// What a request gets while the node is asleep.
+    #[serde(rename = "wakeMode", default)]
+    pub wake_mode: WakeMode,
+    /// Hostname-to-upstream routing entries; at least one is required.
+    pub hosts: Vec<HostRouteConfig>,
+    /// GET paths served from the last successful upstream response while the
+    /// node is asleep.
+    #[serde(rename = "cachedPaths", default)]
+    pub cached_paths: Vec<String>,
+    /// Initial values for cached paths (JSON strings).
+    #[serde(rename = "cachedPathDefaults", default)]
+    pub cached_path_defaults: BTreeMap<String, String>,
+    /// Wake-page strings for `wakeMode: wakePage`.
+    #[serde(default)]
+    pub wake_page: WakePage,
+}
+
+/// What happens when a request arrives while the node is asleep.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum WakeMode {
+    /// The request blocks until the node is ready (or the wake times out).
+    #[default]
+    Blocking,
+    /// GET requests get the wake-up page (which polls `/wol-proxy/status`);
+    /// other requests get `503` with `Retry-After: 5`.
+    WakePage,
+}
+
+/// One hostname routed to an upstream target.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostRouteConfig {
+    /// Hostname matched against the request `Host` header (port stripped).
+    pub hostname: String,
+    /// Upstream target, `host:port`.
+    pub target: String,
+    /// Path-prefix overrides: a request whose path starts with `prefix`
+    /// goes to this target instead. First match wins.
+    #[serde(rename = "pathRoutes", default)]
+    pub path_routes: Vec<PathRouteConfig>,
+}
+
+/// Route one path prefix to another target.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathRouteConfig {
+    /// Path prefix, e.g. `/api`. Must start with `/`.
+    pub prefix: String,
+    /// Upstream target, `host:port`.
+    pub target: String,
+}
+
+impl HostRouteConfig {
+    /// Resolve the upstream target for a request path: the first matching
+    /// path route, otherwise the host's own target.
+    pub fn resolve_target(&self, path: &str) -> &str {
+        self.path_routes
+            .iter()
+            .find(|route| path.starts_with(route.prefix.as_str()))
+            .map_or(self.target.as_str(), |route| route.target.as_str())
+    }
 }
 
 /// One way to send the wake signal; tried in configured order.
@@ -321,17 +406,17 @@ impl Config {
             errors.push("at least one node is required".to_string());
         }
 
-        let mut listen_ports: Vec<(u16, &str)> = Vec::new();
+        let mut listen_ports: Vec<(u16, String)> = Vec::new();
         if let Some(admin) = &self.admin {
             match parse_listen_addr(&admin.listen, "admin listen") {
-                Ok(addr) => listen_ports.push((addr.port, "admin listen")),
+                Ok(addr) => listen_ports.push((addr.port, "admin listen".to_string())),
                 Err(err) => errors.push(err),
             }
         }
         if let Some(agent) = &self.agent {
             // The agent bind address is explicit: no implicit 0.0.0.0.
             match parse_target_addr(&agent.listen, "agent listen") {
-                Ok(addr) => listen_ports.push((addr.port, "agent listen")),
+                Ok(addr) => listen_ports.push((addr.port, "agent listen".to_string())),
                 Err(err) => errors.push(err),
             }
             if !agent.urls.is_empty() && agent.token.is_none() && agent.token_file.is_none() {
@@ -356,17 +441,6 @@ impl Config {
                         "agent defaultBroadcast {broadcast:?} must be an IPv4 address"
                     ));
                 }
-            }
-        }
-
-        // Duplicate listen ports across every listener in the configuration.
-        listen_ports.sort_by_key(|(port, _)| *port);
-        for window in listen_ports.windows(2) {
-            let ((port_a, what_a), (port_b, what_b)) = (window[0], window[1]);
-            if port_a == port_b {
-                errors.push(format!(
-                    "duplicate listen port {port_a}: used by both {what_a} and {what_b}"
-                ));
             }
         }
 
@@ -484,6 +558,72 @@ impl Config {
                         "{label}: ready.kubernetesNodeReady requires kubernetesNode"
                     ));
                 }
+            }
+        }
+
+        let mut seen_trigger_ports: HashSet<u16> = HashSet::new();
+        for (index, trigger) in self.triggers.iter().enumerate() {
+            let label = format!("trigger http #{index}");
+            match parse_target_addr(&trigger.http.listen, &format!("{label} listen")) {
+                Ok(addr) => {
+                    if !seen_trigger_ports.insert(addr.port) {
+                        errors.push(format!("{label}: duplicate listen port {}", addr.port));
+                    } else {
+                        listen_ports.push((addr.port, label.clone()));
+                    }
+                }
+                Err(err) => errors.push(err),
+            }
+            if !self.nodes.iter().any(|node| node.name == trigger.http.node) {
+                errors.push(format!(
+                    "{label}: node {:?} is not one of the configured nodes",
+                    trigger.http.node
+                ));
+            }
+            if trigger.http.hosts.is_empty() {
+                errors.push(format!("{label}: at least one host is required"));
+            }
+            let mut seen_hostnames: HashSet<String> = HashSet::new();
+            for host in &trigger.http.hosts {
+                let host_label = format!("{label} host {:?}", host.hostname);
+                if host.hostname.is_empty() || host.hostname.contains([' ', '/']) {
+                    errors.push(format!(
+                        "{host_label}: hostname must be a non-empty bare hostname"
+                    ));
+                } else if !seen_hostnames.insert(host.hostname.clone()) {
+                    errors.push(format!("{label}: duplicate hostname {:?}", host.hostname));
+                }
+                if let Err(err) = parse_target_addr(&host.target, &host_label) {
+                    errors.push(err);
+                }
+                for route in &host.path_routes {
+                    if !route.prefix.starts_with('/') {
+                        errors.push(format!(
+                            "{host_label} path route {:?}: prefix must start with '/'",
+                            route.prefix
+                        ));
+                    }
+                    if let Err(err) = parse_target_addr(&route.target, &host_label) {
+                        errors.push(err);
+                    }
+                }
+            }
+            for path in &trigger.http.cached_paths {
+                if !path.starts_with('/') {
+                    errors.push(format!("{label} cachedPaths {path:?}: must start with '/'"));
+                }
+            }
+        }
+
+        // Duplicate listen ports across every listener in the configuration.
+        listen_ports.sort_by_key(|(port, _)| *port);
+        for window in listen_ports.windows(2) {
+            let (port_a, what_a) = (&window[0].0, &window[0].1);
+            let (port_b, what_b) = (&window[1].0, &window[1].1);
+            if port_a == port_b {
+                errors.push(format!(
+                    "duplicate listen port {port_a}: used by both {what_a} and {what_b}"
+                ));
             }
         }
 
@@ -1000,8 +1140,212 @@ nodes:
     ready:
       kubernetesNodeReady: true
     kubernetesNode: worker-2
+triggers:
+  - http:
+      listen: "0.0.0.0:8080"
+      node: desktop
+      wakeMode: wakePage
+      hosts:
+        - hostname: app.example
+          target: "192.0.2.30:8000"
+          pathRoutes:
+            - prefix: /api
+              target: "192.0.2.30:9000"
+      cachedPaths:
+        - /api/health
+      cachedPathDefaults:
+        /api/health: '{{"status": "starting"}}'
 "#
         );
         assert!(parse(&text).is_ok());
+    }
+
+    #[test]
+    fn http_trigger_parses_with_defaults() {
+        // Ports the NodeGroupBackend/PathRoute parsing of wol_proxy/config.py
+        // (hostname -> target, path prefix overrides, cached paths/defaults).
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+triggers:
+  - http:
+      listen: "0.0.0.0:8080"
+      node: desktop
+      hosts:
+        - hostname: app.example
+          target: "192.0.2.30:8000"
+"#
+        );
+        let config = parse(&text).expect("valid");
+        let trigger = config.triggers[0].http.clone();
+        assert_eq!(trigger.listen, "0.0.0.0:8080");
+        assert_eq!(trigger.wake_mode, WakeMode::Blocking);
+        assert_eq!(trigger.hosts.len(), 1);
+        assert_eq!(trigger.hosts[0].target, "192.0.2.30:8000");
+        assert!(trigger.cached_paths.is_empty());
+        assert!(trigger.cached_path_defaults.is_empty());
+        // Path routes resolve: first prefix match wins, else the host target.
+        assert_eq!(trigger.hosts[0].resolve_target("/other"), "192.0.2.30:8000");
+        let mut with_routes = trigger.hosts[0].clone();
+        with_routes
+            .path_routes
+            .push(crate::config::PathRouteConfig {
+                prefix: "/api".to_string(),
+                target: "192.0.2.30:9000".to_string(),
+            });
+        assert_eq!(with_routes.resolve_target("/api/v1"), "192.0.2.30:9000");
+        // Prefix matching is plain string prefixing, like Python's
+        // `path.startswith(route.prefix)` — `/apidocs` matches `/api`.
+        assert_eq!(with_routes.resolve_target("/apidocs"), "192.0.2.30:9000");
+        assert_eq!(with_routes.resolve_target("/other"), "192.0.2.30:8000");
+    }
+
+    #[test]
+    fn trigger_node_and_targets_are_validated() {
+        let base = || {
+            format!(
+                r#"
+apiVersion: {API_VERSION}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+triggers:
+  - http:
+      listen: "0.0.0.0:8080"
+      node: desktop
+      hosts:
+        - hostname: app.example
+          target: "192.0.2.30:8000"
+"#
+            )
+        };
+
+        // Unknown node reference.
+        let errors = parse(&base().replace("node: desktop", "node: missing")).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("not one of the configured nodes")),
+            "{errors:?}"
+        );
+
+        // Trigger port colliding with the admin listener.
+        let text = format!(
+            "admin:\n  listen: \"0.0.0.0:8080\"\n{}",
+            base().trim_start_matches('\n')
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("duplicate listen port 8080")),
+            "{errors:?}"
+        );
+
+        // Implicit bind address is rejected (host is required).
+        let errors = parse(&base().replace("0.0.0.0:8080", ":8080")).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("listen") && e.contains("host")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn trigger_hosts_and_paths_are_validated() {
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+triggers:
+  - http:
+      listen: "0.0.0.0:8080"
+      node: desktop
+      hosts:
+        - hostname: app.example
+          target: "192.0.2.30:8000"
+        - hostname: app.example
+          target: "192.0.2.31:8000"
+        - hostname: other.example
+          target: "not-a-target"
+          pathRoutes:
+            - prefix: api
+              target: "192.0.2.31:9000"
+"#
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("duplicate hostname")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("not-a-target") || e.contains("missing port")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("prefix must start with '/'")),
+            "{errors:?}"
+        );
+
+        // No hosts at all is rejected.
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+triggers:
+  - http:
+      listen: "0.0.0.0:8080"
+      node: desktop
+      hosts: []
+"#
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("at least one host")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_wake_mode_is_rejected() {
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+triggers:
+  - http:
+      listen: "0.0.0.0:8080"
+      node: desktop
+      wakeMode: teleport
+      hosts:
+        - hostname: app.example
+          target: "192.0.2.30:8000"
+"#
+        );
+        assert!(parse(&text).is_err());
     }
 }

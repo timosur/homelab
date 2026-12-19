@@ -51,6 +51,46 @@ After the wake packet was sent, every configured readiness check must pass:
 With no `ready` section the node counts as ready as soon as the packet was
 sent.
 
+### Triggers (HTTP)
+
+`triggers` entries bind HTTP listeners that wake a configured `node` on demand
+and reverse-proxy requests to it. Requests are routed by the `Host` header
+(port stripped); `pathRoutes` override the upstream target per path prefix.
+The listener serves `GET /wol-proxy/status` (`{"state": "sleeping|waking|ready",
+"node": ...}`) on every trigger port.
+
+```yaml
+triggers:
+  - http:
+      listen: "0.0.0.0:8080"   # required, explicit host:port
+      node: desktop            # must name a configured node
+      wakeMode: wakePage       # blocking (default) | wakePage
+      hosts:
+        - hostname: app.example
+          target: "192.0.2.30:8000"
+          pathRoutes:
+            - prefix: /api
+              target: "192.0.2.30:9000"
+      cachedPaths: [/api/health]
+      cachedPathDefaults:
+        /api/health: '{"status": "starting"}'
+```
+
+- `wakeMode: blocking` — the request waits until the node is ready (or the
+  wake times out), then is proxied.
+- `wakeMode: wakePage` — GET requests get a wake-up page (strings
+  configurable via `wakePage`, English defaults) that polls
+  `/wol-proxy/status` and reloads when the node is ready; other requests get
+  `503` with `Retry-After: 5`.
+- `cachedPaths` — GET requests to these paths are served from the last
+  successful upstream response while the node is asleep, seeded from
+  `cachedPathDefaults`.
+- WebSocket requests are relayed with subprotocol negotiation; hop-by-hop
+  headers are stripped in both directions and request/response bodies are
+  capped at 100 MiB.
+- If the upstream cannot be reached after the node is ready, the proxy
+  answers `502 Upstream service unavailable`.
+
 ### Validation
 
 `validate` reports every problem at once: duplicate node names, duplicate MAC

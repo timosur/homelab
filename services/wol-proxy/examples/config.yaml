@@ -46,3 +46,26 @@ nodes:
     ready:
       kubernetesNodeReady: true
     kubernetesNode: homelab-arm-media
+
+triggers:
+  # HTTP listener that wakes `desktop` on demand and reverse-proxies to it.
+  - http:
+      listen: "0.0.0.0:8080"
+      node: desktop
+      # blocking: requests wait for the node. wakePage: GET requests get a
+      # wake-up page that polls /wol-proxy/status; others get 503 + Retry-After.
+      wakeMode: wakePage
+      hosts:
+        # Requests are routed by the Host header (port stripped).
+        - hostname: app.example
+          target: "192.0.2.30:8000"
+          # Path-prefix overrides, first match wins.
+          pathRoutes:
+            - prefix: /api
+              target: "192.0.2.30:9000"
+      # GET requests to these paths are served from the last successful
+      # upstream response while the node is asleep.
+      cachedPaths:
+        - /api/health
+      cachedPathDefaults:
+        /api/health: '{"status": "starting"}'
