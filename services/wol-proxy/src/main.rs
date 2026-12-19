@@ -6,14 +6,17 @@
 //! - `validate <config>` — parse and validate a configuration file.
 //! - `wake <node>` — wake one configured node from the CLI.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
+mod activity;
 mod admin;
 mod agent;
 mod config;
+mod http;
 mod metrics;
 mod node;
 mod readiness;
@@ -102,11 +105,72 @@ async fn serve(path: &Path) -> Result<(), String> {
         .as_ref()
         .map(|admin| admin.listen.clone())
         .unwrap_or_else(|| config::DEFAULT_ADMIN_LISTEN.to_string());
+    let agent_settings = agent_client_settings(&config)?;
+    let activity = Arc::new(crate::activity::InMemoryActivity::new());
+
+    // One task per configured HTTP trigger; every listener shares the same
+    // `Node` state machines (single-flight per node). Bind failures surface
+    // as task errors and fail the whole serve loop below.
+    let nodes: HashMap<String, Node> = config
+        .nodes
+        .iter()
+        .map(|node| {
+            (
+                node.name.clone(),
+                Node::new(node.clone(), agent_settings.clone()),
+            )
+        })
+        .collect();
+    let mut triggers: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
+    for trigger in &config.triggers {
+        let node = nodes
+            .get(&trigger.http.node)
+            .cloned()
+            .ok_or_else(|| format!("trigger node {:?} is not configured", trigger.http.node))?;
+        let http_config = trigger.http.clone();
+        let activity = activity.clone();
+        triggers.spawn(async move { http::serve(http_config, node, activity).await });
+    }
+
     tracing::info!(
         nodes = config.nodes.len(),
-        "wol-proxy serve starting (admin endpoints only in stage 1)"
+        triggers = config.triggers.len(),
+        "wol-proxy serve starting"
     );
-    admin::serve(&listen).await
+    let listen_for_task = listen.clone();
+    let mut admin_task = tokio::spawn(async move { admin::serve(&listen_for_task).await });
+
+    // Fail fast: if the admin server or any trigger listener dies, the
+    // process exits with its error (a bind failure surfaces immediately).
+    // With triggers configured, shut them all down before returning.
+    let outcome = if triggers.is_empty() {
+        admin_task
+            .await
+            .map_err(|_| "admin task panicked".to_string())?
+    } else {
+        let outcome = loop {
+            tokio::select! {
+                admin_result = &mut admin_task => {
+                    // Break (not `?`) so the cleanup below always runs.
+                    match admin_result {
+                        Ok(outcome) => break outcome,
+                        Err(_) => break Err("admin task panicked".to_string()),
+                    }
+                }
+                trigger_result = triggers.join_next() => match trigger_result {
+                    Some(Ok(Err(err))) => break Err(format!("http trigger failed: {err}")),
+                    Some(Err(_)) => break Err("http trigger task panicked".to_string()),
+                    // A listener ended cleanly or the set drained: keep going.
+                    _ => continue,
+                },
+            }
+        };
+        admin_task.abort();
+        triggers.abort_all();
+        while triggers.join_next().await.is_some() {}
+        outcome
+    };
+    outcome
 }
 
 async fn agent_cmd(path: &Path) -> Result<(), String> {
