@@ -87,7 +87,11 @@ fn kubernetes_api() -> Option<&'static KubernetesClient> {
 
 fn build_kubernetes_client() -> Option<KubernetesClient> {
     let api = in_cluster_api()?;
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(5));
+    let mut builder = reqwest::Client::builder()
+        // The Kubernetes API server is a cluster-internal address; a proxy
+        // advertised in the environment must never intercept it.
+        .no_proxy()
+        .timeout(Duration::from_secs(5));
     if let Some(ca) = &api.ca_cert {
         match reqwest::Certificate::from_pem(ca.as_bytes()) {
             Ok(cert) => {

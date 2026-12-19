@@ -104,7 +104,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let health = client
             .get(format!("http://{addr}/healthz"))
             .send()

@@ -111,6 +111,9 @@ impl TriggerState {
             // Mirror the Python proxy: a connect timeout, no total timeout —
             // streaming responses may run forever.
             .connect_timeout(Duration::from_secs(10))
+            // The upstream targets are in-cluster/LAN services; a proxy
+            // advertised in the environment must never intercept them.
+            .no_proxy()
             .build()
             .map_err(|err| format!("http trigger client: {err}"))?;
         Ok(TriggerState {
@@ -661,6 +664,15 @@ mod tests {
     /// Response header the fake upstreams add, to check response relay.
     const HEADER_FOR_TEST: &str = "x-test-header";
 
+    /// A reqwest client that ignores any `HTTP_PROXY`/`HTTPS_PROXY` the
+    /// environment advertises: every test target is a loopback listener.
+    fn test_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("reqwest client builds")
+    }
+
     fn wake_ok(_: Arc<NodeConfig>) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
@@ -730,7 +742,7 @@ mod tests {
             vec![],
         )
         .await;
-        let client = reqwest::Client::new();
+        let client = test_client();
         let response = client
             .get(format!("{base}/anything"))
             .header("host", "missing.example")
@@ -754,7 +766,7 @@ mod tests {
             vec![],
         )
         .await;
-        let client = reqwest::Client::new();
+        let client = test_client();
         // Sleeping before the first wake.
         let response = client
             .get(format!("{base}{STATUS_PATH}"))
@@ -788,7 +800,7 @@ mod tests {
             vec![],
         )
         .await;
-        let client = reqwest::Client::new();
+        let client = test_client();
         let response = client
             .get(format!("{base}/anything"))
             .header("host", "app.example")
@@ -816,7 +828,7 @@ mod tests {
             vec![],
         )
         .await;
-        let client = reqwest::Client::new();
+        let client = test_client();
         let response = client
             .get(format!("{base}/anything"))
             .header("host", "app.example")
@@ -842,7 +854,7 @@ mod tests {
             vec![],
         )
         .await;
-        let client = reqwest::Client::new();
+        let client = test_client();
         // GET: the wake page (which polls /wol-proxy/status).
         let response = client
             .get(format!("{base}/anything"))
@@ -895,7 +907,7 @@ mod tests {
             .unwrap()
             .insert("/api/health".to_string(), r#"{"status": "ok"}"#.to_string());
 
-        let client = reqwest::Client::new();
+        let client = test_client();
         let response = client
             .get(format!("{base}/api/health"))
             .header("host", "app.example")
@@ -976,7 +988,7 @@ mod tests {
         let node = Node::with_fns(node_config(), wake_ok, always_ready);
         let (base, _state) = start_trigger(WakeMode::Blocking, node, vec![host], vec![]).await;
 
-        let client = reqwest::Client::new();
+        let client = test_client();
         let response = client
             .get(format!("{base}/api/v1/items?page=2"))
             .header("host", "app.example")
@@ -1025,7 +1037,7 @@ mod tests {
         )
         .await;
 
-        let client = reqwest::Client::new();
+        let client = test_client();
         let response = client
             .get(format!("{base}/x"))
             .header("host", "app.example")
@@ -1095,7 +1107,7 @@ mod tests {
         )
         .await;
 
-        let client = reqwest::Client::new();
+        let client = test_client();
         let response = client
             .get(format!("{base}/stream"))
             .header("host", "app.example")
