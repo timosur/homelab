@@ -65,11 +65,16 @@ enum InnerState {
 }
 
 impl Node {
-    /// Build a node from configuration with the real wake and readiness chains.
-    pub fn new(config: NodeConfig) -> Node {
+    /// Build a node from configuration with the real wake and readiness
+    /// chains. `agent` carries the agent endpoints and token the `wol-agent`
+    /// method needs.
+    pub fn new(config: NodeConfig, agent: Arc<crate::wake::AgentClientSettings>) -> Node {
         Node {
             inner: Arc::new(Inner {
-                wake: Arc::new(|config| Box::pin(crate::wake::wake_node(config))),
+                wake: Arc::new(move |config| {
+                    let agent = agent.clone();
+                    Box::pin(async move { crate::wake::wake_node(config, &agent).await })
+                }),
                 ready: Arc::new(|config| {
                     Box::pin(async move { crate::readiness::node_ready(&config).await })
                 }),

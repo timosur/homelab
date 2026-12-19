@@ -13,12 +13,12 @@ use crate::config::{NodeConfig, WakeMethod};
 use crate::{metrics, wol};
 
 /// Try every configured wake method in order until one succeeds.
-pub async fn wake_node(config: Arc<NodeConfig>) -> Result<(), String> {
+pub async fn wake_node(config: Arc<NodeConfig>, agent: &AgentClientSettings) -> Result<(), String> {
     let methods = config.wake.clone();
     let mut errors = Vec::new();
     for method in &methods {
         metrics::record_attempt(&config.name, method.name());
-        match wake_with(config.clone(), method).await {
+        match wake_with(config.clone(), method, agent).await {
             Ok(()) => {
                 metrics::record_success(&config.name);
                 return Ok(());
@@ -41,10 +41,14 @@ pub async fn wake_node(config: Arc<NodeConfig>) -> Result<(), String> {
     ))
 }
 
-async fn wake_with(config: Arc<NodeConfig>, method: &WakeMethod) -> Result<(), String> {
+async fn wake_with(
+    config: Arc<NodeConfig>,
+    method: &WakeMethod,
+    agent: &AgentClientSettings,
+) -> Result<(), String> {
     match method {
         WakeMethod::WolUdp => wake_udp(&config).await,
-        WakeMethod::WolAgent => wake_agent(&config).await,
+        WakeMethod::WolAgent => wake_agent(&config, agent).await,
         WakeMethod::SshRelay {
             host,
             user,
@@ -75,12 +79,33 @@ async fn wake_udp(config: &NodeConfig) -> Result<(), String> {
         .map_err(|err| format!("wol-udp send to {broadcast}:9 failed: {err}"))
 }
 
+/// The agent endpoints and bearer token the `wol-agent` wake method needs.
+/// Built once at startup from the configuration and passed into the wake
+/// path (no process-global state, so tests never share settings).
+#[derive(Debug, Clone, Default)]
+pub struct AgentClientSettings {
+    /// Agent base URLs, tried in order.
+    pub urls: Vec<String>,
+    /// Bearer token for `POST /v1/wake`.
+    pub token: Option<String>,
+}
+
+impl AgentClientSettings {
+    /// The token, or a clear error when none is configured.
+    fn token(&self) -> Result<&str, String> {
+        self.token
+            .as_deref()
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| "no agent bearer token configured".to_string())
+    }
+}
+
 /// Call the first reachable `wol-agent` with the bearer token.
-async fn wake_agent(config: &NodeConfig) -> Result<(), String> {
-    let urls = agent_urls()?;
-    if urls.is_empty() {
+async fn wake_agent(config: &NodeConfig, agent: &AgentClientSettings) -> Result<(), String> {
+    if agent.urls.is_empty() {
         return Err("no agent.urls configured".to_string());
     }
+    let token = agent.token()?;
     let mac = crate::config::parse_mac(&config.mac)
         .ok_or_else(|| format!("invalid MAC {:?}", config.mac))?;
     let body = serde_json::json!({
@@ -92,11 +117,11 @@ async fn wake_agent(config: &NodeConfig) -> Result<(), String> {
         .build()
         .map_err(|err| format!("cannot build HTTP client: {err}"))?;
     let mut errors = Vec::new();
-    for url in &urls {
+    for url in &agent.urls {
         let wake_url = format!("{}/v1/wake", url.trim_end_matches('/'));
         let result = client
             .post(&wake_url)
-            .bearer_auth(agent_token()?)
+            .bearer_auth(token)
             .json(&body)
             .send()
             .await;
@@ -107,39 +132,6 @@ async fn wake_agent(config: &NodeConfig) -> Result<(), String> {
         }
     }
     Err(errors.join("; "))
-}
-
-fn agent_urls() -> Result<Vec<String>, String> {
-    // Read from the process configuration; set at startup by main.
-    let urls = AGENT_URLS
-        .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_default();
-    Ok(urls)
-}
-
-fn agent_token() -> Result<String, String> {
-    let token = AGENT_TOKEN
-        .lock()
-        .map(|guard| guard.clone().unwrap_or_default())
-        .unwrap_or_default();
-    if token.is_empty() {
-        return Err("no agent bearer token configured".to_string());
-    }
-    Ok(token)
-}
-
-static AGENT_URLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-static AGENT_TOKEN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-/// Publish the agent settings for the `wol-agent` wake method (called from main).
-pub fn set_agent_settings(urls: Vec<String>, token: Option<String>) {
-    if let Ok(mut guard) = AGENT_URLS.lock() {
-        *guard = urls;
-    }
-    if let Ok(mut guard) = AGENT_TOKEN.lock() {
-        *guard = token;
-    }
 }
 
 /// SSH relay: run `wakeonlan` on the relay host with strict host keys.
@@ -397,7 +389,6 @@ mod tests {
 
     #[tokio::test]
     async fn agent_without_configuration_fails_cleanly() {
-        set_agent_settings(Vec::new(), None);
         let config = Arc::new(crate::config::NodeConfig {
             name: "desktop".to_string(),
             mac: "02:00:00:00:00:01".to_string(),
@@ -408,16 +399,26 @@ mod tests {
             wake_timeout_seconds: 5,
             ready_poll_seconds: 1,
         });
-        assert!(wake_agent(&config).await.is_err());
+        // No urls: fails before any request.
+        assert!(wake_agent(&config, &AgentClientSettings::default())
+            .await
+            .is_err());
+        // A url but no token: fails with a clear error, no request.
+        let settings = AgentClientSettings {
+            urls: vec!["http://127.0.0.1:1".to_string()],
+            token: None,
+        };
+        let err = wake_agent(&config, &settings).await.unwrap_err();
+        assert!(err.contains("bearer token"), "{err}");
     }
 
     #[tokio::test]
     async fn wake_tries_methods_in_order_until_one_succeeds() {
         // wol-udp to 127.0.0.1 works locally; put a failing agent first.
-        set_agent_settings(
-            vec!["http://127.0.0.1:1".to_string()],
-            Some("t".to_string()),
-        );
+        let settings = AgentClientSettings {
+            urls: vec!["http://127.0.0.1:1".to_string()],
+            token: Some("t".to_string()),
+        };
         let config = Arc::new(crate::config::NodeConfig {
             name: "desktop".to_string(),
             mac: "02:00:00:00:00:01".to_string(),
@@ -429,6 +430,6 @@ mod tests {
             ready_poll_seconds: 1,
         });
         // The agent fails (nothing listening), wol-udp succeeds locally.
-        assert!(wake_node(config).await.is_ok());
+        assert!(wake_node(config, &settings).await.is_ok());
     }
 }

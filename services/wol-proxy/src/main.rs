@@ -7,6 +7,7 @@
 //! - `wake <node>` — wake one configured node from the CLI.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
@@ -94,7 +95,6 @@ fn validate(path: &Path) -> Result<(), String> {
 
 async fn serve(path: &Path) -> Result<(), String> {
     let config = Config::load(path)?;
-    publish_agent_settings(&config);
     metrics::init();
     let listen = config
         .admin
@@ -119,7 +119,7 @@ async fn agent_cmd(path: &Path) -> Result<(), String> {
 
 async fn wake_cmd(path: &Path, node_name: &str) -> Result<(), String> {
     let config = Config::load(path)?;
-    publish_agent_settings(&config);
+    let agent = agent_client_settings(&config);
     metrics::init();
     let node = config
         .nodes
@@ -136,7 +136,7 @@ async fn wake_cmd(path: &Path, node_name: &str) -> Result<(), String> {
                     .join(", ")
             )
         })?;
-    let node = Node::new(node.clone());
+    let node = Node::new(node.clone(), agent);
     match node.wake().await {
         Ok(()) => {
             println!("node {node_name:?} is ready");
@@ -146,7 +146,8 @@ async fn wake_cmd(path: &Path, node_name: &str) -> Result<(), String> {
     }
 }
 
-fn publish_agent_settings(config: &Config) {
+/// Build the `wol-agent` client settings from the configuration.
+fn agent_client_settings(config: &Config) -> Arc<wake::AgentClientSettings> {
     let (urls, token) = config.agent.as_ref().map_or((Vec::new(), None), |agent| {
         let token = agent.token.clone().or_else(|| {
             agent
@@ -157,5 +158,5 @@ fn publish_agent_settings(config: &Config) {
         });
         (agent.urls.clone(), token.filter(|token| !token.is_empty()))
     });
-    wake::set_agent_settings(urls, token);
+    Arc::new(wake::AgentClientSettings { urls, token })
 }
