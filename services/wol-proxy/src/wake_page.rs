@@ -42,8 +42,9 @@ impl Default for WakePage {
 }
 
 /// Render the page for the app name shown in the title. All user-controlled
-/// strings are embedded as JSON string literals, which also escapes HTML and
-/// quote characters safely inside the `<script>` block.
+/// strings are embedded as JSON string literals; the JSON is additionally
+/// escaped so that `<`, `>` and `&` become JSON unicode escapes (`\u003c`
+/// &c.), which no config value can use to terminate the `<script>` block.
 pub fn render(page: &WakePage, app_name: &str) -> String {
     let app_title = escape_html(&format!("{} \u{2013} {app_name}", page.title));
     let strings = serde_json::json!({
@@ -54,6 +55,14 @@ pub fn render(page: &WakePage, app_name: &str) -> String {
         "wakingText": page.waking_text,
         "sleepingText": page.sleeping_text,
     });
+    // Serialize and neutralize the HTML-significant characters: inside a
+    // <script> block a literal "</script>" in a config value would end the
+    // block regardless of the JSON quotes.
+    let strings = serde_json::to_string(&strings)
+        .expect("string map serializes to JSON")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026");
     format!(
         r#"<!DOCTYPE html>
 <html lang="{lang}">
@@ -173,9 +182,10 @@ mod tests {
         };
         let html = render(&page, "app.example");
         assert!(html.contains(r#"lang="de""#), "{html}");
-        // JSON string literals keep quotes and markup inert.
+        // JSON string literals keep quotes inert; <, > and & are JSON
+        // unicode escapes so no value can break out of the <script> block.
         assert!(
-            html.contains(r#""title":"Startet <b>gerade</b>""#),
+            html.contains(r#""title":"Startet \u003cb\u003egerade\u003c/b\u003e""#),
             "{html}"
         );
         assert!(html.contains("Warte"), "{html}");
@@ -183,6 +193,25 @@ mod tests {
         let escaped = render(&WakePage::default(), "<script>alert(1)</script>");
         assert!(!escaped.contains("<title><script>"), "{escaped}");
         assert!(escaped.contains("&lt;script&gt;"), "{escaped}");
+    }
+
+    #[test]
+    fn script_closing_config_strings_cannot_escape_the_script_block() {
+        // A config value containing "</script>" would terminate the page's
+        // script block unless serialized as a JSON unicode escape.
+        let page = WakePage {
+            text: "evil </script><script>alert(1)</script>".to_string(),
+            ..WakePage::default()
+        };
+        let html = render(&page, "app.example");
+        assert!(
+            !html.contains("</script><script>alert(1)</script>"),
+            "raw tag sequence must not appear in the page: {html}"
+        );
+        assert!(
+            html.contains(r"\u003c/script\u003e"),
+            "the sequence must be escaped: {html}"
+        );
     }
 
     #[test]
