@@ -215,23 +215,33 @@ impl Node {
         }
     }
 
-    /// Send the wake packet(s), then wait for readiness.
+    /// Send the wake packet(s), then wait for readiness. The whole run —
+    /// including every readiness check, which may block on network calls —
+    /// is bounded by `wakeTimeoutSeconds`, so no single hung check can hold
+    /// the node in `Waking` forever.
     async fn run(&self) -> Result<(), WakeError> {
-        let config = Arc::new(self.inner.config.clone());
-        (self.inner.wake)(config.clone())
-            .await
-            .map_err(WakeError::Failed)?;
-        let deadline = tokio::time::Instant::now()
-            + std::time::Duration::from_secs(config.wake_timeout_seconds);
-        let poll = std::time::Duration::from_secs(config.ready_poll_seconds);
-        loop {
-            if (self.inner.ready)(config.clone()).await {
-                return Ok(());
+        let timeout = std::time::Duration::from_secs(self.inner.config.wake_timeout_seconds);
+        let run = async {
+            let config = Arc::new(self.inner.config.clone());
+            (self.inner.wake)(config.clone())
+                .await
+                .map_err(WakeError::Failed)?;
+            let deadline = tokio::time::Instant::now()
+                + std::time::Duration::from_secs(config.wake_timeout_seconds);
+            let poll = std::time::Duration::from_secs(config.ready_poll_seconds);
+            loop {
+                if (self.inner.ready)(config.clone()).await {
+                    return Ok(());
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(WakeError::Timeout(config.wake_timeout_seconds));
+                }
+                tokio::time::sleep(poll).await;
             }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(WakeError::Timeout(config.wake_timeout_seconds));
-            }
-            tokio::time::sleep(poll).await;
+        };
+        match tokio::time::timeout(timeout, run).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(WakeError::Timeout(self.inner.config.wake_timeout_seconds)),
         }
     }
 
@@ -278,6 +288,9 @@ impl Drop for WakeGuard {
         if matches!(*state, InnerState::Waking(_)) {
             // Dropping the waiters releases them with Interrupted.
             *state = InnerState::Sleeping;
+            // Reset the phase gauge: no wake is in flight anymore.
+            drop(state);
+            metrics::set_phase(self.inner.config.name.as_str(), 0);
         }
     }
 }

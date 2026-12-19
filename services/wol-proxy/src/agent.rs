@@ -9,8 +9,9 @@ use std::sync::Arc;
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
+    response::IntoResponse,
     routing::{get, post},
-    Json, Router,
+    Router,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -35,6 +36,10 @@ struct WakeResponse {
 struct Agent {
     token: String,
     default_broadcast: Option<String>,
+    /// Broadcast addresses this agent is allowed to send to. A caller may
+    /// not redirect the magic packet to arbitrary addresses: `None` allows
+    /// the configured default (and the limited broadcast) only.
+    allowed_broadcasts: Vec<std::net::Ipv4Addr>,
 }
 
 /// Run the agent server until shutdown.
@@ -49,6 +54,12 @@ pub async fn serve(config: &AgentConfig) -> Result<(), String> {
     let state = Arc::new(Agent {
         token,
         default_broadcast: config.default_broadcast.clone(),
+        allowed_broadcasts: config
+            .default_broadcast
+            .as_deref()
+            .and_then(|value| value.parse::<std::net::Ipv4Addr>().ok())
+            .into_iter()
+            .collect(),
     });
 
     let app = Router::new()
@@ -75,42 +86,64 @@ async fn healthz() -> StatusCode {
 async fn wake(
     State(agent): State<Arc<Agent>>,
     headers: HeaderMap,
-    Json(request): Json<WakeRequest>,
-) -> Result<Json<WakeResponse>, (StatusCode, Json<serde_json::Value>)> {
+    // Raw body: authenticate before parsing anything a caller sent.
+    body: axum::body::Bytes,
+) -> Result<axum::response::Response, axum::response::Response> {
     if !authorized(&headers, &agent.token) {
         tracing::warn!("agent rejected an unauthenticated wake request");
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "missing or invalid bearer token"})),
-        ));
+        return Err(unauthorized());
     }
+    let request: WakeRequest = serde_json::from_slice(&body)
+        .map_err(|err| bad_request(&format!("invalid JSON body: {err}")))?;
     let mac = crate::config::parse_mac(&request.mac)
         .ok_or_else(|| bad_request("mac must be six hex bytes"))?;
     let broadcast = match &request.broadcast {
-        Some(value) => value
-            .parse::<std::net::Ipv4Addr>()
-            .map_err(|_| bad_request("broadcast must be an IPv4 address"))?,
+        Some(value) => {
+            let broadcast = value
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|_| bad_request("broadcast must be an IPv4 address"))?;
+            // The agent only sends to its configured broadcast address(es);
+            // a caller cannot redirect the packet elsewhere.
+            if agent.allowed_broadcasts.contains(&broadcast) {
+                broadcast
+            } else {
+                return Err(bad_request(
+                    "broadcast is not one of the agent's configured addresses",
+                ));
+            }
+        }
         None => agent
             .default_broadcast
             .as_deref()
             .and_then(|value| value.parse().ok())
             .unwrap_or(std::net::Ipv4Addr::new(255, 255, 255, 255)),
     };
-    crate::wol::send_magic_packet(&mac, broadcast, 9)
-        .await
-        .map_err(|err| {
-            tracing::error!("agent could not send magic packet: {err}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": "could not send the magic packet"})),
-            )
-        })?;
+    if let Err(err) = crate::wol::send_magic_packet(&mac, broadcast, 9).await {
+        tracing::error!("agent could not send magic packet: {err}");
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error": "could not send the magic packet"})),
+        )
+            .into_response());
+    }
     tracing::info!(mac = %crate::config::format_mac(&mac), "agent sent magic packet");
-    Ok(Json(WakeResponse { status: "sent" }))
+    Ok(axum::Json(WakeResponse { status: "sent" }).into_response())
 }
 
-fn bad_request(message: &str) -> (StatusCode, Json<serde_json::Value>) {
-    (StatusCode::BAD_REQUEST, Json(json!({"error": message})))
+fn unauthorized() -> axum::response::Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        axum::Json(json!({"error": "missing or invalid bearer token"})),
+    )
+        .into_response()
+}
+
+fn bad_request(message: &str) -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        axum::Json(json!({"error": message})),
+    )
+        .into_response()
 }
 
 /// Bearer-token check with constant-time comparison.
@@ -165,7 +198,8 @@ mod tests {
     async fn agent_serves_healthz_and_rejects_unauthenticated_wake() {
         let state = Arc::new(Agent {
             token: "secret".to_string(),
-            default_broadcast: None,
+            default_broadcast: Some("127.0.0.1".to_string()),
+            allowed_broadcasts: vec!["127.0.0.1".parse().unwrap()],
         });
         let app = Router::new()
             .route("/healthz", get(healthz))
@@ -193,16 +227,56 @@ mod tests {
             .unwrap();
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
 
-        // Authorized request with a bogus broadcast target: the packet is sent
-        // (to 127.0.0.1 here) and the agent reports success.
+        // Authentication happens before body parsing: a garbage body without
+        // a token must not reveal a parse error.
+        let unauthenticated_garbage = client
+            .post(format!("http://{addr}/v1/wake"))
+            .body("not json at all")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauthenticated_garbage.status(), StatusCode::UNAUTHORIZED);
+
+        // Authorized request without a broadcast: the configured default is
+        // used (to 127.0.0.1 here) and the agent reports success.
         let ok = client
+            .post(format!("http://{addr}/v1/wake"))
+            .bearer_auth("secret")
+            .json(&json!({"mac": "02:00:00:00:00:01"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        // The configured broadcast address is accepted explicitly.
+        let ok_explicit = client
             .post(format!("http://{addr}/v1/wake"))
             .bearer_auth("secret")
             .json(&json!({"mac": "02:00:00:00:00:01", "broadcast": "127.0.0.1"}))
             .send()
             .await
             .unwrap();
-        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok_explicit.status(), StatusCode::OK);
+
+        // A broadcast outside the configured addresses is rejected.
+        let outside = client
+            .post(format!("http://{addr}/v1/wake"))
+            .bearer_auth("secret")
+            .json(&json!({"mac": "02:00:00:00:00:01", "broadcast": "192.0.2.255"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(outside.status(), StatusCode::BAD_REQUEST);
+
+        // With authentication, a bad body or MAC is a 400.
+        let garbage = client
+            .post(format!("http://{addr}/v1/wake"))
+            .bearer_auth("secret")
+            .body("not json at all")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(garbage.status(), StatusCode::BAD_REQUEST);
 
         let bad_mac = client
             .post(format!("http://{addr}/v1/wake"))

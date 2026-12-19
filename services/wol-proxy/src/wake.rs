@@ -47,7 +47,7 @@ async fn wake_with(
     agent: &AgentClientSettings,
 ) -> Result<(), String> {
     match method {
-        WakeMethod::WolUdp => wake_udp(&config).await,
+        WakeMethod::WolUdp => wake_udp(&config, agent).await,
         WakeMethod::WolAgent => wake_agent(&config, agent).await,
         WakeMethod::SshRelay {
             host,
@@ -58,6 +58,7 @@ async fn wake_with(
         } => {
             wake_ssh_relay(
                 &config,
+                agent,
                 host,
                 user,
                 key_path.as_deref(),
@@ -70,10 +71,13 @@ async fn wake_with(
 }
 
 /// Send the magic packet from this process as a UDP broadcast.
-async fn wake_udp(config: &NodeConfig) -> Result<(), String> {
+async fn wake_udp(config: &NodeConfig, agent: &AgentClientSettings) -> Result<(), String> {
     let mac = crate::config::parse_mac(&config.mac)
         .ok_or_else(|| format!("invalid MAC {:?}", config.mac))?;
-    let broadcast = wol::broadcast_for(config.broadcast.as_deref(), None);
+    let broadcast = wol::broadcast_for(
+        config.broadcast.as_deref(),
+        agent.default_broadcast.as_deref(),
+    );
     wol::send_magic_packet(&mac, broadcast, 9)
         .await
         .map_err(|err| format!("wol-udp send to {broadcast}:9 failed: {err}"))
@@ -88,6 +92,9 @@ pub struct AgentClientSettings {
     pub urls: Vec<String>,
     /// Bearer token for `POST /v1/wake`.
     pub token: Option<String>,
+    /// `agent.defaultBroadcast`: broadcast fallback for nodes without their
+    /// own, used by the udp and ssh methods.
+    pub default_broadcast: Option<String>,
 }
 
 impl AgentClientSettings {
@@ -142,6 +149,7 @@ async fn wake_agent(config: &NodeConfig, agent: &AgentClientSettings) -> Result<
 /// destination so nothing can be read as an ssh option.
 async fn wake_ssh_relay(
     config: &NodeConfig,
+    agent: &AgentClientSettings,
     host: &str,
     user: &str,
     key_path: Option<&str>,
@@ -151,7 +159,11 @@ async fn wake_ssh_relay(
     let mac = crate::config::parse_mac(&config.mac)
         .ok_or_else(|| format!("invalid MAC {:?}", config.mac))?;
     let mac_arg = crate::config::format_mac(&mac);
-    let broadcast = wol::broadcast_for(config.broadcast.as_deref(), None).to_string();
+    let broadcast = wol::broadcast_for(
+        config.broadcast.as_deref(),
+        agent.default_broadcast.as_deref(),
+    )
+    .to_string();
 
     let args = ssh_args(
         host,
@@ -360,6 +372,7 @@ mod tests {
         // time; parse_mac re-validates here.
         let result = wake_ssh_relay(
             &config,
+            &AgentClientSettings::default(),
             "192.0.2.10",
             "relay",
             None,
@@ -384,7 +397,9 @@ mod tests {
             wake_timeout_seconds: 5,
             ready_poll_seconds: 1,
         });
-        assert!(wake_udp(&config).await.is_err());
+        assert!(wake_udp(&config, &AgentClientSettings::default())
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -407,6 +422,7 @@ mod tests {
         let settings = AgentClientSettings {
             urls: vec!["http://127.0.0.1:1".to_string()],
             token: None,
+            default_broadcast: None,
         };
         let err = wake_agent(&config, &settings).await.unwrap_err();
         assert!(err.contains("bearer token"), "{err}");
@@ -418,6 +434,7 @@ mod tests {
         let settings = AgentClientSettings {
             urls: vec!["http://127.0.0.1:1".to_string()],
             token: Some("t".to_string()),
+            default_broadcast: None,
         };
         let config = Arc::new(crate::config::NodeConfig {
             name: "desktop".to_string(),

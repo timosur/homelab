@@ -149,12 +149,16 @@ async fn wake_cmd(path: &Path, node_name: &str) -> Result<(), String> {
 /// Build the `wol-agent` client settings from the configuration. Token-file
 /// problems are reported with the path and the I/O error.
 fn agent_client_settings(config: &Config) -> Result<Arc<wake::AgentClientSettings>, String> {
-    let (urls, token) = match config.agent.as_ref() {
-        None => (Vec::new(), None),
+    let (urls, token, default_broadcast) = match config.agent.as_ref() {
+        None => (Vec::new(), None, None),
         Some(agent) => {
             let token = crate::config::resolve_agent_token(agent)?;
-            (agent.urls.clone(), token)
+            (agent.urls.clone(), token, agent.default_broadcast.clone())
         }
     };
-    Ok(Arc::new(wake::AgentClientSettings { urls, token }))
+    Ok(Arc::new(wake::AgentClientSettings {
+        urls,
+        token,
+        default_broadcast,
+    }))
 }
