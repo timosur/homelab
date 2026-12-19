@@ -6,6 +6,10 @@
 # amd64 nodes, matching the amd64-only kubectl and helm downloads below.
 FROM node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7 AS node
 FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
+# Rust toolchain for building services/wol-proxy; trixie matches the Debian base
+# of the node image above.
+# TODO: pin digest
+FROM rust:1.100.1-slim-trixie AS rust
 
 FROM ghcr.io/prskr/dark-factory/claude-project@sha256:a30a807e4786a4cc12ded532879d9de9d0ba07d87381588cae011a71786da646
 
@@ -13,9 +17,17 @@ USER root
 
 COPY --from=node /usr/local /usr/local
 COPY --from=uv /uv /uvx /usr/local/bin/
+# The rust image keeps its toolchain in /usr/local/rustup and /usr/local/cargo;
+# copy both so the rustup/cargo shims work for every user.
+COPY --from=rust /usr/local/cargo /usr/local/cargo
+COPY --from=rust /usr/local/rustup /usr/local/rustup
+# COPY --from does not carry the source image's ENV, so set it here: rustup and
+# cargo locate their data via RUSTUP_HOME/CARGO_HOME, and the shims in
+# /usr/local/cargo/bin must be on PATH.
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ansible python3 python3-venv \
+    && apt-get install -y --no-install-recommends ansible python3 python3-venv gcc libc6-dev musl-tools \
     && rm -rf /var/lib/apt/lists/* \
     && curl --fail --location --silent --show-error \
         --output /usr/local/bin/kubectl \
@@ -30,6 +42,21 @@ RUN apt-get update \
     && rm /tmp/helm.tar.gz \
     && npm install --global @fission-ai/openspec@1.16.0 \
     && npm cache clean --force
+
+# rustfmt/clippy components and the musl target are installed as root so the
+# non-root user never downloads toolchain parts; gcc/libc6-dev/musl-tools (apt,
+# above) provide the linkers for the gnu and musl targets. /usr/local/rustup is
+# made world-readable and /usr/local/cargo world-writable - chosen over giving
+# the user a separate CARGO_HOME so there is one toolchain location and UID
+# 1000 can write /usr/local/cargo/registry (cargo fetch/build) as-is. The
+# version checks verify the shims and components resolve at build time.
+RUN rustup component add rustfmt clippy \
+    && rustup target add x86_64-unknown-linux-musl \
+    && chmod -R a+rX /usr/local/rustup \
+    && chmod -R a+rwX /usr/local/cargo \
+    && cargo --version \
+    && rustfmt --version \
+    && cargo clippy --version
 
 USER 1000:1000
 WORKDIR /workspace
