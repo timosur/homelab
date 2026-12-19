@@ -44,7 +44,7 @@ async fn kubernetes_node_ready(node_name: &str) -> bool {
     let url = format!("{}/api/v1/nodes/{node_name}", api.base);
     let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(5));
     if let Some(ca) = &api.ca_cert {
-        match reqwest::Certificate::from_pem(ca) {
+        match reqwest::Certificate::from_pem(ca.as_bytes()) {
             Ok(cert) => {
                 builder = builder
                     .add_root_certificate(cert)
@@ -106,6 +106,10 @@ fn in_cluster_api() -> Option<InClusterApi> {
 
 #[cfg(test)]
 mod tests {
+    // Ports the TCP health probe of Backend.check_health (wol_proxy/proxy.py:
+    // asyncio.open_connection with a timeout, False on any error); the Python
+    // suite exercised the probe through the wake-and-wait flow in
+    // tests/test_sandboxes.py (e.g. test_pending_sandbox_wakes_unready_node).
     use super::*;
 
     #[tokio::test]

@@ -133,6 +133,9 @@ pub fn render() -> Result<String, std::fmt::Error> {
 
 #[cfg(test)]
 mod tests {
+    // The Python service had no metrics endpoint; /metrics is new in the Rust
+    // rewrite per the approved design (wake activity counters and the node
+    // phase gauge). These tests assert registration and rendering.
     use super::*;
 
     #[test]

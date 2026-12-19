@@ -139,6 +139,11 @@ fn authorized(headers: &HeaderMap, token: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // The Python service had no agent endpoint (wol_proxy/server.py only
+    // exposed the wake proxy); the `wol-agent` HTTP relay with bearer auth is
+    // new in the Rust rewrite per the approved design. These tests assert the
+    // contract: bearer required, constant-time compare, strict request
+    // validation, and a successful send.
     use super::*;
 
     #[test]

@@ -13,7 +13,6 @@ use serde::Deserialize;
 pub const API_VERSION: &str = "wol-proxy.io/v1alpha1";
 pub const DEFAULT_ADMIN_LISTEN: &str = "0.0.0.0:9109";
 pub const DEFAULT_AGENT_LISTEN: &str = "0.0.0.0:9110";
-pub const DEFAULT_BROADCAST: &str = "255.255.255.255";
 pub const DEFAULT_WAKE_TIMEOUT_SECONDS: u64 = 120;
 pub const DEFAULT_READY_POLL_SECONDS: u64 = 3;
 

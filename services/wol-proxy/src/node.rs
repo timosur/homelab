@@ -16,6 +16,8 @@ use tokio::sync::oneshot;
 use crate::config::NodeConfig;
 use crate::metrics;
 
+// Return type of the `Node::phase` observation API; see there for context.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Sleeping,
@@ -101,12 +103,11 @@ impl Node {
         &self.inner.config.name
     }
 
-    pub fn config(&self) -> &NodeConfig {
-        &self.inner.config
-    }
-
     /// Current phase; safe to call from async code (the lock is never held
     /// across an await point).
+    ///
+    /// State-machine observation API; exercised by the unit tests below.
+    #[allow(dead_code)]
     pub fn phase(&self) -> Phase {
         match &*self.inner.state.lock().unwrap_or_else(|err| err.into_inner()) {
             InnerState::Sleeping => Phase::Sleeping,
@@ -116,6 +117,7 @@ impl Node {
     }
 
     /// Number of callers waiting on an in-flight wake (tests, status output).
+    #[allow(dead_code)]
     pub fn waiter_count(&self) -> usize {
         match &*self.inner.state.lock().unwrap_or_else(|err| err.into_inner()) {
             InnerState::Waking(waiters) => waiters.len(),

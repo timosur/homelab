@@ -60,6 +60,7 @@ async fn metrics() -> impl IntoResponse {
         ),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            [(axum::http::header::CONTENT_TYPE, METRICS_CONTENT_TYPE)],
             format!("metrics error: {err}"),
         ),
     }
