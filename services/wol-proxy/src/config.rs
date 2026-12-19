@@ -192,7 +192,10 @@ pub fn parse_target_addr(value: &str, what: &str) -> Result<ListenAddr, String> 
     if port == 0 {
         return Err(format!("{what} {value}: port must be between 1 and 65535"));
     }
-    Ok(ListenAddr { host: unbracket(host), port })
+    Ok(ListenAddr {
+        host: unbracket(host),
+        port,
+    })
 }
 
 fn split_host_port(value: &str) -> Result<(&str, u16), String> {
@@ -200,9 +203,9 @@ fn split_host_port(value: &str) -> Result<(&str, u16), String> {
         Some(parts) => parts,
         None => return Err(format!("missing port in {value:?} (expected host:port)")),
     };
-    let port: u16 = port
-        .parse()
-        .map_err(|_| format!("invalid port in {value:?} (expected a number between 1 and 65535)"))?;
+    let port: u16 = port.parse().map_err(|_| {
+        format!("invalid port in {value:?} (expected a number between 1 and 65535)")
+    })?;
     Ok((host, port))
 }
 
@@ -215,10 +218,7 @@ fn unbracket(host: &str) -> String {
 
 /// Parse a MAC address in `aa:bb:cc:dd:ee:ff` or `aa-bb-cc-dd-ee-ff` form.
 pub fn parse_mac(value: &str) -> Option<[u8; 6]> {
-    let hex: String = value
-        .chars()
-        .filter(|c| *c != ':' && *c != '-')
-        .collect();
+    let hex: String = value.chars().filter(|c| *c != ':' && *c != '-').collect();
     if hex.len() != 12 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
@@ -252,9 +252,13 @@ impl Config {
             .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
         let config: Config = serde_yaml::from_str(&text)
             .map_err(|err| format!("{}: invalid configuration: {err}", path.display()))?;
-        config
-            .validate()
-            .map_err(|errors| format!("{}: invalid configuration:\n{}", path.display(), errors.join("\n")))?;
+        config.validate().map_err(|errors| {
+            format!(
+                "{}: invalid configuration:\n{}",
+                path.display(),
+                errors.join("\n")
+            )
+        })?;
         Ok(config)
     }
 
@@ -297,7 +301,9 @@ impl Config {
             }
             if let Some(broadcast) = &agent.default_broadcast {
                 if parse_ipv4(broadcast).is_none() {
-                    errors.push(format!("agent defaultBroadcast {broadcast:?} must be an IPv4 address"));
+                    errors.push(format!(
+                        "agent defaultBroadcast {broadcast:?} must be an IPv4 address"
+                    ));
                 }
             }
         }
@@ -318,7 +324,9 @@ impl Config {
         for node in &self.nodes {
             let label = format!("node {:?}", node.name);
             if node.name.is_empty() || node.name.chars().any(char::is_whitespace) {
-                errors.push(format!("{label}: name must be a non-empty string without spaces"));
+                errors.push(format!(
+                    "{label}: name must be a non-empty string without spaces"
+                ));
             } else if !seen_names.insert(node.name.clone()) {
                 errors.push(format!("duplicate node name: {:?}", node.name));
             }
@@ -350,7 +358,11 @@ impl Config {
                 match method {
                     WakeMethod::WolUdp => {}
                     WakeMethod::WolAgent => {
-                        if self.agent.as_ref().map_or(true, |agent| agent.urls.is_empty()) {
+                        if self
+                            .agent
+                            .as_ref()
+                            .map_or(true, |agent| agent.urls.is_empty())
+                        {
                             errors.push(format!(
                                 "{label}: wake method wol-agent requires agent.urls to be configured"
                             ));
@@ -415,10 +427,15 @@ impl Config {
 }
 
 fn validate_agent_url(url: &str) -> Result<(), String> {
-    let parsed = url::Url::parse(url).map_err(|err| format!("{url:?} is not a valid URL: {err}"))?;
+    let parsed =
+        url::Url::parse(url).map_err(|err| format!("{url:?} is not a valid URL: {err}"))?;
     match parsed.scheme() {
         "http" | "https" => {}
-        other => return Err(format!("{url:?}: scheme must be http or https, got {other:?}")),
+        other => {
+            return Err(format!(
+                "{url:?}: scheme must be http or https, got {other:?}"
+            ))
+        }
     }
     if parsed.host_str().unwrap_or("").is_empty() {
         return Err(format!("{url:?}: host must not be empty"));
@@ -453,9 +470,7 @@ nodes:
     }
 
     fn node_yaml(body: &str) -> String {
-        format!(
-            "apiVersion: {API_VERSION}\nnodes:\n{body}"
-        )
+        format!("apiVersion: {API_VERSION}\nnodes:\n{body}")
     }
 
     #[test]
@@ -495,7 +510,10 @@ nodes:
     #[test]
     fn empty_config_is_rejected() {
         let errors = parse(&format!("apiVersion: {API_VERSION}\n")).unwrap_err();
-        assert!(errors.iter().any(|e| e.contains("at least one node")), "{errors:?}");
+        assert!(
+            errors.iter().any(|e| e.contains("at least one node")),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -517,7 +535,10 @@ nodes:
 "#,
         );
         let errors = parse(&text).unwrap_err();
-        assert!(errors.iter().any(|e| e.contains("wake method")), "{errors:?}");
+        assert!(
+            errors.iter().any(|e| e.contains("wake method")),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -631,15 +652,9 @@ nodes:
         assert!(parse_listen_addr("0.0.0.0:abc", "x").is_err()); // not a number
         assert!(parse_target_addr(":22", "x").is_err()); // empty host
         assert!(parse_target_addr("host:", "x").is_err()); // empty port
-        assert_eq!(
-            parse_listen_addr(":9109", "x").unwrap().host,
-            "0.0.0.0"
-        );
+        assert_eq!(parse_listen_addr(":9109", "x").unwrap().host, "0.0.0.0");
         assert_eq!(parse_target_addr("host:22", "x").unwrap().port, 22);
-        assert_eq!(
-            parse_listen_addr("[::1]:9109", "x").unwrap().host,
-            "::1"
-        );
+        assert_eq!(parse_listen_addr("[::1]:9109", "x").unwrap().host, "::1");
     }
 
     #[test]
@@ -686,7 +701,9 @@ nodes:
         );
         let errors = parse(&text).unwrap_err();
         assert!(
-            errors.iter().any(|e| e.contains("wol-agent requires agent.urls")),
+            errors
+                .iter()
+                .any(|e| e.contains("wol-agent requires agent.urls")),
             "{errors:?}"
         );
 
@@ -746,7 +763,10 @@ nodes:
         let errors = parse(&text).unwrap_err();
         assert!(errors.iter().any(|e| e.contains("host")), "{errors:?}");
         assert!(errors.iter().any(|e| e.contains("user")), "{errors:?}");
-        assert!(errors.iter().any(|e| e.contains("knownHosts")), "{errors:?}");
+        assert!(
+            errors.iter().any(|e| e.contains("knownHosts")),
+            "{errors:?}"
+        );
     }
 
     #[test]

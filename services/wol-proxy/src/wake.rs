@@ -34,7 +34,11 @@ pub async fn wake_node(config: Arc<NodeConfig>) -> Result<(), String> {
             }
         }
     }
-    Err(format!("all {} wake method(s) failed: {}", methods.len(), errors.join("; ")))
+    Err(format!(
+        "all {} wake method(s) failed: {}",
+        methods.len(),
+        errors.join("; ")
+    ))
 }
 
 async fn wake_with(config: Arc<NodeConfig>, method: &WakeMethod) -> Result<(), String> {
@@ -98,10 +102,7 @@ async fn wake_agent(config: &NodeConfig) -> Result<(), String> {
             .await;
         match result {
             Ok(response) if response.status().is_success() => return Ok(()),
-            Ok(response) => errors.push(format!(
-                "{wake_url} returned {}",
-                response.status()
-            )),
+            Ok(response) => errors.push(format!("{wake_url} returned {}", response.status())),
             Err(err) => errors.push(format!("{wake_url}: {err}")),
         }
     }
@@ -281,7 +282,10 @@ mod tests {
     #[tokio::test]
     async fn wake_tries_methods_in_order_until_one_succeeds() {
         // wol-udp to 127.0.0.1 works locally; put a failing agent first.
-        set_agent_settings(vec!["http://127.0.0.1:1".to_string()], Some("t".to_string()));
+        set_agent_settings(
+            vec!["http://127.0.0.1:1".to_string()],
+            Some("t".to_string()),
+        );
         let config = Arc::new(crate::config::NodeConfig {
             name: "desktop".to_string(),
             mac: "02:00:00:00:00:01".to_string(),

@@ -14,8 +14,8 @@ use crate::config::parse_listen_addr;
 /// state must not gate readiness; node phases are reported via `/metrics`).
 /// `/metrics` exposes the Prometheus registry.
 pub async fn serve(admin_listen: &str) -> Result<(), String> {
-    let listen = parse_listen_addr(admin_listen, "admin listen")
-        .map_err(|err| format!("admin: {err}"))?;
+    let listen =
+        parse_listen_addr(admin_listen, "admin listen").map_err(|err| format!("admin: {err}"))?;
 
     let app = Router::new()
         .route("/healthz", get(healthz))
@@ -39,10 +39,7 @@ async fn healthz() -> impl IntoResponse {
 }
 
 async fn readyz() -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        axum::Json(json!({"status": "ready"})),
-    )
+    (StatusCode::OK, axum::Json(json!({"status": "ready"})))
 }
 
 /// The metrics endpoint renders the Open Metrics text exposition. The classic

@@ -39,8 +39,8 @@ struct Agent {
 
 /// Run the agent server until shutdown.
 pub async fn serve(config: &AgentConfig) -> Result<(), String> {
-    let listen = parse_listen_addr(&config.listen, "agent listen")
-        .map_err(|err| format!("agent: {err}"))?;
+    let listen =
+        parse_listen_addr(&config.listen, "agent listen").map_err(|err| format!("agent: {err}"))?;
     let token = config
         .token
         .clone()
@@ -52,9 +52,7 @@ pub async fn serve(config: &AgentConfig) -> Result<(), String> {
                 .map(|token| token.trim().to_string())
         })
         .filter(|token| !token.is_empty())
-        .ok_or_else(|| {
-            "agent: a bearer token is required (token or tokenFile)".to_string()
-        })?;
+        .ok_or_else(|| "agent: a bearer token is required (token or tokenFile)".to_string())?;
 
     let state = Arc::new(Agent {
         token,

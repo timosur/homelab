@@ -37,8 +37,7 @@ pub enum WakeError {
 }
 
 /// The wake chain: send the packet(s) for this node.
-type WakeFn =
-    Arc<dyn Fn(Arc<NodeConfig>) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
+type WakeFn = Arc<dyn Fn(Arc<NodeConfig>) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
 /// The readiness check: true once the node accepts traffic again.
 type ReadyFn = Arc<dyn Fn(Arc<NodeConfig>) -> BoxFuture<'static, bool> + Send + Sync>;
 
@@ -82,10 +81,7 @@ impl Node {
     #[cfg(test)]
     pub fn with_fns(
         config: NodeConfig,
-        wake: impl Fn(Arc<NodeConfig>) -> BoxFuture<'static, Result<(), String>>
-        + Send
-        + Sync
-        + 'static,
+        wake: impl Fn(Arc<NodeConfig>) -> BoxFuture<'static, Result<(), String>> + Send + Sync + 'static,
         ready: impl Fn(Arc<NodeConfig>) -> BoxFuture<'static, bool> + Send + Sync + 'static,
     ) -> Node {
         Node {
@@ -108,7 +104,12 @@ impl Node {
     /// State-machine observation API; exercised by the unit tests below.
     #[allow(dead_code)]
     pub fn phase(&self) -> Phase {
-        match &*self.inner.state.lock().unwrap_or_else(|err| err.into_inner()) {
+        match &*self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+        {
             InnerState::Sleeping => Phase::Sleeping,
             InnerState::Waking(_) => Phase::Waking,
             InnerState::Ready => Phase::Ready,
@@ -118,7 +119,12 @@ impl Node {
     /// Number of callers waiting on an in-flight wake (tests, status output).
     #[allow(dead_code)]
     pub fn waiter_count(&self) -> usize {
-        match &*self.inner.state.lock().unwrap_or_else(|err| err.into_inner()) {
+        match &*self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+        {
             InnerState::Waking(waiters) => waiters.len(),
             InnerState::Sleeping | InnerState::Ready => 0,
         }
@@ -128,7 +134,11 @@ impl Node {
     /// first caller's wake and all receive the same outcome.
     pub async fn wake(&self) -> Result<(), WakeError> {
         let join = {
-            let mut state = self.inner.state.lock().unwrap_or_else(|err| err.into_inner());
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
             match &mut *state {
                 InnerState::Ready => return Ok(()),
                 InnerState::Waking(waiters) => {
@@ -165,8 +175,8 @@ impl Node {
         (self.inner.wake)(config.clone())
             .await
             .map_err(WakeError::Failed)?;
-        let deadline =
-            tokio::time::Instant::now() + std::time::Duration::from_secs(config.wake_timeout_seconds);
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(config.wake_timeout_seconds);
         let poll = std::time::Duration::from_secs(config.ready_poll_seconds);
         loop {
             if (self.inner.ready)(config.clone()).await {
@@ -183,7 +193,11 @@ impl Node {
     fn finish(&self, outcome: Result<(), WakeError>) {
         metrics::set_phase(self.name(), if outcome.is_ok() { 2 } else { 0 });
         let waiters = {
-            let mut state = self.inner.state.lock().unwrap_or_else(|err| err.into_inner());
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
             let previous = std::mem::replace(
                 &mut *state,
                 if outcome.is_ok() {
@@ -210,7 +224,11 @@ struct WakeGuard {
 
 impl Drop for WakeGuard {
     fn drop(&mut self) {
-        let mut state = self.inner.state.lock().unwrap_or_else(|err| err.into_inner());
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         if matches!(*state, InnerState::Waking(_)) {
             // Dropping the waiters releases them with Interrupted.
             *state = InnerState::Sleeping;
@@ -281,7 +299,11 @@ mod tests {
                 "every caller must succeed: {result:?}"
             );
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "wake must run exactly once");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "wake must run exactly once"
+        );
         assert_eq!(node.phase(), Phase::Ready);
     }
 
@@ -327,7 +349,11 @@ mod tests {
 
         let first = node.wake().await;
         assert!(matches!(first, Err(WakeError::Failed(_))));
-        assert_eq!(node.phase(), Phase::Sleeping, "state must return to Sleeping");
+        assert_eq!(
+            node.phase(),
+            Phase::Sleeping,
+            "state must return to Sleeping"
+        );
 
         let second = node.wake().await;
         assert!(second.is_ok());
