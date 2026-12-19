@@ -98,6 +98,15 @@ addresses, duplicate listen ports, unknown fields, bad addresses, missing
 references (`wol-agent` without `agent.urls`, `kubernetesNodeReady` without
 `kubernetesNode`).
 
+## Admin port
+
+`admin.listen` defaults to `0.0.0.0:9109`. It must stay on the pod IP (not
+`127.0.0.1`) so kubelet probes and Prometheus can reach it, but that means
+`/metrics` is served **unauthenticated** to anything that can reach the pod.
+Restrict access at the network layer: a NetworkPolicy that only allows the
+monitoring namespace (or the kubelet node subnet) to the admin port, and never
+expose it through an Ingress or `Service` of type `LoadBalancer`.
+
 ## Host power guard
 
 The host-side power guard (`host/power_guard.py`, `host/power_command.sh`) is
