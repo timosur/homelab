@@ -1,0 +1,47 @@
+# Example wol-proxy configuration (v1alpha1).
+
+apiVersion: wol-proxy.io/v1alpha1
+
+admin:
+  listen: "0.0.0.0:9109"
+
+agent:
+  listen: "0.0.0.0:9110"
+  # In Kubernetes, prefer tokenFile backed by a Secret; `token` is for local
+  # testing only.
+  tokenFile: /etc/wol-proxy/agent-token
+  defaultBroadcast: "192.0.2.255"
+  # Agents the wol-agent wake method calls, in order. The agent subcommand
+  # runs on always-on nodes with hostNetwork.
+  urls:
+    - http://192.0.2.10:9110
+
+nodes:
+  - name: desktop
+    mac: "30:9c:23:8a:30:e3"
+    broadcast: "192.0.2.255"
+    kubernetesNode: homelab-amd-desktop
+    wake:
+      # Tried in order until one succeeds.
+      - method: wol-udp
+      - method: wol-agent
+      - method: ssh-relay
+        host: "192.0.2.10"
+        user: relay
+        keyPath: /etc/wol-proxy/relay-key
+        # Host keys are always verified strictly against this file.
+        knownHosts: /etc/wol-proxy/known_hosts
+    ready:
+      # All configured checks must pass; remove a check to skip it.
+      tcp: "192.0.2.20:22"
+      kubernetesNodeReady: true
+    wakeTimeoutSeconds: 120
+    readyPollSeconds: 3
+
+  - name: media
+    mac: "02:00:00:00:00:02"
+    wake:
+      - method: wol-udp
+    ready:
+      kubernetesNodeReady: true
+    kubernetesNode: homelab-arm-media

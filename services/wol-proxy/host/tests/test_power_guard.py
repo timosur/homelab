@@ -1,10 +1,15 @@
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from wol_proxy.power_guard import GuardError, PowerGuard
+# The host guard lives outside the Python package; make its directory importable
+# so the tests run with: python3 -m unittest discover -s services/wol-proxy/host/tests
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from power_guard import GuardError, PowerGuard  # noqa: E402
 
 OWNER = "a" * 32
 OTHER = "b" * 32

@@ -1,0 +1,825 @@
+//! Versioned configuration (`apiVersion: wol-proxy.io/v1alpha1`) with validation.
+//!
+//! The configuration is fully generic: node names, IPs, MAC addresses, wake
+//! endpoints and timeouts all come from the file; nothing environment-specific
+//! is hard-coded.
+
+use std::collections::HashSet;
+use std::net::Ipv4Addr;
+use std::path::Path;
+
+use serde::Deserialize;
+
+pub const API_VERSION: &str = "wol-proxy.io/v1alpha1";
+pub const DEFAULT_ADMIN_LISTEN: &str = "0.0.0.0:9109";
+pub const DEFAULT_AGENT_LISTEN: &str = "0.0.0.0:9110";
+pub const DEFAULT_WAKE_TIMEOUT_SECONDS: u64 = 120;
+pub const DEFAULT_READY_POLL_SECONDS: u64 = 3;
+
+/// The whole configuration file.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(rename = "apiVersion")]
+    pub api_version: String,
+    #[serde(default)]
+    pub admin: Option<AdminConfig>,
+    #[serde(default)]
+    pub agent: Option<AgentConfig>,
+    #[serde(default)]
+    pub nodes: Vec<NodeConfig>,
+}
+
+/// Admin endpoints: `/healthz`, `/readyz`, `/metrics`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminConfig {
+    #[serde(default = "default_admin_listen")]
+    pub listen: String,
+}
+
+fn default_admin_listen() -> String {
+    DEFAULT_ADMIN_LISTEN.to_string()
+}
+
+/// Wake-agent endpoints. The `agent` subcommand binds `listen` and serves
+/// `POST /v1/wake`; `urls` lists the agents the `wol-agent` wake method calls.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+    #[serde(default = "default_agent_listen")]
+    pub listen: String,
+    /// Bearer token for `POST /v1/wake`; mutually required with `tokenFile`.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Path to a file holding the bearer token (preferred in Kubernetes).
+    #[serde(rename = "tokenFile", default)]
+    pub token_file: Option<String>,
+    /// Broadcast address the agent uses when a wake request does not carry one.
+    #[serde(rename = "defaultBroadcast", default)]
+    pub default_broadcast: Option<String>,
+    /// Agent base URLs the `wol-agent` wake method tries, in order.
+    #[serde(default)]
+    pub urls: Vec<String>,
+}
+
+fn default_agent_listen() -> String {
+    DEFAULT_AGENT_LISTEN.to_string()
+}
+
+/// One wakeable machine.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeConfig {
+    /// Unique name used in logs, metrics and the wake API.
+    pub name: String,
+    /// Wake-on-LAN MAC address of the machine's NIC.
+    pub mac: String,
+    /// Directed broadcast address for the magic packet (IPv4).
+    #[serde(default)]
+    pub broadcast: Option<String>,
+    /// Kubernetes node whose Ready condition gates the `kubernetesNodeReady`
+    /// readiness check.
+    #[serde(rename = "kubernetesNode", default)]
+    pub kubernetes_node: Option<String>,
+    /// Wake methods tried in order until one succeeds.
+    #[serde(default)]
+    pub wake: Vec<WakeMethod>,
+    /// Readiness checks run after the wake packet was sent.
+    #[serde(default)]
+    pub ready: Option<ReadyConfig>,
+    #[serde(rename = "wakeTimeoutSeconds", default = "default_wake_timeout")]
+    pub wake_timeout_seconds: u64,
+    #[serde(rename = "readyPollSeconds", default = "default_ready_poll")]
+    pub ready_poll_seconds: u64,
+}
+
+fn default_wake_timeout() -> u64 {
+    DEFAULT_WAKE_TIMEOUT_SECONDS
+}
+
+fn default_ready_poll() -> u64 {
+    DEFAULT_READY_POLL_SECONDS
+}
+
+/// Readiness checks; a node counts as ready when all configured checks pass.
+/// With no checks configured the node is ready as soon as the wake packet was
+/// sent (there is nothing to probe).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadyConfig {
+    /// TCP probe target, e.g. `192.0.2.20:22`.
+    #[serde(default)]
+    pub tcp: Option<String>,
+    /// Require the Kubernetes Node condition `Ready`.
+    #[serde(rename = "kubernetesNodeReady", default)]
+    pub kubernetes_node_ready: Option<bool>,
+}
+
+/// One way to send the wake signal; tried in configured order.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "method", rename_all = "kebab-case")]
+pub enum WakeMethod {
+    /// Send the magic packet as UDP from this process to `<broadcast>:9`.
+    WolUdp,
+    /// HTTPS/HTTP call to a `wol-proxy agent` with a bearer token.
+    WolAgent,
+    /// `ssh <host> wakeonlan -i <broadcast> <mac>` with strict host keys.
+    SshRelay {
+        host: String,
+        user: String,
+        #[serde(rename = "keyPath", default)]
+        key_path: Option<String>,
+        /// known_hosts file; host keys are always verified strictly.
+        #[serde(rename = "knownHosts")]
+        known_hosts: String,
+        #[serde(rename = "connectTimeoutSeconds", default = "default_connect_timeout")]
+        connect_timeout_seconds: u64,
+    },
+}
+
+fn default_connect_timeout() -> u64 {
+    10
+}
+
+impl WakeMethod {
+    /// Stable lowercase name used in logs and metrics.
+    pub fn name(&self) -> &'static str {
+        match self {
+            WakeMethod::WolUdp => "wol-udp",
+            WakeMethod::WolAgent => "wol-agent",
+            WakeMethod::SshRelay { .. } => "ssh-relay",
+        }
+    }
+}
+
+/// A `host:port` endpoint from the configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenAddr {
+    pub host: String,
+    pub port: u16,
+}
+
+impl std::fmt::Display for ListenAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.host, self.port)
+    }
+}
+
+/// Parse `host:port`, `[v6]:port` or `:port` (binds all interfaces).
+pub fn parse_listen_addr(value: &str, what: &str) -> Result<ListenAddr, String> {
+    let (host, port) = split_host_port(value)?;
+    if port == 0 {
+        return Err(format!("{what} {value}: port must be between 1 and 65535"));
+    }
+    let host = if host.is_empty() {
+        "0.0.0.0".to_string()
+    } else {
+        unbracket(host)
+    };
+    if host.chars().any(char::is_whitespace) {
+        return Err(format!("{what} {value}: host must not contain spaces"));
+    }
+    Ok(ListenAddr { host, port })
+}
+
+/// Parse `host:port` where the host is required (probe targets, agent URLs).
+pub fn parse_target_addr(value: &str, what: &str) -> Result<ListenAddr, String> {
+    let (host, port) = split_host_port(value)?;
+    if host.is_empty() {
+        return Err(format!("{what} {value}: host must not be empty"));
+    }
+    if port == 0 {
+        return Err(format!("{what} {value}: port must be between 1 and 65535"));
+    }
+    Ok(ListenAddr { host: unbracket(host), port })
+}
+
+fn split_host_port(value: &str) -> Result<(&str, u16), String> {
+    let (host, port) = match value.rsplit_once(':') {
+        Some(parts) => parts,
+        None => return Err(format!("missing port in {value:?} (expected host:port)")),
+    };
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("invalid port in {value:?} (expected a number between 1 and 65535)"))?;
+    Ok((host, port))
+}
+
+fn unbracket(host: &str) -> String {
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
+        .to_string()
+}
+
+/// Parse a MAC address in `aa:bb:cc:dd:ee:ff` or `aa-bb-cc-dd-ee-ff` form.
+pub fn parse_mac(value: &str) -> Option<[u8; 6]> {
+    let hex: String = value
+        .chars()
+        .filter(|c| *c != ':' && *c != '-')
+        .collect();
+    if hex.len() != 12 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    for (index, byte) in mac.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(mac)
+}
+
+/// Canonical lowercase colon form of a MAC address.
+pub fn format_mac(mac: &[u8; 6]) -> String {
+    mac.iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn normalize_mac(value: &str) -> Option<String> {
+    parse_mac(value).map(|mac| format_mac(&mac))
+}
+
+fn parse_ipv4(value: &str) -> Option<Ipv4Addr> {
+    value.parse().ok()
+}
+
+impl Config {
+    /// Parse a YAML configuration file.
+    pub fn load(path: &Path) -> Result<Config, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+        let config: Config = serde_yaml::from_str(&text)
+            .map_err(|err| format!("{}: invalid configuration: {err}", path.display()))?;
+        config
+            .validate()
+            .map_err(|errors| format!("{}: invalid configuration:\n{}", path.display(), errors.join("\n")))?;
+        Ok(config)
+    }
+
+    /// Full validation; returns every problem found, not just the first.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors: Vec<String> = Vec::new();
+
+        if self.api_version != API_VERSION {
+            errors.push(format!(
+                "apiVersion must be {API_VERSION:?}, got {:?}",
+                self.api_version
+            ));
+        }
+        if self.nodes.is_empty() {
+            errors.push("at least one node is required".to_string());
+        }
+
+        let mut listen_ports: Vec<(u16, &str)> = Vec::new();
+        if let Some(admin) = &self.admin {
+            match parse_listen_addr(&admin.listen, "admin listen") {
+                Ok(addr) => listen_ports.push((addr.port, "admin listen")),
+                Err(err) => errors.push(err),
+            }
+        }
+        if let Some(agent) = &self.agent {
+            match parse_listen_addr(&agent.listen, "agent listen") {
+                Ok(addr) => listen_ports.push((addr.port, "agent listen")),
+                Err(err) => errors.push(err),
+            }
+            if !agent.urls.is_empty() && agent.token.is_none() && agent.token_file.is_none() {
+                errors.push(
+                    "agent: a bearer token is required when agent.urls is set (token or tokenFile)"
+                        .to_string(),
+                );
+            }
+            for url in &agent.urls {
+                if let Err(err) = validate_agent_url(url) {
+                    errors.push(format!("agent urls: {err}"));
+                }
+            }
+            if let Some(broadcast) = &agent.default_broadcast {
+                if parse_ipv4(broadcast).is_none() {
+                    errors.push(format!("agent defaultBroadcast {broadcast:?} must be an IPv4 address"));
+                }
+            }
+        }
+
+        // Duplicate listen ports across every listener in the configuration.
+        listen_ports.sort_by_key(|(port, _)| *port);
+        for window in listen_ports.windows(2) {
+            let ((port_a, what_a), (port_b, what_b)) = (window[0], window[1]);
+            if port_a == port_b {
+                errors.push(format!(
+                    "duplicate listen port {port_a}: used by both {what_a} and {what_b}"
+                ));
+            }
+        }
+
+        let mut seen_names: HashSet<String> = HashSet::new();
+        let mut seen_macs: HashSet<String> = HashSet::new();
+        for node in &self.nodes {
+            let label = format!("node {:?}", node.name);
+            if node.name.is_empty() || node.name.chars().any(char::is_whitespace) {
+                errors.push(format!("{label}: name must be a non-empty string without spaces"));
+            } else if !seen_names.insert(node.name.clone()) {
+                errors.push(format!("duplicate node name: {:?}", node.name));
+            }
+
+            match normalize_mac(&node.mac) {
+                Some(mac) => {
+                    if !seen_macs.insert(mac) {
+                        errors.push(format!("{label}: duplicate MAC address {:?}", node.mac));
+                    }
+                }
+                None => errors.push(format!(
+                    "{label}: mac {:?} must be six hex bytes as aa:bb:cc:dd:ee:ff or aa-bb-cc-dd-ee-ff",
+                    node.mac
+                )),
+            }
+
+            if let Some(broadcast) = &node.broadcast {
+                if parse_ipv4(broadcast).is_none() {
+                    errors.push(format!(
+                        "{label}: broadcast {broadcast:?} must be an IPv4 address"
+                    ));
+                }
+            }
+
+            if node.wake.is_empty() {
+                errors.push(format!("{label}: at least one wake method is required"));
+            }
+            for method in &node.wake {
+                match method {
+                    WakeMethod::WolUdp => {}
+                    WakeMethod::WolAgent => {
+                        if self.agent.as_ref().map_or(true, |agent| agent.urls.is_empty()) {
+                            errors.push(format!(
+                                "{label}: wake method wol-agent requires agent.urls to be configured"
+                            ));
+                        }
+                    }
+                    WakeMethod::SshRelay {
+                        host,
+                        user,
+                        known_hosts,
+                        connect_timeout_seconds,
+                        ..
+                    } => {
+                        if host.is_empty() {
+                            errors.push(format!("{label}: ssh-relay requires a host"));
+                        }
+                        if user.is_empty() {
+                            errors.push(format!("{label}: ssh-relay requires a user"));
+                        }
+                        if known_hosts.is_empty() {
+                            errors.push(format!(
+                                "{label}: ssh-relay requires knownHosts (host keys are verified strictly)"
+                            ));
+                        }
+                        if *connect_timeout_seconds == 0 {
+                            errors.push(format!(
+                                "{label}: ssh-relay connectTimeoutSeconds must be positive"
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if node.wake_timeout_seconds == 0 {
+                errors.push(format!("{label}: wakeTimeoutSeconds must be positive"));
+            }
+            if node.ready_poll_seconds == 0 {
+                errors.push(format!("{label}: readyPollSeconds must be positive"));
+            }
+
+            if let Some(ready) = &node.ready {
+                if let Some(tcp) = &ready.tcp {
+                    if let Err(err) = parse_target_addr(tcp, &format!("{label} ready.tcp")) {
+                        errors.push(err);
+                    }
+                }
+                if ready.kubernetes_node_ready == Some(true)
+                    && node.kubernetes_node.as_deref().unwrap_or("").is_empty()
+                {
+                    errors.push(format!(
+                        "{label}: ready.kubernetesNodeReady requires kubernetesNode"
+                    ));
+                }
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+fn validate_agent_url(url: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(url).map_err(|err| format!("{url:?} is not a valid URL: {err}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => return Err(format!("{url:?}: scheme must be http or https, got {other:?}")),
+    }
+    if parsed.host_str().unwrap_or("").is_empty() {
+        return Err(format!("{url:?}: host must not be empty"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    // Ports behaviors of tests/test_ssh_config.py (config validation: required
+    // fields, port and timeout ranges, duplicate names/hosts/MACs, defaults)
+    // to the v1alpha1 node model.
+    use super::*;
+
+    fn minimal_yaml() -> String {
+        format!(
+            r#"
+apiVersion: {API_VERSION}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+"#
+        )
+    }
+
+    fn parse(text: &str) -> Result<Config, Vec<String>> {
+        let config: Config = serde_yaml::from_str(text).map_err(|err| vec![err.to_string()])?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn node_yaml(body: &str) -> String {
+        format!(
+            "apiVersion: {API_VERSION}\nnodes:\n{body}"
+        )
+    }
+
+    #[test]
+    fn minimal_config_parses_with_defaults() {
+        let config = parse(&minimal_yaml()).expect("valid");
+        let node = &config.nodes[0];
+        assert_eq!(node.name, "desktop");
+        assert_eq!(node.wake_timeout_seconds, DEFAULT_WAKE_TIMEOUT_SECONDS);
+        assert_eq!(node.ready_poll_seconds, DEFAULT_READY_POLL_SECONDS);
+        assert!(node.broadcast.is_none());
+        assert!(config.admin.is_none());
+        assert!(config.agent.is_none());
+    }
+
+    #[test]
+    fn wrong_api_version_is_rejected() {
+        let text = minimal_yaml().replace(API_VERSION, "wol-proxy.io/v1");
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("apiVersion")),
+            "errors: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn missing_api_version_is_rejected() {
+        let text = minimal_yaml().replace(&format!("apiVersion: {API_VERSION}\n"), "");
+        assert!(parse(&text).is_err());
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        let text = format!("{}\nbogus: true", minimal_yaml().trim_end());
+        assert!(parse(&text).is_err());
+    }
+
+    #[test]
+    fn empty_config_is_rejected() {
+        let errors = parse(&format!("apiVersion: {API_VERSION}\n")).unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("at least one node")), "{errors:?}");
+    }
+
+    #[test]
+    fn required_node_fields_are_enforced() {
+        // Missing mac fails during deserialization.
+        let text = node_yaml(
+            r#"  - name: desktop
+    wake: []
+"#,
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("mac")), "{errors:?}");
+
+        // An empty wake list fails validation.
+        let text = node_yaml(
+            r#"  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake: []
+"#,
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("wake method")), "{errors:?}");
+    }
+
+    #[test]
+    fn mac_forms_are_normalized_and_invalid_ones_rejected() {
+        assert_eq!(
+            parse_mac("02-aa-BB-01-02-03"),
+            Some([0x02, 0xaa, 0xbb, 0x01, 0x02, 0x03])
+        );
+        assert_eq!(parse_mac("02:aabb:01:02:03:04"), None); // too many bytes
+        assert_eq!(parse_mac("02:00:00:00:00"), None); // too short
+        assert_eq!(parse_mac("zz:00:00:00:00:01"), None); // not hex
+        let text = node_yaml(
+            r#"  - name: desktop
+    mac: "not-a-mac"
+    wake:
+      - method: wol-udp
+"#,
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("mac")), "{errors:?}");
+    }
+
+    #[test]
+    fn duplicate_node_names_are_rejected() {
+        let text = node_yaml(
+            r#"  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+  - name: desktop
+    mac: "02:00:00:00:00:02"
+    wake:
+      - method: wol-udp
+"#,
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("duplicate node name")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_macs_are_rejected_case_insensitively() {
+        let text = node_yaml(
+            r#"  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+  - name: other
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+"#,
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("duplicate MAC")),
+            "{errors:?}"
+        );
+
+        // Different separators and case still count as the same MAC.
+        let text = node_yaml(
+            r#"  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+  - name: other
+    mac: "02-00-00-00-00-01"
+    wake:
+      - method: wol-udp
+"#,
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("duplicate MAC")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_listen_ports_are_rejected() {
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+admin:
+  listen: "0.0.0.0:9109"
+agent:
+  listen: "0.0.0.0:9109"
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+"#
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("duplicate listen port 9109")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_listen_and_target_addresses_are_rejected() {
+        assert!(parse_listen_addr("9109", "x").is_err()); // no host part
+        assert!(parse_listen_addr("0.0.0.0:0", "x").is_err()); // port 0
+        assert!(parse_listen_addr("0.0.0.0:70000", "x").is_err()); // port range
+        assert!(parse_listen_addr("0.0.0.0:abc", "x").is_err()); // not a number
+        assert!(parse_target_addr(":22", "x").is_err()); // empty host
+        assert!(parse_target_addr("host:", "x").is_err()); // empty port
+        assert_eq!(
+            parse_listen_addr(":9109", "x").unwrap().host,
+            "0.0.0.0"
+        );
+        assert_eq!(parse_target_addr("host:22", "x").unwrap().port, 22);
+        assert_eq!(
+            parse_listen_addr("[::1]:9109", "x").unwrap().host,
+            "::1"
+        );
+    }
+
+    #[test]
+    fn timeouts_must_be_positive() {
+        for field in ("wakeTimeoutSeconds", "readyPollSeconds") {
+            let text = node_yaml(&format!(
+                r#"  - name: desktop
+    mac: "02:00:00:00:00:01"
+    {field}: 0
+    wake:
+      - method: wol-udp
+"#
+            ));
+            let errors = parse(&text).unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.contains(field)),
+                "{field}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn broadcast_must_be_ipv4() {
+        let text = node_yaml(
+            r#"  - name: desktop
+    mac: "02:00:00:00:00:01"
+    broadcast: "not-an-ip"
+    wake:
+      - method: wol-udp
+"#,
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("broadcast")), "{errors:?}");
+    }
+
+    #[test]
+    fn wol_agent_requires_agent_urls() {
+        let text = node_yaml(
+            r#"  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-agent
+"#,
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("wol-agent requires agent.urls")),
+            "{errors:?}"
+        );
+
+        // With agent.urls but no token the config is still invalid.
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+agent:
+  urls:
+    - http://agent.example:9110
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-agent
+"#
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("bearer token")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn agent_urls_must_be_http_or_https() {
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+agent:
+  token: "t"
+  urls:
+    - ftp://agent.example:9110
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+"#
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("scheme")), "{errors:?}");
+    }
+
+    #[test]
+    fn ssh_relay_requires_host_user_and_known_hosts() {
+        let text = node_yaml(
+            r#"  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: ssh-relay
+        host: ""
+        user: ""
+        knownHosts: ""
+"#,
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("host")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("user")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("knownHosts")), "{errors:?}");
+    }
+
+    #[test]
+    fn kubernetes_node_ready_requires_kubernetes_node() {
+        let text = node_yaml(
+            r#"  - name: desktop
+    mac: "02:00:00:00:00:01"
+    ready:
+      kubernetesNodeReady: true
+    wake:
+      - method: wol-udp
+"#,
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("kubernetesNodeReady requires kubernetesNode")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_wake_method_is_rejected() {
+        let text = node_yaml(
+            r#"  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: telepathy
+"#,
+        );
+        assert!(parse(&text).is_err());
+    }
+
+    #[test]
+    fn full_example_config_is_valid() {
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+admin:
+  listen: "0.0.0.0:9109"
+agent:
+  listen: "0.0.0.0:9110"
+  tokenFile: /etc/wol-proxy/agent-token
+  defaultBroadcast: "192.0.2.255"
+  urls:
+    - http://192.0.2.10:9110
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    broadcast: "192.0.2.255"
+    kubernetesNode: worker-1
+    wake:
+      - method: wol-udp
+      - method: wol-agent
+      - method: ssh-relay
+        host: "192.0.2.10"
+        user: relay
+        keyPath: /etc/wol-proxy/relay-key
+        knownHosts: /etc/wol-proxy/known_hosts
+    ready:
+      tcp: "192.0.2.20:22"
+      kubernetesNodeReady: true
+    wakeTimeoutSeconds: 180
+  - name: media
+    mac: "02:00:00:00:00:02"
+    wake:
+      - method: wol-udp
+    ready:
+      kubernetesNodeReady: true
+    kubernetesNode: worker-2
+"#
+        );
+        assert!(parse(&text).is_ok());
+    }
+}

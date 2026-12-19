@@ -33,13 +33,13 @@
     path: "{{ item.dest }}"
     checksum_algorithm: sha1
   loop:
-    - src: "{{ playbook_dir }}/../../services/wol-proxy/wol_proxy/power_guard.py"
+    - src: "{{ playbook_dir }}/../../services/wol-proxy/host/power_guard.py"
       dest: /usr/local/sbin/dark-factory-power-guard
     - src: "{{ role_path }}/files/dark-factory-power-guard-sleep"
       dest: /usr/lib/systemd/system-sleep/dark-factory-power-guard
     - src: "{{ role_path }}/files/dark-factory-power-sudoers"
       dest: /etc/sudoers.d/dark-factory-power-guard
-    - src: "{{ playbook_dir }}/../../services/wol-proxy/wol_proxy/power_command.sh"
+    - src: "{{ playbook_dir }}/../../services/wol-proxy/host/power_command.sh"
       dest: /usr/local/bin/dark-factory-power-command
   register: power_guard_files
 
@@ -58,7 +58,7 @@
 
 - name: Install the power guard
   ansible.builtin.copy:
-    src: "{{ playbook_dir }}/../../services/wol-proxy/wol_proxy/power_guard.py"
+    src: "{{ playbook_dir }}/../../services/wol-proxy/host/power_guard.py"
     dest: /usr/local/sbin/dark-factory-power-guard
     owner: root
     group: root
@@ -83,7 +83,7 @@
 
 - name: Install the restricted SSH forced command
   ansible.builtin.copy:
-    src: "{{ playbook_dir }}/../../services/wol-proxy/wol_proxy/power_command.sh"
+    src: "{{ playbook_dir }}/../../services/wol-proxy/host/power_command.sh"
     dest: /usr/local/bin/dark-factory-power-command
     owner: root
     group: root

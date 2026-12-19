@@ -1,0 +1,420 @@
+//! Per-node wake state machine with single-flight wake.
+//!
+//! Each node has a phase (`Sleeping`, `Waking`, `Ready`). Concurrent callers
+//! of [`Node::wake`] share one in-flight wake: the first caller runs the wake
+//! chain and the readiness wait, later callers await the same outcome instead
+//! of sending duplicate packets. The phase returns to `Sleeping` when the
+//! wake fails or times out, so the next caller retries. If the running wake is
+//! cancelled (shutdown, dropped task), waiters are released with
+//! [`WakeError::Interrupted`] and the phase resets.
+
+use std::sync::{Arc, Mutex as StdMutex};
+
+use futures_util::future::BoxFuture;
+use tokio::sync::oneshot;
+
+use crate::config::NodeConfig;
+use crate::metrics;
+
+// Return type of the `Node::phase` observation API; see there for context.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Sleeping,
+    Waking,
+    Ready,
+}
+
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum WakeError {
+    #[error("wake failed: {0}")]
+    #[from]
+    Failed(String),
+    #[error("node did not become ready within {0}s")]
+    Timeout(u64),
+    /// The in-flight wake was dropped (e.g. shutdown) before finishing.
+    #[error("wake was interrupted")]
+    Interrupted,
+}
+
+/// The wake chain: send the packet(s) for this node.
+type WakeFn =
+    Arc<dyn Fn(Arc<NodeConfig>) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
+/// The readiness check: true once the node accepts traffic again.
+type ReadyFn = Arc<dyn Fn(Arc<NodeConfig>) -> BoxFuture<'static, bool> + Send + Sync>;
+
+/// Shared handle to one configured node.
+#[derive(Clone)]
+pub struct Node {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    config: NodeConfig,
+    /// Guarded by `state`; the lock is never held across an await point.
+    state: StdMutex<InnerState>,
+    wake: WakeFn,
+    ready: ReadyFn,
+}
+
+enum InnerState {
+    Sleeping,
+    /// A wake is in flight; joiners push a sender and await the outcome.
+    Waking(Vec<oneshot::Sender<Result<(), WakeError>>>),
+    Ready,
+}
+
+impl Node {
+    /// Build a node from configuration with the real wake and readiness chains.
+    pub fn new(config: NodeConfig) -> Node {
+        Node {
+            inner: Arc::new(Inner {
+                wake: Arc::new(|config| Box::pin(crate::wake::wake_node(config))),
+                ready: Arc::new(|config| {
+                    Box::pin(async move { crate::readiness::node_ready(&config).await })
+                }),
+                config,
+                state: StdMutex::new(InnerState::Sleeping),
+            }),
+        }
+    }
+
+    /// Build a node with injected wake/readiness closures (tests).
+    #[cfg(test)]
+    pub fn with_fns(
+        config: NodeConfig,
+        wake: impl Fn(Arc<NodeConfig>) -> BoxFuture<'static, Result<(), String>>
+        + Send
+        + Sync
+        + 'static,
+        ready: impl Fn(Arc<NodeConfig>) -> BoxFuture<'static, bool> + Send + Sync + 'static,
+    ) -> Node {
+        Node {
+            inner: Arc::new(Inner {
+                wake: Arc::new(wake),
+                ready: Arc::new(ready),
+                config,
+                state: StdMutex::new(InnerState::Sleeping),
+            }),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.inner.config.name
+    }
+
+    /// Current phase; safe to call from async code (the lock is never held
+    /// across an await point).
+    ///
+    /// State-machine observation API; exercised by the unit tests below.
+    #[allow(dead_code)]
+    pub fn phase(&self) -> Phase {
+        match &*self.inner.state.lock().unwrap_or_else(|err| err.into_inner()) {
+            InnerState::Sleeping => Phase::Sleeping,
+            InnerState::Waking(_) => Phase::Waking,
+            InnerState::Ready => Phase::Ready,
+        }
+    }
+
+    /// Number of callers waiting on an in-flight wake (tests, status output).
+    #[allow(dead_code)]
+    pub fn waiter_count(&self) -> usize {
+        match &*self.inner.state.lock().unwrap_or_else(|err| err.into_inner()) {
+            InnerState::Waking(waiters) => waiters.len(),
+            InnerState::Sleeping | InnerState::Ready => 0,
+        }
+    }
+
+    /// Wake the node and wait until it is ready. Concurrent callers share the
+    /// first caller's wake and all receive the same outcome.
+    pub async fn wake(&self) -> Result<(), WakeError> {
+        let join = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|err| err.into_inner());
+            match &mut *state {
+                InnerState::Ready => return Ok(()),
+                InnerState::Waking(waiters) => {
+                    let (tx, rx) = oneshot::channel();
+                    waiters.push(tx);
+                    Some(rx)
+                }
+                InnerState::Sleeping => {
+                    *state = InnerState::Waking(Vec::new());
+                    None
+                }
+            }
+        };
+        if let Some(rx) = join {
+            // The running wake finishes the outcome for us; if it was dropped
+            // first, the drop guard releases us with Interrupted.
+            return rx.await.unwrap_or(Err(WakeError::Interrupted));
+        }
+        metrics::set_phase(self.name(), 1);
+
+        // We run the single flight. The guard resets the phase and releases
+        // waiters if this task is cancelled before `finish` runs.
+        let _guard = WakeGuard {
+            inner: self.inner.clone(),
+        };
+        let outcome = self.run().await;
+        self.finish(outcome.clone());
+        outcome
+    }
+
+    /// Send the wake packet(s), then wait for readiness.
+    async fn run(&self) -> Result<(), WakeError> {
+        let config = Arc::new(self.inner.config.clone());
+        (self.inner.wake)(config.clone()).await?;
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(config.wake_timeout_seconds);
+        let poll = std::time::Duration::from_secs(config.ready_poll_seconds);
+        loop {
+            if (self.inner.ready)(config.clone()).await {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(WakeError::Timeout(config.wake_timeout_seconds));
+            }
+            tokio::time::sleep(poll).await;
+        }
+    }
+
+    /// Move the phase out of `Waking` and hand the outcome to every joiner.
+    fn finish(&self, outcome: Result<(), WakeError>) {
+        metrics::set_phase(self.name(), if outcome.is_ok() { 2 } else { 0 });
+        let waiters = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|err| err.into_inner());
+            let previous = std::mem::replace(
+                &mut *state,
+                if outcome.is_ok() {
+                    InnerState::Ready
+                } else {
+                    InnerState::Sleeping
+                },
+            );
+            match previous {
+                InnerState::Waking(waiters) => waiters,
+                InnerState::Sleeping | InnerState::Ready => Vec::new(),
+            }
+        };
+        for waiter in waiters {
+            let _ = waiter.send(outcome.clone());
+        }
+    }
+}
+
+/// Resets the phase if the running wake is cancelled before `finish`.
+struct WakeGuard {
+    inner: Arc<Inner>,
+}
+
+impl Drop for WakeGuard {
+    fn drop(&mut self) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|err| err.into_inner());
+        if matches!(*state, InnerState::Waking(_)) {
+            // Dropping the waiters releases them with Interrupted.
+            *state = InnerState::Sleeping;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Ports the single-flight wake behavior of ProxyBackend.wake_and_wait
+    // (wol_proxy/proxy.py: `_wake_lock` + `_state` machine, wake -> ready
+    // poll -> timeout). The Python suite covered it indirectly through
+    // tests/test_sandboxes.py (test_pending_sandbox_wakes_unready_node);
+    // these Rust tests assert the shared-outcome and retry semantics
+    // directly.
+    use super::*;
+    use crate::config::{ReadyConfig, WakeMethod};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn node_config() -> NodeConfig {
+        NodeConfig {
+            name: "desktop".to_string(),
+            mac: "02:00:00:00:00:01".to_string(),
+            broadcast: None,
+            kubernetes_node: None,
+            wake: vec![WakeMethod::WolUdp],
+            ready: Some(ReadyConfig {
+                tcp: Some("127.0.0.1:1".to_string()),
+                kubernetes_node_ready: None,
+            }),
+            wake_timeout_seconds: 2,
+            ready_poll_seconds: 1,
+        }
+    }
+
+    fn always_ready() -> impl Fn(Arc<NodeConfig>) -> BoxFuture<'static, bool> + Send + Sync + 'static
+    {
+        |_| Box::pin(async { true })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_callers_share_one_wake() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let node = Node::with_fns(
+            node_config(),
+            move |_config| {
+                let counter = counter.clone();
+                Box::pin(async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    // Hold the wake open so every caller piles onto the flight.
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    Ok(())
+                })
+            },
+            always_ready(),
+        );
+
+        let mut tasks = Vec::new();
+        for _ in 0..5 {
+            let node = node.clone();
+            tasks.push(tokio::spawn(async move { node.wake().await }));
+        }
+        let results: Vec<_> = futures_util::future::join_all(tasks).await;
+        for result in &results {
+            assert!(
+                result.as_ref().unwrap().is_ok(),
+                "every caller must succeed: {result:?}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "wake must run exactly once");
+        assert_eq!(node.phase(), Phase::Ready);
+    }
+
+    #[tokio::test]
+    async fn ready_node_short_circuits() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let node = Node::with_fns(
+            node_config(),
+            move |_config| {
+                let counter = counter.clone();
+                Box::pin(async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            },
+            always_ready(),
+        );
+        node.wake().await.unwrap();
+        node.wake().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(node.phase(), Phase::Ready);
+    }
+
+    #[tokio::test]
+    async fn failed_wake_releases_callers_and_allows_retry() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let node = Node::with_fns(
+            node_config(),
+            move |_config| {
+                let counter = counter.clone();
+                Box::pin(async move {
+                    if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err("wol-udp failed".to_string())
+                    } else {
+                        Ok(())
+                    }
+                })
+            },
+            always_ready(),
+        );
+
+        let first = node.wake().await;
+        assert!(matches!(first, Err(WakeError::Failed(_))));
+        assert_eq!(node.phase(), Phase::Sleeping, "state must return to Sleeping");
+
+        let second = node.wake().await;
+        assert!(second.is_ok());
+        assert_eq!(node.phase(), Phase::Ready);
+    }
+
+    #[tokio::test]
+    async fn readiness_timeout_fails_the_shared_wake() {
+        let node = Node::with_fns(
+            node_config(),
+            |_| Box::pin(async { Ok(()) }),
+            |_| Box::pin(async { false }),
+        );
+        let started = std::time::Instant::now();
+        let result = node.wake().await;
+        assert!(matches!(result, Err(WakeError::Timeout(2))));
+        assert!(started.elapsed() >= std::time::Duration::from_secs(2));
+        assert_eq!(node.phase(), Phase::Sleeping);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_callers_all_get_the_failure() {
+        let node = Node::with_fns(
+            node_config(),
+            |_| Box::pin(async { Err("boom".to_string()) }),
+            always_ready(),
+        );
+        let tasks: Vec<_> = (0..3)
+            .map(|_| {
+                let node = node.clone();
+                tokio::spawn(async move { node.wake().await })
+            })
+            .collect();
+        for result in futures_util::future::join_all(tasks).await {
+            assert!(matches!(result.unwrap(), Err(WakeError::Failed(_))));
+        }
+        assert_eq!(node.phase(), Phase::Sleeping);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelled_waker_releases_waiters_and_resets_phase() {
+        let node = Node::with_fns(
+            node_config(),
+            |_config| {
+                Box::pin(async {
+                    // Never finishes until the task is cancelled.
+                    std::future::pending::<()>().await;
+                    #[allow(unreachable_code)]
+                    Ok(())
+                })
+            },
+            always_ready(),
+        );
+
+        let waker = {
+            let node = node.clone();
+            tokio::spawn(async move { node.wake().await })
+        };
+        // Wait until the waker has taken the Waking state.
+        wait_until(|| node.phase() == Phase::Waking).await;
+
+        let waiter = {
+            let node = node.clone();
+            tokio::spawn(async move { node.wake().await })
+        };
+        // Wait until the waiter has joined the flight.
+        wait_until(|| node.waiter_count() >= 1).await;
+
+        waker.abort();
+        let _ = waker.await;
+
+        // The waiter must be released with Interrupted, not hang.
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter must be released when the waker is cancelled")
+            .unwrap()
+            .expect("waiter task must not panic");
+        assert!(matches!(outcome, Err(WakeError::Interrupted)));
+        assert_eq!(node.phase(), Phase::Sleeping);
+    }
+
+    async fn wait_until(predicate: impl Fn() -> bool) {
+        for _ in 0..400 {
+            if predicate() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("condition was not reached in time");
+    }
+}
