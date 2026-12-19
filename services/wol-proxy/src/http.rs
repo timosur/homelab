@@ -188,10 +188,16 @@ async fn handle(State(state): State<TriggerState>, req: Request) -> Response {
     }
 
     let target = route.resolve_target(&path).to_string();
+    // One guard per proxied request: it finishes the request when dropped,
+    // however the request ends (handled, aborted, or dropped future).
+    let mut guard = Some(ActivityGuard::new(
+        state.inner.activity.clone(),
+        &state.node_name(),
+    ));
     if is_websocket(&req) {
-        proxy_websocket(&state, &target, req).await
+        proxy_websocket(&state, &target, req, &mut guard).await
     } else {
-        proxy_http(&state, &target, req, &path).await
+        proxy_http(&state, &target, req, &path, &mut guard).await
     }
 }
 
@@ -248,23 +254,23 @@ fn cached_response(state: &TriggerState, method: &Method, path: &str) -> Option<
 }
 
 /// Forward an HTTP request to the upstream target and stream the response
-/// back, recording activity until the response body finishes.
-async fn proxy_http(state: &TriggerState, target: &str, req: Request, path: &str) -> Response {
+/// back, recording activity until the response body finishes (or the request
+/// is aborted). The guard finishes the request unless the streamed response
+/// moved it into its body.
+async fn proxy_http(
+    state: &TriggerState,
+    target: &str,
+    req: Request,
+    path: &str,
+    guard: &mut Option<ActivityGuard>,
+) -> Response {
     let node = state.node_name();
-    state.inner.activity.request_started(&node);
-
-    let response = proxy_http_inner(state, target, req, path, &node).await;
-    // Streamed bodies defer the finish to their stream wrapper.
-    if response.extensions().get::<DeferredFinish>().is_none() {
-        state.inner.activity.request_finished(&node);
-    }
+    let response = proxy_http_inner(state, target, req, path, &node, guard).await;
+    // A streamed response took the guard into its body; every other
+    // response finishes the request here (the drop of a live guard).
+    guard.take();
     response
 }
-
-/// Marker extension: the response body finishes the request when its stream
-/// ends, so `proxy_http` must not finish it twice.
-#[derive(Clone, Copy)]
-struct DeferredFinish;
 
 async fn proxy_http_inner(
     state: &TriggerState,
@@ -272,10 +278,8 @@ async fn proxy_http_inner(
     req: Request,
     path: &str,
     node: &str,
+    guard: &mut Option<ActivityGuard>,
 ) -> Response {
-    // Owned copies for the streamed body wrapper (which outlives this call).
-    let activity = state.inner.activity.clone();
-    let node_name = node.to_string();
     let method = req.method().clone();
     let uri = req.uri().clone();
     let headers = req.headers().clone();
@@ -339,9 +343,10 @@ async fn proxy_http_inner(
             .into_response();
     }
 
-    // Stream the response back; the activity tracker finishes the request
-    // when the body stream ends. Content-length is dropped: the client stack
-    // frames the stream itself (Python strips it for the same reason).
+    // Stream the response back; the guard inside the stream wrapper finishes
+    // the request when the body stream ends or is dropped (client abort,
+    // upstream error). Content-length is dropped: the client stack frames
+    // the stream itself (Python strips it for the same reason).
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut response = Response::builder().status(status);
@@ -351,29 +356,18 @@ async fn proxy_http_inner(
         }
         response = response.header(name.clone(), value.clone());
     }
-    let touch_stream = {
-        let activity = activity.clone();
-        let node_name = node_name.clone();
-        upstream.bytes_stream().map(move |chunk| {
-            activity.touch(&node_name);
-            chunk
-        })
-    };
-    let response = response
+    let guard = guard.take().expect("the request guard is live");
+    response
         .body(axum::body::Body::from_stream(ActivityStream {
-            inner: touch_stream,
-            activity,
-            node: node_name,
+            inner: upstream.bytes_stream(),
+            guard,
         }))
         .unwrap_or_else(|_| {
             Response::builder()
                 .status(StatusCode::BAD_GATEWAY)
                 .body(axum::body::Body::from("Upstream service unavailable"))
                 .unwrap()
-        });
-    let mut response = response;
-    response.extensions_mut().insert(DeferredFinish);
-    response
+        })
 }
 
 fn is_excluded_request_header(name: &HeaderName, headers: &HeaderMap) -> bool {
@@ -419,11 +413,11 @@ fn is_websocket(req: &Request) -> bool {
 }
 
 /// A stream wrapper that records activity: every chunk is activity, and the
-/// request finishes when the stream ends (however it ends).
+/// guard inside finishes the request when the stream ends (however it ends)
+/// or is dropped early (client abort, error mid-stream).
 struct ActivityStream<S> {
     inner: S,
-    activity: Arc<InMemoryActivity>,
-    node: String,
+    guard: ActivityGuard,
 }
 
 impl<S> Stream for ActivityStream<S>
@@ -439,12 +433,55 @@ where
         std::pin::Pin::new(&mut self.inner)
             .poll_next(cx)
             .map(|item| {
-                match &item {
-                    Some(_) => self.activity.touch(&self.node),
-                    None => self.activity.request_finished(&self.node),
-                };
+                if item.is_some() {
+                    self.guard.touch();
+                } else {
+                    // The stream ended: finish the request exactly once.
+                    self.guard.finish();
+                }
                 item
             })
+    }
+}
+
+/// The activity accounting of one in-flight request. The guard's `Drop`
+/// finishes the request exactly once, however the request ends: a response
+/// that is fully handled, a client that aborts mid-stream, an upstream that
+/// resets mid-stream, or a handler future that is dropped before it finishes
+/// (for example an abandoned WebSocket upgrade). Streaming responses and
+/// WebSocket relays move the guard into the object that outlives the
+/// response; [`ActivityGuard::finish`] releases it early when the request
+/// already ended by itself.
+struct ActivityGuard {
+    activity: Option<(Arc<InMemoryActivity>, String)>,
+}
+
+impl ActivityGuard {
+    fn new(activity: Arc<InMemoryActivity>, node: &str) -> ActivityGuard {
+        activity.request_started(node);
+        ActivityGuard {
+            activity: Some((activity, node.to_string())),
+        }
+    }
+
+    fn touch(&self) {
+        if let Some((activity, node)) = &self.activity {
+            activity.touch(node);
+        }
+    }
+
+    /// Finish the request now and take the guard out of the accounting; the
+    /// drop after this call is a no-op.
+    fn finish(&mut self) {
+        if let Some((activity, node)) = self.activity.take() {
+            activity.request_finished(&node);
+        }
+    }
+}
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -453,17 +490,18 @@ where
 /// until either side finishes. Port of `proxy_websocket`/`relay_websocket`
 /// from `wol_proxy/proxy.py`, including the subprotocol negotiation: the
 /// upstream's chosen protocol is offered to the client.
-async fn proxy_websocket(state: &TriggerState, target: &str, req: Request) -> Response {
+async fn proxy_websocket(
+    state: &TriggerState,
+    target: &str,
+    req: Request,
+    guard: &mut Option<ActivityGuard>,
+) -> Response {
     let node = state.node_name();
-    state.inner.activity.request_started(&node);
-
-    // Non-upgrade outcomes (400, 502) finish immediately; an upgraded
-    // connection carries the DeferredFinish marker and finishes when the
+    // Non-upgrade outcomes (400, 502) finish here; an upgraded connection
+    // carries the guard into the relay task, which finishes it when the
     // relay ends.
-    let response = proxy_websocket_inner(state, target, req, &node).await;
-    if response.extensions().get::<DeferredFinish>().is_none() {
-        state.inner.activity.request_finished(&node);
-    }
+    let response = proxy_websocket_inner(state, target, req, &node, guard).await;
+    guard.take();
     response
 }
 
@@ -472,6 +510,7 @@ async fn proxy_websocket_inner(
     target: &str,
     req: Request,
     node: &str,
+    guard: &mut Option<ActivityGuard>,
 ) -> Response {
     let path_and_query = req
         .uri()
@@ -572,28 +611,25 @@ async fn proxy_websocket_inner(
         },
         None => upgrade.max_message_size(MAX_BODY_BYTES),
     };
-    let activity = state.inner.activity.clone();
-    let node_name = node.to_string();
-    let mut response = upgrade.on_upgrade(move |downstream| {
-        let activity = activity.clone();
-        let node_name = node_name.clone();
-        async move {
-            relay_websocket(activity.clone(), node_name.clone(), downstream, upstream).await;
-            activity.request_finished(&node_name);
-        }
-    });
-    response.extensions_mut().insert(DeferredFinish);
-    response
+    // The guard moves into the upgrade closure and from there into the relay
+    // task: the request finishes when the relay ends, when a side aborts
+    // mid-relay, or when the upgrade is never completed (the closure drops
+    // with the guard) — every exit path goes through the guard's Drop.
+    let guard = guard.take().expect("the request guard is live");
+    upgrade.on_upgrade(move |downstream| async move {
+        relay_websocket(guard, downstream, upstream).await;
+    })
 }
 
 /// Relay messages in both directions until either side finishes (Python
 /// `relay_websocket` + `asyncio.wait(FIRST_COMPLETED)`, then close). Text and
 /// binary messages are forwarded; control frames (ping/pong) are activity and
 /// keep the connection open; a close from either side is forwarded to the
-/// other with its code and reason, then ends the relay.
+/// other with its code and reason, then ends the relay. The guard inside
+/// finishes the request when the relay ends — including when this future is
+/// dropped mid-relay (an aborted side).
 async fn relay_websocket(
-    activity: Arc<InMemoryActivity>,
-    node: String,
+    guard: ActivityGuard,
     mut downstream: axum::extract::ws::WebSocket,
     mut upstream: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -614,7 +650,7 @@ async fn relay_websocket(
                     _ => break,
                 };
                 // Every frame from upstream is activity, control frames too.
-                activity.touch(&node);
+                guard.touch();
                 let message = match message {
                     UpMessage::Text(text) => DownMessage::Text(DownUtf8::from(text.as_str())),
                     UpMessage::Binary(data) => DownMessage::Binary(data),
@@ -649,7 +685,7 @@ async fn relay_websocket(
                     // Downstream ended (or errored): stop relaying.
                     _ => break,
                 };
-                activity.touch(&node);
+                guard.touch();
                 let message = match message {
                     DownMessage::Text(text) => UpMessage::Text(text.as_str().into()),
                     DownMessage::Binary(data) => UpMessage::Binary(data),
@@ -1152,6 +1188,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        // While the stream is still running the request counts as active.
+        for _ in 0..50 {
+            if state.inner.activity.active_requests("desktop") == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            state.inner.activity.active_requests("desktop"),
+            1,
+            "the streamed request must count as active while running"
+        );
         // The chunks are streamed through, not buffered into one body.
         assert_eq!(response.text().await.unwrap(), "hello streaming world");
 
@@ -1215,6 +1263,211 @@ mod tests {
             .expect("upgrade through the proxy must succeed");
         assert_eq!(response.status(), 101);
         socket
+    }
+
+    #[tokio::test]
+    async fn aborted_stream_client_lets_the_request_finish() {
+        // The upstream streams forever; the client aborts mid-stream. The
+        // body stream is dropped (or ends with an error) and the request
+        // must not stay active.
+        let upstream = axum::Router::new().fallback(|| async {
+            let stream = futures_util::stream::unfold((), |_| async {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                Some((Ok::<_, std::io::Error>(Bytes::from_static(b"data")), ()))
+            });
+            (
+                StatusCode::OK,
+                [(CONTENT_TYPE, "text/plain")],
+                axum::body::Body::from_stream(stream),
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (base, state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config(addr.to_string())],
+            vec![],
+        )
+        .await;
+
+        let client = test_client();
+        let mut response = client
+            .get(format!("{base}/stream"))
+            .header("host", "app.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // Wait until the first chunk proves the request is active...
+        let _ = response.chunk().await.unwrap();
+        // ...then drop the response without reading it to the end.
+        drop(response);
+        for _ in 0..50 {
+            if state.inner.activity.active_requests("desktop") == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            state.inner.activity.active_requests("desktop"),
+            0,
+            "an aborted stream must finish the request"
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_error_mid_stream_finishes_the_request() {
+        // The upstream announces a 100-byte body, sends fewer bytes and
+        // closes: the connection ends mid-message. The proxied stream ends
+        // with an error instead of a clean end; the request must not stay
+        // active.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    // Read until the end of the request header block.
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let read = stream.read(&mut chunk).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..read]);
+                        if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    // A content-length that the body does not fill: the
+                    // connection ends mid-message, so the proxied stream
+                    // yields an error instead of a clean end.
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\ncontent-type: text/plain\r\n\r\nshort",
+                        )
+                        .await;
+                    let _ = stream.flush().await;
+                    drop(stream);
+                });
+            }
+        });
+
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (base, state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config(addr.to_string())],
+            vec![],
+        )
+        .await;
+
+        let client = test_client();
+        let mut response = client
+            .get(format!("{base}/stream"))
+            .header("host", "app.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response.chunk().await;
+        let body = response.text().await;
+        // The truncated body may cut short or error; either way the request
+        // must finish.
+        drop(body);
+        for _ in 0..50 {
+            if state.inner.activity.active_requests("desktop") == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            state.inner.activity.active_requests("desktop"),
+            0,
+            "an upstream reset mid-stream must finish the request"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_handler_future_finishes_the_request() {
+        // The upstream accepts the TCP connection but never answers, so the
+        // handler parks on the upstream request. Aborting the handler task
+        // drops its future — the guard must finish the request through its
+        // Drop (the same mechanism covers an abandoned WebSocket upgrade,
+        // whose guard rides along in the upgrade closure).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // Accept and hold every connection open without answering.
+            let mut held = Vec::new();
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                held.push(stream);
+            }
+            drop(held);
+        });
+
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (_base, state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config(addr.to_string())],
+            vec![],
+        )
+        .await;
+
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("/slow")
+            .header("host", "app.example")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let state = state.clone();
+        let target = addr.to_string();
+        let guard_activity = state.inner.activity.clone();
+        let check_activity = state.inner.activity.clone();
+        let task = tokio::spawn(async move {
+            let mut guard = Some(ActivityGuard::new(guard_activity, "desktop"));
+            proxy_http(&state, &target, request, "/slow", &mut guard).await
+        });
+        // Wait until the task is parked on the upstream request.
+        for _ in 0..100 {
+            if check_activity.active_requests("desktop") == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            check_activity.active_requests("desktop"),
+            1,
+            "the in-flight request must count as active"
+        );
+        // Abandon the handler: the future (and its guard) is dropped.
+        task.abort();
+        let _ = task.await;
+        for _ in 0..50 {
+            if check_activity.active_requests("desktop") == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            check_activity.active_requests("desktop"),
+            0,
+            "a dropped handler future must finish the request"
+        );
     }
 
     #[tokio::test]
