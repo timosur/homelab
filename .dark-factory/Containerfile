@@ -4,7 +4,7 @@
 # the /workspace working directory used by Dark Factory projects.
 # Dark Factory builds this file itself ("Build from repository"); the build pods are pinned to
 # amd64 nodes, matching the amd64-only kubectl and helm downloads below.
-FROM node:24-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS node
+FROM node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7 AS node
 FROM ghcr.io/astral-sh/uv:0.9.25@sha256:13e233d08517abdafac4ead26c16d881cd77504a2c40c38c905cf3a0d70131a6 AS uv
 
 FROM ghcr.io/prskr/dark-factory/claude-project@sha256:a30a807e4786a4cc12ded532879d9de9d0ba07d87381588cae011a71786da646
