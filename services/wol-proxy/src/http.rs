@@ -317,7 +317,11 @@ async fn proxy_http_inner(
     // over the cap fails the request with 413, mapped below).
     let body = reqwest::Body::wrap_stream(request_body_stream(req.into_body()));
 
-    let url = format!("http://{target}{uri}");
+    // The upstream URL is built from the request target's path and query
+    // only: an absolute-form target must not drag its scheme and authority
+    // into the upstream URL (a bare `path_and_query()` falls back to `/`).
+    let path_and_query = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    let url = format!("http://{target}{path_and_query}");
     let mut builder = state.inner.client.request(method.clone(), &url);
     for (name, value) in &headers {
         if is_excluded_request_header(name, &headers) {
@@ -488,14 +492,41 @@ fn connection_tokens(headers: &HeaderMap) -> HashSet<String> {
 }
 
 fn request_host(req: &Request) -> String {
-    req.headers()
-        .get(HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
+    // Prefer the `Host` header, trimmed and lowercased. IPv6 literals keep
+    // their brackets; the port is split off the rightmost `:` only, so a
+    // bracketed literal like `[::1]:80` is never cut at an inner colon.
+    let raw = match req.headers().get(HOST) {
+        Some(value) => value.to_str().unwrap_or("").trim().to_ascii_lowercase(),
+        None => String::new(),
+    };
+    if !raw.is_empty() {
+        return strip_host_port(&raw);
+    }
+    // No usable `Host` header: the request target's authority is the next
+    // option (absolute-form targets carry one; origin-form does not).
+    match req.uri().authority() {
+        Some(authority) => strip_host_port(&authority.as_str().to_ascii_lowercase()),
+        None => String::new(),
+    }
+}
+
+/// The host part of a `host`, `host:port` or `[v6]`/`[v6]:port` authority:
+/// strip the port and the brackets. A bracketed literal is delimited by its
+/// closing `]`, so inner colons are never mistaken for a port separator.
+fn strip_host_port(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix('[') {
+        // Bracketed IPv6 literal: `[...]` or `[...]:port`. The content is
+        // `rest[..end]`, e.g. `[::1]` -> `::1`.
+        let Some(end) = rest.find(']') else {
+            return raw.to_string();
+        };
+        return rest[..end].to_string();
+    }
+    // Not bracketed: the port is after the rightmost `:`.
+    match raw.rsplit_once(':') {
+        Some((host, _)) => host.to_string(),
+        None => raw.to_string(),
+    }
 }
 
 fn is_websocket(req: &Request) -> bool {
@@ -932,6 +963,69 @@ mod tests {
             response.text().await.unwrap(),
             "Unknown host: missing.example"
         );
+    }
+
+    #[test]
+    fn strip_host_port_splits_the_port_and_unbrackets() {
+        assert_eq!(strip_host_port("app.example"), "app.example");
+        assert_eq!(strip_host_port("app.example:8080"), "app.example");
+        assert_eq!(strip_host_port("[::1]"), "::1");
+        assert_eq!(strip_host_port("[::1]:80"), "::1");
+        assert_eq!(strip_host_port("[2001:db8::1]:443"), "2001:db8::1");
+        // A malformed bracket never loses the input.
+        assert_eq!(strip_host_port("[::1"), "[::1");
+    }
+
+    #[test]
+    fn request_host_trims_and_lowercases_the_header() {
+        let request = |host: &str| {
+            Request::builder()
+                .method(Method::GET)
+                .uri("/x")
+                .header("host", host)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        // Surrounding whitespace and mixed case are normalised.
+        let req = request("  APP.Example  ");
+        assert_eq!(request_host(&req), "app.example");
+        // A tab is a valid header byte; it must not survive the trim.
+        let req = request("\tAPP.example\t");
+        assert_eq!(request_host(&req), "app.example");
+        // The port is stripped, including from a bracketed IPv6 literal.
+        let req = request("App.Example:8080");
+        assert_eq!(request_host(&req), "app.example");
+        let req = request("[::1]:80");
+        assert_eq!(request_host(&req), "::1");
+    }
+
+    #[test]
+    fn request_host_falls_back_to_the_uri_authority() {
+        // No `Host` header: the absolute-form request target's authority is
+        // the next option.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("http://Fallback.Example:8080/x")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(request_host(&req), "fallback.example");
+
+        // An origin-form request target has no authority: no host at all.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/x")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(request_host(&req), "");
+
+        // The `Host` header wins over the authority.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("http://Other.Example/x")
+            .header("host", "Chosen.Example")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(request_host(&req), "chosen.example");
     }
 
     #[tokio::test]
@@ -1749,6 +1843,50 @@ mod tests {
             "Connection-listed response header must go: {headers:?}"
         );
         assert_eq!(headers[HEADER_FOR_TEST], "kept");
+    }
+
+    #[tokio::test]
+    async fn absolute_form_target_is_proxied_by_path_and_query_only() {
+        // Some clients send an absolute-form request target (the full URL).
+        // The upstream URL is built from the path and query only, so the
+        // request lands on the configured target with the right path+query
+        // and the target's own scheme/authority never leaks upstream.
+        let upstream = axum::Router::new().fallback(|req: axum::extract::Request| async move {
+            req.uri()
+                .path_and_query()
+                .map(|p| p.as_str())
+                .unwrap_or("/")
+                .to_string()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (_base, state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config(addr.to_string())],
+            vec![],
+        )
+        .await;
+
+        // Absolute-form request target: only the path and query may reach the
+        // upstream, never the `elsewhere.invalid` authority.
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri("http://elsewhere.invalid/real/path?q=1")
+            .header("host", "app.example")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = handle(State(state), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(body, "/real/path?q=1");
     }
 
     #[tokio::test]
