@@ -1916,6 +1916,7 @@ dependencies = [
  "clap",
  "constant_time_eq",
  "futures-util",
+ "http-body-util",
  "prometheus-client",
  "reqwest",
  "serde",

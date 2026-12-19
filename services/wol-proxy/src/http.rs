@@ -313,17 +313,9 @@ async fn proxy_http_inner(
     let headers = req.headers().clone();
     let is_cached = method == Method::GET && state.inner.cached_paths.contains(path);
 
-    // The request body is buffered up to the 100 MiB cap.
-    let body = match axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES).await {
-        Ok(body) => body,
-        Err(_) => {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "request body exceeds the 100 MiB limit",
-            )
-                .into_response()
-        }
-    };
+    // The request body streams to the upstream, capped at 100 MiB (a body
+    // over the cap fails the request with 413, mapped below).
+    let body = reqwest::Body::wrap_stream(request_body_stream(req.into_body()));
 
     let url = format!("http://{target}{uri}");
     let mut builder = state.inner.client.request(method.clone(), &url);
@@ -342,6 +334,15 @@ async fn proxy_http_inner(
     let upstream = match state.inner.client.execute(request).await {
         Ok(upstream) => upstream,
         Err(err) => {
+            // A request body over the 100 MiB cap fails the stream: the
+            // client gets the same 413 the buffering version returned.
+            if error_chain_contains::<http_body_util::LengthLimitError>(&err) {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body exceeds the 100 MiB limit",
+                )
+                    .into_response();
+            }
             tracing::warn!(node = %node, target = %target, "upstream request failed: {err}");
             // The node went away: whoever saw this marks it asleep so the
             // next request runs the wake flow (wake-page mode turns this
@@ -382,8 +383,10 @@ async fn proxy_http_inner(
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut response = Response::builder().status(status);
+    // Tokens named in the upstream's Connection header are hop-by-hop too.
+    let connection_tokens = connection_tokens(upstream.headers());
     for (name, value) in upstream.headers() {
-        if is_excluded_response_header(name) {
+        if is_excluded_response_header(name, &connection_tokens) {
             continue;
         }
         response = response.header(name.clone(), value.clone());
@@ -411,9 +414,67 @@ fn is_excluded_request_header(name: &HeaderName, headers: &HeaderMap) -> bool {
     connection_tokens(headers).contains(name)
 }
 
-fn is_excluded_response_header(name: &HeaderName) -> bool {
+/// The request body as a stream of byte chunks for `reqwest::Body::wrap_stream`:
+/// the body is length-limited to the 100 MiB cap, and a body over the cap
+/// fails the stream with `LengthLimitError` (the caller maps that to 413).
+/// Trailer frames carry no body bytes and are skipped.
+fn request_body_stream(body: axum::body::Body) -> RequestBodyStream {
+    RequestBodyStream {
+        inner: http_body_util::BodyStream::new(http_body_util::Limited::new(body, MAX_BODY_BYTES)),
+    }
+}
+
+struct RequestBodyStream {
+    inner: http_body_util::BodyStream<http_body_util::Limited<axum::body::Body>>,
+}
+
+// The wrapped body is Unpin, so the stream is too.
+impl Unpin for RequestBodyStream {}
+
+impl futures_util::Stream for RequestBodyStream {
+    type Item = Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            match std::pin::Pin::new(&mut this.inner).poll_next(cx) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(None) => return std::task::Poll::Ready(None),
+                std::task::Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(data) => return std::task::Poll::Ready(Some(Ok(data))),
+                    // Trailer frames carry no body bytes; skip them.
+                    Err(_) => continue,
+                },
+                std::task::Poll::Ready(Some(Err(err))) => {
+                    return std::task::Poll::Ready(Some(Err(err)))
+                }
+            }
+        }
+    }
+}
+
+/// Whether any error in `err`'s source chain is of type `T`.
+fn error_chain_contains<T: std::error::Error + 'static>(
+    err: &(dyn std::error::Error + 'static),
+) -> bool {
+    let mut current = Some(err);
+    while let Some(err) = current {
+        if err.downcast_ref::<T>().is_some() {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}
+
+fn is_excluded_response_header(name: &HeaderName, connection_tokens: &HashSet<String>) -> bool {
     let name = name.as_str();
-    HOP_BY_HOP_HEADERS.contains(&name) || name == "content-length"
+    HOP_BY_HOP_HEADERS.contains(&name)
+        || name == "content-length"
+        || connection_tokens.contains(name)
 }
 
 fn connection_tokens(headers: &HeaderMap) -> HashSet<String> {
@@ -977,7 +1038,7 @@ mod tests {
                     wake_counter.fetch_add(1, Ordering::SeqCst);
                     if dead_for_wake.load(Ordering::SeqCst) {
                         // The node is gone: the wake never completes.
-                        std::future::pending::<Result<(), String>>().await;
+                        std::future::pending::<()>().await;
                     }
                     Ok(())
                 })
@@ -1594,6 +1655,158 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn large_streamed_upload_is_relaid_intact() {
+        // A 12 MiB upload (over any buffer) streams to the upstream and
+        // arrives byte-identical.
+        let payload: Vec<u8> = (0..12 * 1024 * 1024)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let expected = payload.clone();
+        let received: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let received_server = received.clone();
+        let upstream = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let received_server = received_server.clone();
+            async move {
+                let body = axum::body::to_bytes(req.into_body(), 32 * 1024 * 1024)
+                    .await
+                    .unwrap();
+                *received_server.lock().unwrap() = Some(body.to_vec());
+                "upload-ok"
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (base, _state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config(addr.to_string())],
+            vec![],
+        )
+        .await;
+
+        let client = test_client();
+        let response = client
+            .post(format!("{base}/upload"))
+            .header("host", "app.example")
+            .body(payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.text().await.unwrap(), "upload-ok");
+        assert_eq!(
+            *received.lock().unwrap(),
+            Some(expected),
+            "the upstream must receive the whole body, byte-identical"
+        );
+    }
+
+    #[tokio::test]
+    async fn response_connection_tokens_are_stripped() {
+        // The upstream names x-secret in its Connection header: the header
+        // is hop-by-hop and must not reach the client.
+        let upstream = axum::Router::new().fallback(|| async {
+            (
+                [
+                    ("connection", "x-secret"),
+                    ("x-secret", "hidden"),
+                    (HEADER_FOR_TEST, "kept"),
+                ],
+                "ok",
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (base, _state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config(addr.to_string())],
+            vec![],
+        )
+        .await;
+
+        let client = test_client();
+        let response = client
+            .get(format!("{base}/x"))
+            .header("host", "app.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers().clone();
+        assert!(
+            headers.get("x-secret").is_none(),
+            "Connection-listed response header must go: {headers:?}"
+        );
+        assert_eq!(headers[HEADER_FOR_TEST], "kept");
+    }
+
+    #[tokio::test]
+    async fn request_body_stream_fails_over_the_length_limit() {
+        // The stream adapter enforces the byte cap: a body over the limit
+        // fails with the length-limit error (the proxy maps that to 413).
+        use futures_util::StreamExt;
+        let chunks = vec![
+            Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![1u8; 64])),
+            Ok(axum::body::Bytes::from(vec![2u8; 64])),
+        ];
+        let body = axum::body::Body::from_stream(futures_util::stream::iter(chunks));
+        let mut stream = RequestBodyStream {
+            inner: http_body_util::BodyStream::new(http_body_util::Limited::new(body, 100)),
+        };
+        // The first chunk fits under the limit ...
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first.len(), 64);
+        // ... the second would exceed it.
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert!(
+            err.downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some(),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn error_chain_finds_nested_errors() {
+        #[derive(Debug)]
+        struct Leaf(&'static str);
+        impl std::fmt::Display for Leaf {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "leaf: {}", self.0)
+            }
+        }
+        impl std::error::Error for Leaf {}
+
+        #[derive(Debug)]
+        struct Wrapper(Box<dyn std::error::Error + Send + Sync>);
+        impl std::fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "wrapper: {}", self.0)
+            }
+        }
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&*self.0)
+            }
+        }
+
+        let inner: Box<dyn std::error::Error + Send + Sync> = Box::new(Leaf("boom"));
+        let err = Wrapper(inner);
+        assert!(error_chain_contains::<Leaf>(&err));
+        assert!(!error_chain_contains::<std::io::Error>(&err));
+    }
+
+    #[tokio::test]
     async fn websocket_relay_round_trips_text_and_binary() {
         // Upstream WebSocket server: echo every message with a prefix.
         let addr = spawn_ws_upstream(|mut socket| async move {
@@ -1733,11 +1946,9 @@ mod tests {
         let addr = spawn_ws_upstream(move |mut socket| {
             let seen_upstream = seen_upstream.clone();
             async move {
-                if let Some(Ok(Message::Close(frame))) = socket.next().await {
-                    if let Some(frame) = frame {
-                        *seen_upstream.lock().unwrap() =
-                            Some((frame.code.into(), frame.reason.to_string()));
-                    }
+                if let Some(Ok(Message::Close(Some(frame)))) = socket.next().await {
+                    *seen_upstream.lock().unwrap() =
+                        Some((frame.code.into(), frame.reason.to_string()));
                 }
             }
         })
