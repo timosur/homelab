@@ -4,7 +4,9 @@
 //! of [`Node::wake`] share one in-flight wake: the first caller runs the wake
 //! chain and the readiness wait, later callers await the same outcome instead
 //! of sending duplicate packets. The phase returns to `Sleeping` when the
-//! wake fails or times out, so the next caller retries. If the running wake is
+//! wake fails or times out, so the next caller retries. `Ready` is verified
+//! again on every `wake()` (a node that went back to sleep is woken again,
+//! see [`Node::mark_asleep`]). If the running wake is
 //! cancelled (shutdown, dropped task), waiters are released with
 //! [`WakeError::Interrupted`] and the phase resets.
 
@@ -132,7 +134,26 @@ impl Node {
 
     /// Wake the node and wait until it is ready. Concurrent callers share the
     /// first caller's wake and all receive the same outcome.
+    ///
+    /// `Ready` is not terminal: before short-circuiting, the readiness check
+    /// runs again. A node that went back to sleep is marked `Sleeping` and
+    /// woken again, so a stale `Ready` can never serve requests forever.
     pub async fn wake(&self) -> Result<(), WakeError> {
+        let is_ready = matches!(
+            *self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()),
+            InnerState::Ready
+        );
+        if is_ready {
+            if self.check_ready().await {
+                return Ok(());
+            }
+            tracing::info!(node = %self.name(), "readiness re-check failed; waking again");
+            self.mark_asleep();
+        }
         let join = {
             let mut state = self
                 .inner
@@ -167,6 +188,26 @@ impl Node {
         let outcome = self.run().await;
         self.finish(outcome.clone());
         outcome
+    }
+
+    /// Run the configured readiness check once, without changing the phase.
+    async fn check_ready(&self) -> bool {
+        (self.inner.ready)(Arc::new(self.inner.config.clone())).await
+    }
+
+    /// Force the node back to `Sleeping`. Triggers call this when they saw
+    /// the node go away from outside; an in-flight wake is left alone.
+    pub fn mark_asleep(&self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if matches!(*state, InnerState::Ready) {
+            *state = InnerState::Sleeping;
+            drop(state);
+            metrics::set_phase(self.name(), 0);
+        }
     }
 
     /// Send the wake packet(s), then wait for readiness.
@@ -326,6 +367,64 @@ mod tests {
         node.wake().await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(node.phase(), Phase::Ready);
+    }
+
+    #[tokio::test]
+    async fn ready_node_that_became_unready_is_woken_again() {
+        use std::sync::atomic::AtomicBool;
+
+        let awake = Arc::new(AtomicBool::new(true));
+        let ready_flag = awake.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let mut config = node_config();
+        config.wake_timeout_seconds = 1;
+        config.ready_poll_seconds = 1;
+        let node = Node::with_fns(
+            config,
+            move |_config| {
+                let counter = counter.clone();
+                Box::pin(async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            },
+            move |_config| {
+                let ready_flag = ready_flag.clone();
+                Box::pin(async move { ready_flag.load(Ordering::SeqCst) })
+            },
+        );
+
+        node.wake().await.unwrap();
+        assert_eq!(node.phase(), Phase::Ready);
+
+        // The node goes away (crash, manual suspend) while phase says Ready.
+        awake.store(false, Ordering::SeqCst);
+        // The next wake must re-check, fall back to Sleeping and wake again.
+        let result = node.wake().await;
+        assert!(
+            matches!(result, Err(WakeError::Timeout(_))),
+            "the node never came back: {result:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "wake chain must re-run");
+        assert_eq!(node.phase(), Phase::Sleeping);
+
+        // The node is back: a wake now succeeds and stays Ready.
+        awake.store(true, Ordering::SeqCst);
+        node.wake().await.unwrap();
+        assert_eq!(node.phase(), Phase::Ready);
+    }
+
+    #[test]
+    fn mark_asleep_resets_a_ready_node() {
+        let node = Node::with_fns(
+            node_config(),
+            |_| Box::pin(async { Ok(()) }),
+            always_ready(),
+        );
+        assert_eq!(node.phase(), Phase::Sleeping);
+        node.mark_asleep();
+        assert_eq!(node.phase(), Phase::Sleeping);
     }
 
     #[tokio::test]
