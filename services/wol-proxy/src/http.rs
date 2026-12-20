@@ -432,9 +432,13 @@ struct RequestBodyStream {
     inner: http_body_util::BodyStream<http_body_util::Limited<axum::body::Body>>,
 }
 
-// The wrapped body is Unpin, so the stream is too.
+// The wrapped stream is Unpin, so this one is too.
 impl Unpin for RequestBodyStream {}
 
+// `futures_util` blankets `Stream<Item = Result<T, E>>` into `TryStream`,
+// which is what `reqwest::Body::wrap_stream` takes in 0.13. The boxed error
+// is what `http_body_util::Limited` yields (including `LengthLimitError`,
+// mapped to 413 by the caller).
 impl futures_util::Stream for RequestBodyStream {
     type Item = Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>>;
 
