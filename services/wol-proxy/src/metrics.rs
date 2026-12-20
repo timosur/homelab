@@ -24,6 +24,13 @@ struct Node {
     node: String,
 }
 
+/// Labels for the per-trigger TCP metrics (`listen` is the configured bind
+/// address of the trigger).
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct TcpTrigger {
+    listen: String,
+}
+
 struct State {
     /// The registry owns the registered metric clones; kept for rendering.
     registry: Registry,
@@ -31,6 +38,11 @@ struct State {
     failures: Family<NodeMethod, Counter>,
     success: Family<Node, Counter>,
     phase: Family<Node, Gauge>,
+    tcp_active: Family<TcpTrigger, Gauge>,
+    tcp_accepted: Family<TcpTrigger, Counter>,
+    tcp_rejected: Family<TcpTrigger, Counter>,
+    tcp_wake_timeouts: Family<TcpTrigger, Counter>,
+    tcp_bytes: Family<TcpTrigger, Counter>,
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
@@ -65,12 +77,47 @@ pub fn init() {
             "Node phase: 0 sleeping, 1 waking, 2 ready.",
             phase.clone(),
         );
+        let tcp_active = Family::<TcpTrigger, Gauge>::default();
+        let tcp_accepted = Family::<TcpTrigger, Counter>::default();
+        let tcp_rejected = Family::<TcpTrigger, Counter>::default();
+        let tcp_wake_timeouts = Family::<TcpTrigger, Counter>::default();
+        let tcp_bytes = Family::<TcpTrigger, Counter>::default();
+        registry.register(
+            "wol_proxy_tcp_active_sessions",
+            "TCP trigger sessions currently open.",
+            tcp_active.clone(),
+        );
+        registry.register(
+            "wol_proxy_tcp_accepted",
+            "TCP trigger connections accepted.",
+            tcp_accepted.clone(),
+        );
+        registry.register(
+            "wol_proxy_tcp_rejected",
+            "TCP trigger connections rejected (banner written).",
+            tcp_rejected.clone(),
+        );
+        registry.register(
+            "wol_proxy_tcp_wake_timeouts",
+            "TCP trigger sessions rejected after the wake timeout.",
+            tcp_wake_timeouts.clone(),
+        );
+        registry.register(
+            "wol_proxy_tcp_bytes_forwarded",
+            "TCP trigger bytes forwarded in both directions.",
+            tcp_bytes.clone(),
+        );
         State {
             registry,
             attempts,
             failures,
             success,
             phase,
+            tcp_active,
+            tcp_accepted,
+            tcp_rejected,
+            tcp_wake_timeouts,
+            tcp_bytes,
         }
     });
 }
@@ -122,6 +169,70 @@ pub fn set_phase(node: &str, phase: u8) {
     }
 }
 
+/// A handle to the TCP trigger metrics of one listener, so the session code
+/// does not build label sets on every event. Every method is a no-op until
+/// [`init`] has run.
+#[derive(Clone)]
+pub struct TcpMetricsHandle {
+    listen: String,
+}
+
+impl TcpMetricsHandle {
+    pub fn new(listen: &str) -> TcpMetricsHandle {
+        TcpMetricsHandle {
+            listen: listen.to_string(),
+        }
+    }
+
+    fn labels(&self) -> Option<TcpTrigger> {
+        state().map(|_| TcpTrigger {
+            listen: self.listen.clone(),
+        })
+    }
+
+    /// A TCP session started.
+    pub fn session_open(&self) {
+        if let (Some(state), Some(labels)) = (state(), self.labels()) {
+            state.tcp_active.get_or_create(&labels).inc();
+        }
+    }
+
+    /// A TCP session ended.
+    pub fn session_close(&self) {
+        if let (Some(state), Some(labels)) = (state(), self.labels()) {
+            state.tcp_active.get_or_create(&labels).dec();
+        }
+    }
+
+    /// A TCP connection was accepted.
+    pub fn accepted(&self) {
+        if let (Some(state), Some(labels)) = (state(), self.labels()) {
+            state.tcp_accepted.get_or_create(&labels).inc();
+        }
+    }
+
+    /// A TCP connection was rejected (banner written, close follows).
+    pub fn rejected(&self) {
+        if let (Some(state), Some(labels)) = (state(), self.labels()) {
+            state.tcp_rejected.get_or_create(&labels).inc();
+        }
+    }
+
+    /// A TCP session was rejected after the wake timeout.
+    pub fn wake_timeout(&self) {
+        if let (Some(state), Some(labels)) = (state(), self.labels()) {
+            state.tcp_wake_timeouts.get_or_create(&labels).inc();
+        }
+    }
+
+    /// Bytes forwarded in either direction.
+    pub fn bytes(&self, count: u64) {
+        if let (Some(state), Some(labels)) = (state(), self.labels()) {
+            state.tcp_bytes.get_or_create(&labels).inc_by(count);
+        }
+    }
+}
+
 /// Render all registered metrics in the Open Metrics text exposition format.
 pub fn render() -> Result<String, std::fmt::Error> {
     let mut buffer = String::new();
@@ -129,6 +240,21 @@ pub fn render() -> Result<String, std::fmt::Error> {
         encode(&mut buffer, &state.registry)?;
     }
     Ok(buffer)
+}
+
+/// One rendered TCP metric line of a listener for tests, e.g.
+/// `wol_proxy_tcp_accepted{listen="127.0.0.1:0"} 1`; `None` when the family
+/// or the label is not registered yet.
+#[cfg(test)]
+pub fn tcp_metric_line(family: &str, listen: &str) -> Option<String> {
+    let mut buffer = String::new();
+    encode(&mut buffer, &state()?.registry).ok()?;
+    buffer
+        .lines()
+        .find(|line| {
+            !line.starts_with('#') && line.starts_with(&format!("{family}{{listen=\"{listen}\"}}"))
+        })
+        .map(str::to_string)
 }
 
 #[cfg(test)]
