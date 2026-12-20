@@ -126,6 +126,16 @@ plugins:
       digest: sha256:e42807c387691ecb4bbe4b22de5ddec0b7a38be36d4d51eab945be86b27987b4
 
 controlPlane:
+  # Next to central-postgres: on the memory-starved homelab-arm-small it stalled seconds on page
+  # faults, turning 6-30 ms queries into 1-7 s requests (2026-12-20).
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: In
+                values: [homelab-amd]
   resources:
     limits:
       cpu: '1'
