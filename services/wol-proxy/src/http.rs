@@ -156,6 +156,25 @@ async fn handle(State(state): State<TriggerState>, req: Request) -> Response {
         return (StatusCode::NOT_FOUND, format!("Unknown host: {host}")).into_response();
     };
 
+    // A request announcing a body over the 100 MiB cap is rejected before
+    // the wake flow and before any upstream contact: the streaming cap in
+    // `request_body_stream` would answer the same 413 only after connecting
+    // (and streaming the body to the upstream). A missing or unparsable
+    // `Content-Length` falls through to that streaming cap.
+    if req
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .is_some_and(|length| length > MAX_BODY_BYTES as u64)
+    {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body exceeds the 100 MiB limit",
+        )
+            .into_response();
+    }
+
     // Wake handling, per the configured mode.
     match state.inner.wake_mode {
         WakeMode::Blocking => {
@@ -348,10 +367,16 @@ async fn proxy_http_inner(
                     .into_response();
             }
             tracing::warn!(node = %node, target = %target, "upstream request failed: {err}");
-            // The node went away: whoever saw this marks it asleep so the
-            // next request runs the wake flow (wake-page mode turns this
-            // request itself into the wake page).
-            state.inner.node.mark_asleep();
+            // Only an upstream *connect* error (connection refused, connect
+            // timeout, unreachable — `reqwest::Error::is_connect`) means the
+            // node went away: mark it asleep so the next request runs the
+            // wake flow (wake-page mode turns this request itself into the
+            // wake page). A failure after the connection was up (5xx is a
+            // successful exchange; a mid-stream reset) says nothing about
+            // the node's power state and must not mark it asleep.
+            if err.is_connect() {
+                state.inner.node.mark_asleep();
+            }
             // A cached GET may still answer while the upstream is down.
             if let Some(response) = cached_response(state, &method, path) {
                 return response;
@@ -432,9 +457,13 @@ struct RequestBodyStream {
     inner: http_body_util::BodyStream<http_body_util::Limited<axum::body::Body>>,
 }
 
-// The wrapped body is Unpin, so the stream is too.
+// The wrapped stream is Unpin, so this one is too.
 impl Unpin for RequestBodyStream {}
 
+// `futures_util` blankets `Stream<Item = Result<T, E>>` into `TryStream`,
+// which is what `reqwest::Body::wrap_stream` takes in 0.13. The boxed error
+// is what `http_body_util::Limited` yields (including `LengthLimitError`,
+// mapped to 413 by the caller).
 impl futures_util::Stream for RequestBodyStream {
     type Item = Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -1604,7 +1633,8 @@ mod tests {
         // The upstream announces a 100-byte body, sends fewer bytes and
         // closes: the connection ends mid-message. The proxied stream ends
         // with an error instead of a clean end; the request must not stay
-        // active.
+        // active. The node answered the connection, so a mid-stream error
+        // must not mark it asleep either.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1649,6 +1679,10 @@ mod tests {
             vec![],
         )
         .await;
+        // The node is up before the request: the mid-stream error below
+        // must not pull it back to Sleeping.
+        state.inner.node.wake().await.unwrap();
+        assert_eq!(state.inner.node.phase(), Phase::Ready);
 
         let client = test_client();
         let mut response = client
@@ -1673,6 +1707,43 @@ mod tests {
             state.inner.activity.active_requests("desktop"),
             0,
             "an upstream reset mid-stream must finish the request"
+        );
+        assert_eq!(
+            state.inner.node.phase(),
+            Phase::Ready,
+            "a mid-stream upstream error must not mark the node asleep"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_error_still_marks_the_node_asleep() {
+        // The mirror of the mid-stream test: nothing listens upstream, so
+        // the request fails at *connect* time. That is the one failure that
+        // proves the node went away and must mark it asleep.
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (base, state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config("127.0.0.1:1".to_string())],
+            vec![],
+        )
+        .await;
+        // The node is up before the request.
+        state.inner.node.wake().await.unwrap();
+        assert_eq!(state.inner.node.phase(), Phase::Ready);
+
+        let client = test_client();
+        let response = client
+            .get(format!("{base}/anything"))
+            .header("host", "app.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            state.inner.node.phase(),
+            Phase::Sleeping,
+            "a connect error must mark the node asleep"
         );
     }
 
@@ -1887,6 +1958,84 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body, "/real/path?q=1");
+    }
+
+    #[tokio::test]
+    async fn oversized_content_length_is_a_413_before_the_upstream_is_contacted() {
+        // A request announcing a body over the 100 MiB cap must be rejected
+        // with 413 before anything else happens: no wake, no upstream
+        // contact. The fake upstream records every request it sees; it must
+        // only ever see the at-cap request below.
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_server = seen.clone();
+        let upstream = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let seen_server = seen_server.clone();
+            async move {
+                seen_server
+                    .lock()
+                    .unwrap()
+                    .push(req.uri().path().to_string());
+                "proxied"
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (_base, state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config(addr.to_string())],
+            vec![],
+        )
+        .await;
+
+        // One byte over the cap: rejected before the wake flow and before
+        // any connect (the body is never read, so an empty body is fine).
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/upload")
+            .header("host", "app.example")
+            .header(
+                axum::http::header::CONTENT_LENGTH,
+                (MAX_BODY_BYTES as u64 + 1).to_string(),
+            )
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = handle(State(state.clone()), request).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(body, "request body exceeds the 100 MiB limit");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "the oversized request must never reach the upstream"
+        );
+        // The wake flow did not run either: the node is still asleep.
+        assert_eq!(state.inner.node.phase(), Phase::Sleeping);
+
+        // Exactly the cap is not over it: the request is proxied.
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/upload")
+            .header("host", "app.example")
+            .header(
+                axum::http::header::CONTENT_LENGTH,
+                MAX_BODY_BYTES.to_string(),
+            )
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = handle(State(state.clone()), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(body, "proxied");
+        assert_eq!(*seen.lock().unwrap(), vec!["/upload".to_string()]);
     }
 
     #[tokio::test]

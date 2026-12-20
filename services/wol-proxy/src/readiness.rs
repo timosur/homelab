@@ -95,9 +95,12 @@ fn build_kubernetes_client() -> Option<KubernetesClient> {
     if let Some(ca) = &api.ca_cert {
         match reqwest::Certificate::from_pem(ca.as_bytes()) {
             Ok(cert) => {
-                builder = builder
-                    .add_root_certificate(cert)
-                    .tls_built_in_root_certs(false);
+                // Trust the in-cluster CA and nothing else: the API server
+                // certificate is signed by it. This is the reqwest 0.13
+                // replacement for `add_root_certificate` combined with
+                // `tls_built_in_root_certs(false)` (reqwest 0.13 dropped the
+                // latter and deprecated the former).
+                builder = builder.tls_certs_only([cert]);
             }
             Err(err) => {
                 tracing::warn!("cannot parse Kubernetes CA certificate: {err}");
