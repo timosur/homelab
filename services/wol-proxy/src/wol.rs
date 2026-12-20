@@ -58,7 +58,8 @@ mod tests {
 
     #[test]
     fn magic_packet_is_six_ff_bytes_then_sixteen_mac_copies() {
-        let mac = [0x30, 0x9c, 0x23, 0x8a, 0x30, 0xe3];
+        // A locally-administered test MAC, never a real device address.
+        let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x03];
         let packet = magic_packet(&mac);
         assert_eq!(packet.len(), 102);
         assert_eq!(&packet[..6], &[0xFF; 6]);
@@ -85,11 +86,11 @@ mod tests {
     fn broadcast_selection_prefers_node_then_default_then_limited() {
         assert_eq!(
             broadcast_for(Some("192.0.2.255"), Some("198.51.100.255")),
-            "192.0.2.255".parse().unwrap()
+            "192.0.2.255".parse::<Ipv4Addr>().unwrap()
         );
         assert_eq!(
             broadcast_for(None, Some("198.51.100.255")),
-            "198.51.100.255".parse().unwrap()
+            "198.51.100.255".parse::<Ipv4Addr>().unwrap()
         );
         assert_eq!(broadcast_for(None, None), Ipv4Addr::new(255, 255, 255, 255));
     }

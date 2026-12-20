@@ -6,10 +6,10 @@ use crate::config::NodeConfig;
 
 /// Probe a `host:port` TCP target.
 pub async fn tcp_probe(target: &str, timeout: Duration) -> bool {
-    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(target)).await {
-        Ok(Ok(_stream)) => true,
-        _ => false,
-    }
+    matches!(
+        tokio::time::timeout(timeout, tokio::net::TcpStream::connect(target)).await,
+        Ok(Ok(_stream))
+    )
 }
 
 /// True when every configured readiness check passes. With no `ready` section
@@ -37,29 +37,12 @@ pub async fn node_ready(config: &NodeConfig) -> bool {
 /// in-cluster service account when available; fails closed (false) when the
 /// API cannot be reached or the condition is not `True`.
 async fn kubernetes_node_ready(node_name: &str) -> bool {
-    let Some(api) = in_cluster_api() else {
+    let Some(api) = kubernetes_api() else {
         tracing::debug!("no in-cluster Kubernetes API; cannot check node Ready");
         return false;
     };
     let url = format!("{}/api/v1/nodes/{node_name}", api.base);
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(5));
-    if let Some(ca) = &api.ca_cert {
-        match reqwest::Certificate::from_pem(ca.as_bytes()) {
-            Ok(cert) => {
-                builder = builder
-                    .add_root_certificate(cert)
-                    .tls_built_in_root_certs(false);
-            }
-            Err(err) => {
-                tracing::warn!("cannot parse Kubernetes CA certificate: {err}");
-                return false;
-            }
-        }
-    }
-    let Ok(client) = builder.build() else {
-        return false;
-    };
-    let Ok(response) = client.get(&url).bearer_auth(&api.token).send().await else {
+    let Ok(response) = api.client.get(&url).bearer_auth(&api.token).send().await else {
         return false;
     };
     if !response.status().is_success() {
@@ -88,6 +71,46 @@ struct InClusterApi {
     base: String,
     token: String,
     ca_cert: Option<String>,
+}
+
+/// The Kubernetes client, built once per process from the service account.
+struct KubernetesClient {
+    base: String,
+    token: String,
+    client: reqwest::Client,
+}
+
+fn kubernetes_api() -> Option<&'static KubernetesClient> {
+    static CLIENT: std::sync::OnceLock<Option<KubernetesClient>> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(build_kubernetes_client).as_ref()
+}
+
+fn build_kubernetes_client() -> Option<KubernetesClient> {
+    let api = in_cluster_api()?;
+    let mut builder = reqwest::Client::builder()
+        // The Kubernetes API server is a cluster-internal address; a proxy
+        // advertised in the environment must never intercept it.
+        .no_proxy()
+        .timeout(Duration::from_secs(5));
+    if let Some(ca) = &api.ca_cert {
+        match reqwest::Certificate::from_pem(ca.as_bytes()) {
+            Ok(cert) => {
+                builder = builder
+                    .add_root_certificate(cert)
+                    .tls_built_in_root_certs(false);
+            }
+            Err(err) => {
+                tracing::warn!("cannot parse Kubernetes CA certificate: {err}");
+                return None;
+            }
+        }
+    }
+    let client = builder.build().ok()?;
+    Some(KubernetesClient {
+        base: api.base,
+        token: api.token,
+        client,
+    })
 }
 
 fn in_cluster_api() -> Option<InClusterApi> {

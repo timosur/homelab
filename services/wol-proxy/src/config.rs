@@ -4,15 +4,16 @@
 //! endpoints and timeouts all come from the file; nothing environment-specific
 //! is hard-coded.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::wake_page::WakePage;
+
 pub const API_VERSION: &str = "wol-proxy.io/v1alpha1";
 pub const DEFAULT_ADMIN_LISTEN: &str = "0.0.0.0:9109";
-pub const DEFAULT_AGENT_LISTEN: &str = "0.0.0.0:9110";
 pub const DEFAULT_WAKE_TIMEOUT_SECONDS: u64 = 120;
 pub const DEFAULT_READY_POLL_SECONDS: u64 = 3;
 
@@ -28,6 +29,8 @@ pub struct Config {
     pub agent: Option<AgentConfig>,
     #[serde(default)]
     pub nodes: Vec<NodeConfig>,
+    #[serde(default)]
+    pub triggers: Vec<TriggerConfig>,
 }
 
 /// Admin endpoints: `/healthz`, `/readyz`, `/metrics`.
@@ -47,7 +50,8 @@ fn default_admin_listen() -> String {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
-    #[serde(default = "default_agent_listen")]
+    /// Bind address, `host:port`. Required — the agent never binds an
+    /// implicit `0.0.0.0`; write the bind address explicitly.
     pub listen: String,
     /// Bearer token for `POST /v1/wake`; mutually required with `tokenFile`.
     #[serde(default)]
@@ -61,10 +65,6 @@ pub struct AgentConfig {
     /// Agent base URLs the `wol-agent` wake method tries, in order.
     #[serde(default)]
     pub urls: Vec<String>,
-}
-
-fn default_agent_listen() -> String {
-    DEFAULT_AGENT_LISTEN.to_string()
 }
 
 /// One wakeable machine.
@@ -114,6 +114,87 @@ pub struct ReadyConfig {
     /// Require the Kubernetes Node condition `Ready`.
     #[serde(rename = "kubernetesNodeReady", default)]
     pub kubernetes_node_ready: Option<bool>,
+}
+
+/// One trigger entry; every entry binds one listener.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggerConfig {
+    pub http: HttpTriggerConfig,
+}
+
+/// An HTTP listener that wakes a node on demand and reverse-proxies requests
+/// to it (port of `NodeGroupProxy` from `wol_proxy/proxy.py`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpTriggerConfig {
+    /// Bind address, `host:port`. Required — like the agent, the listener
+    /// never binds an implicit `0.0.0.0`.
+    pub listen: String,
+    /// Name of the `nodes` entry this listener wakes.
+    pub node: String,
+    /// What a request gets while the node is asleep.
+    #[serde(rename = "wakeMode", default)]
+    pub wake_mode: WakeMode,
+    /// Hostname-to-upstream routing entries; at least one is required.
+    pub hosts: Vec<HostRouteConfig>,
+    /// GET paths served from the last successful upstream response while the
+    /// node is asleep.
+    #[serde(rename = "cachedPaths", default)]
+    pub cached_paths: Vec<String>,
+    /// Initial values for cached paths (JSON strings).
+    #[serde(rename = "cachedPathDefaults", default)]
+    pub cached_path_defaults: BTreeMap<String, String>,
+    /// Wake-page strings for `wakeMode: wakePage`.
+    #[serde(default)]
+    pub wake_page: WakePage,
+}
+
+/// What happens when a request arrives while the node is asleep.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum WakeMode {
+    /// The request blocks until the node is ready (or the wake times out).
+    #[default]
+    Blocking,
+    /// GET requests get the wake-up page (which polls `/wol-proxy/status`);
+    /// other requests get `503` with `Retry-After: 5`.
+    WakePage,
+}
+
+/// One hostname routed to an upstream target.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostRouteConfig {
+    /// Hostname matched against the request `Host` header (port stripped).
+    pub hostname: String,
+    /// Upstream target, `host:port`.
+    pub target: String,
+    /// Path-prefix overrides: a request whose path starts with `prefix`
+    /// goes to this target instead. First match wins.
+    #[serde(rename = "pathRoutes", default)]
+    pub path_routes: Vec<PathRouteConfig>,
+}
+
+/// Route one path prefix to another target.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathRouteConfig {
+    /// Path prefix, e.g. `/api`. Must start with `/`.
+    pub prefix: String,
+    /// Upstream target, `host:port`.
+    pub target: String,
+}
+
+impl HostRouteConfig {
+    /// Resolve the upstream target for a request path: the first matching
+    /// path route, otherwise the host's own target.
+    pub fn resolve_target(&self, path: &str) -> &str {
+        self.path_routes
+            .iter()
+            .find(|route| path.starts_with(route.prefix.as_str()))
+            .map_or(self.target.as_str(), |route| route.target.as_str())
+    }
 }
 
 /// One way to send the wake signal; tried in configured order.
@@ -192,7 +273,10 @@ pub fn parse_target_addr(value: &str, what: &str) -> Result<ListenAddr, String> 
     if port == 0 {
         return Err(format!("{what} {value}: port must be between 1 and 65535"));
     }
-    Ok(ListenAddr { host: unbracket(host), port })
+    Ok(ListenAddr {
+        host: unbracket(host),
+        port,
+    })
 }
 
 fn split_host_port(value: &str) -> Result<(&str, u16), String> {
@@ -200,9 +284,9 @@ fn split_host_port(value: &str) -> Result<(&str, u16), String> {
         Some(parts) => parts,
         None => return Err(format!("missing port in {value:?} (expected host:port)")),
     };
-    let port: u16 = port
-        .parse()
-        .map_err(|_| format!("invalid port in {value:?} (expected a number between 1 and 65535)"))?;
+    let port: u16 = port.parse().map_err(|_| {
+        format!("invalid port in {value:?} (expected a number between 1 and 65535)")
+    })?;
     Ok((host, port))
 }
 
@@ -215,10 +299,7 @@ fn unbracket(host: &str) -> String {
 
 /// Parse a MAC address in `aa:bb:cc:dd:ee:ff` or `aa-bb-cc-dd-ee-ff` form.
 pub fn parse_mac(value: &str) -> Option<[u8; 6]> {
-    let hex: String = value
-        .chars()
-        .filter(|c| *c != ':' && *c != '-')
-        .collect();
+    let hex: String = value.chars().filter(|c| *c != ':' && *c != '-').collect();
     if hex.len() != 12 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
@@ -245,6 +326,55 @@ fn parse_ipv4(value: &str) -> Option<Ipv4Addr> {
     value.parse().ok()
 }
 
+/// Resolve the agent bearer token from `token` or `tokenFile`. I/O and
+/// empty-file problems are reported with the file path, never swallowed.
+pub fn resolve_agent_token(agent: &AgentConfig) -> Result<Option<String>, String> {
+    if let Some(token) = agent
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        return Ok(Some(token.to_string()));
+    }
+    if let Some(path) = &agent.token_file {
+        let content = std::fs::read_to_string(path)
+            .map_err(|err| format!("agent tokenFile {path}: {err}"))?;
+        let token = content.trim();
+        if token.is_empty() {
+            return Err(format!("agent tokenFile {path} is empty"));
+        }
+        return Ok(Some(token.to_string()));
+    }
+    Ok(None)
+}
+
+/// Safety check for an ssh destination user or host: only `[A-Za-z0-9._:-]`
+/// characters and no leading `-`, so a configured value can never be
+/// interpreted as an ssh option.
+pub fn validate_ssh_ident(value: &str, what: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+    {
+        return Err(format!(
+            "{what} {value:?} must not be empty, must not start with '-' and may only contain [A-Za-z0-9._:-]"
+        ));
+    }
+    Ok(())
+}
+
+/// Safety check for a file path passed to ssh (`knownHosts`, `keyPath`):
+/// no leading `-`, so the value can never be read as an ssh option.
+pub fn validate_no_leading_dash(value: &str, what: &str) -> Result<(), String> {
+    if value.starts_with('-') {
+        return Err(format!("{what} {value:?} must not start with '-'"));
+    }
+    Ok(())
+}
+
 impl Config {
     /// Parse a YAML configuration file.
     pub fn load(path: &Path) -> Result<Config, String> {
@@ -252,9 +382,13 @@ impl Config {
             .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
         let config: Config = serde_yaml::from_str(&text)
             .map_err(|err| format!("{}: invalid configuration: {err}", path.display()))?;
-        config
-            .validate()
-            .map_err(|errors| format!("{}: invalid configuration:\n{}", path.display(), errors.join("\n")))?;
+        config.validate().map_err(|errors| {
+            format!(
+                "{}: invalid configuration:\n{}",
+                path.display(),
+                errors.join("\n")
+            )
+        })?;
         Ok(config)
     }
 
@@ -272,16 +406,17 @@ impl Config {
             errors.push("at least one node is required".to_string());
         }
 
-        let mut listen_ports: Vec<(u16, &str)> = Vec::new();
+        let mut listen_ports: Vec<(u16, String)> = Vec::new();
         if let Some(admin) = &self.admin {
             match parse_listen_addr(&admin.listen, "admin listen") {
-                Ok(addr) => listen_ports.push((addr.port, "admin listen")),
+                Ok(addr) => listen_ports.push((addr.port, "admin listen".to_string())),
                 Err(err) => errors.push(err),
             }
         }
         if let Some(agent) = &self.agent {
-            match parse_listen_addr(&agent.listen, "agent listen") {
-                Ok(addr) => listen_ports.push((addr.port, "agent listen")),
+            // The agent bind address is explicit: no implicit 0.0.0.0.
+            match parse_target_addr(&agent.listen, "agent listen") {
+                Ok(addr) => listen_ports.push((addr.port, "agent listen".to_string())),
                 Err(err) => errors.push(err),
             }
             if !agent.urls.is_empty() && agent.token.is_none() && agent.token_file.is_none() {
@@ -290,6 +425,11 @@ impl Config {
                         .to_string(),
                 );
             }
+            // The token file must exist and be readable wherever the
+            // configuration is validated.
+            if let Err(err) = resolve_agent_token(agent) {
+                errors.push(err);
+            }
             for url in &agent.urls {
                 if let Err(err) = validate_agent_url(url) {
                     errors.push(format!("agent urls: {err}"));
@@ -297,19 +437,10 @@ impl Config {
             }
             if let Some(broadcast) = &agent.default_broadcast {
                 if parse_ipv4(broadcast).is_none() {
-                    errors.push(format!("agent defaultBroadcast {broadcast:?} must be an IPv4 address"));
+                    errors.push(format!(
+                        "agent defaultBroadcast {broadcast:?} must be an IPv4 address"
+                    ));
                 }
-            }
-        }
-
-        // Duplicate listen ports across every listener in the configuration.
-        listen_ports.sort_by_key(|(port, _)| *port);
-        for window in listen_ports.windows(2) {
-            let ((port_a, what_a), (port_b, what_b)) = (window[0], window[1]);
-            if port_a == port_b {
-                errors.push(format!(
-                    "duplicate listen port {port_a}: used by both {what_a} and {what_b}"
-                ));
             }
         }
 
@@ -318,7 +449,9 @@ impl Config {
         for node in &self.nodes {
             let label = format!("node {:?}", node.name);
             if node.name.is_empty() || node.name.chars().any(char::is_whitespace) {
-                errors.push(format!("{label}: name must be a non-empty string without spaces"));
+                errors.push(format!(
+                    "{label}: name must be a non-empty string without spaces"
+                ));
             } else if !seen_names.insert(node.name.clone()) {
                 errors.push(format!("duplicate node name: {:?}", node.name));
             }
@@ -350,7 +483,11 @@ impl Config {
                 match method {
                     WakeMethod::WolUdp => {}
                     WakeMethod::WolAgent => {
-                        if self.agent.as_ref().map_or(true, |agent| agent.urls.is_empty()) {
+                        if self
+                            .agent
+                            .as_ref()
+                            .is_none_or(|agent| agent.urls.is_empty())
+                        {
                             errors.push(format!(
                                 "{label}: wake method wol-agent requires agent.urls to be configured"
                             ));
@@ -359,20 +496,38 @@ impl Config {
                     WakeMethod::SshRelay {
                         host,
                         user,
+                        key_path,
                         known_hosts,
                         connect_timeout_seconds,
                         ..
                     } => {
-                        if host.is_empty() {
-                            errors.push(format!("{label}: ssh-relay requires a host"));
+                        if let Err(err) =
+                            validate_ssh_ident(host, &format!("{label} ssh-relay host"))
+                        {
+                            errors.push(err);
                         }
-                        if user.is_empty() {
-                            errors.push(format!("{label}: ssh-relay requires a user"));
+                        if let Err(err) =
+                            validate_ssh_ident(user, &format!("{label} ssh-relay user"))
+                        {
+                            errors.push(err);
                         }
                         if known_hosts.is_empty() {
                             errors.push(format!(
                                 "{label}: ssh-relay requires knownHosts (host keys are verified strictly)"
                             ));
+                        } else if let Err(err) = validate_no_leading_dash(
+                            known_hosts,
+                            &format!("{label} ssh-relay knownHosts"),
+                        ) {
+                            errors.push(err);
+                        }
+                        if let Some(key_path) = key_path {
+                            if let Err(err) = validate_no_leading_dash(
+                                key_path,
+                                &format!("{label} ssh-relay keyPath"),
+                            ) {
+                                errors.push(err);
+                            }
                         }
                         if *connect_timeout_seconds == 0 {
                             errors.push(format!(
@@ -406,6 +561,72 @@ impl Config {
             }
         }
 
+        let mut seen_trigger_ports: HashSet<u16> = HashSet::new();
+        for (index, trigger) in self.triggers.iter().enumerate() {
+            let label = format!("trigger http #{index}");
+            match parse_target_addr(&trigger.http.listen, &format!("{label} listen")) {
+                Ok(addr) => {
+                    if !seen_trigger_ports.insert(addr.port) {
+                        errors.push(format!("{label}: duplicate listen port {}", addr.port));
+                    } else {
+                        listen_ports.push((addr.port, label.clone()));
+                    }
+                }
+                Err(err) => errors.push(err),
+            }
+            if !self.nodes.iter().any(|node| node.name == trigger.http.node) {
+                errors.push(format!(
+                    "{label}: node {:?} is not one of the configured nodes",
+                    trigger.http.node
+                ));
+            }
+            if trigger.http.hosts.is_empty() {
+                errors.push(format!("{label}: at least one host is required"));
+            }
+            let mut seen_hostnames: HashSet<String> = HashSet::new();
+            for host in &trigger.http.hosts {
+                let host_label = format!("{label} host {:?}", host.hostname);
+                if host.hostname.is_empty() || host.hostname.contains([' ', '/']) {
+                    errors.push(format!(
+                        "{host_label}: hostname must be a non-empty bare hostname"
+                    ));
+                } else if !seen_hostnames.insert(host.hostname.clone()) {
+                    errors.push(format!("{label}: duplicate hostname {:?}", host.hostname));
+                }
+                if let Err(err) = parse_target_addr(&host.target, &host_label) {
+                    errors.push(err);
+                }
+                for route in &host.path_routes {
+                    if !route.prefix.starts_with('/') {
+                        errors.push(format!(
+                            "{host_label} path route {:?}: prefix must start with '/'",
+                            route.prefix
+                        ));
+                    }
+                    if let Err(err) = parse_target_addr(&route.target, &host_label) {
+                        errors.push(err);
+                    }
+                }
+            }
+            for path in &trigger.http.cached_paths {
+                if !path.starts_with('/') {
+                    errors.push(format!("{label} cachedPaths {path:?}: must start with '/'"));
+                }
+            }
+        }
+
+        // Duplicate listen ports across every listener in the configuration.
+        listen_ports.sort_by_key(|(port, _)| *port);
+        for window in listen_ports.windows(2) {
+            let (port_a, what_a) = (&window[0].0, &window[0].1);
+            let (port_b, what_b) = (&window[1].0, &window[1].1);
+            if port_a == port_b {
+                errors.push(format!(
+                    "duplicate listen port {port_a}: used by both {what_a} and {what_b}"
+                ));
+            }
+        }
+
         if errors.is_empty() {
             Ok(())
         } else {
@@ -415,10 +636,15 @@ impl Config {
 }
 
 fn validate_agent_url(url: &str) -> Result<(), String> {
-    let parsed = url::Url::parse(url).map_err(|err| format!("{url:?} is not a valid URL: {err}"))?;
+    let parsed =
+        url::Url::parse(url).map_err(|err| format!("{url:?} is not a valid URL: {err}"))?;
     match parsed.scheme() {
         "http" | "https" => {}
-        other => return Err(format!("{url:?}: scheme must be http or https, got {other:?}")),
+        other => {
+            return Err(format!(
+                "{url:?}: scheme must be http or https, got {other:?}"
+            ))
+        }
     }
     if parsed.host_str().unwrap_or("").is_empty() {
         return Err(format!("{url:?}: host must not be empty"));
@@ -453,9 +679,7 @@ nodes:
     }
 
     fn node_yaml(body: &str) -> String {
-        format!(
-            "apiVersion: {API_VERSION}\nnodes:\n{body}"
-        )
+        format!("apiVersion: {API_VERSION}\nnodes:\n{body}")
     }
 
     #[test]
@@ -495,7 +719,10 @@ nodes:
     #[test]
     fn empty_config_is_rejected() {
         let errors = parse(&format!("apiVersion: {API_VERSION}\n")).unwrap_err();
-        assert!(errors.iter().any(|e| e.contains("at least one node")), "{errors:?}");
+        assert!(
+            errors.iter().any(|e| e.contains("at least one node")),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -517,7 +744,10 @@ nodes:
 "#,
         );
         let errors = parse(&text).unwrap_err();
-        assert!(errors.iter().any(|e| e.contains("wake method")), "{errors:?}");
+        assert!(
+            errors.iter().any(|e| e.contains("wake method")),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -631,20 +861,14 @@ nodes:
         assert!(parse_listen_addr("0.0.0.0:abc", "x").is_err()); // not a number
         assert!(parse_target_addr(":22", "x").is_err()); // empty host
         assert!(parse_target_addr("host:", "x").is_err()); // empty port
-        assert_eq!(
-            parse_listen_addr(":9109", "x").unwrap().host,
-            "0.0.0.0"
-        );
+        assert_eq!(parse_listen_addr(":9109", "x").unwrap().host, "0.0.0.0");
         assert_eq!(parse_target_addr("host:22", "x").unwrap().port, 22);
-        assert_eq!(
-            parse_listen_addr("[::1]:9109", "x").unwrap().host,
-            "::1"
-        );
+        assert_eq!(parse_listen_addr("[::1]:9109", "x").unwrap().host, "::1");
     }
 
     #[test]
     fn timeouts_must_be_positive() {
-        for field in ("wakeTimeoutSeconds", "readyPollSeconds") {
+        for field in ["wakeTimeoutSeconds", "readyPollSeconds"] {
             let text = node_yaml(&format!(
                 r#"  - name: desktop
     mac: "02:00:00:00:00:01"
@@ -686,7 +910,9 @@ nodes:
         );
         let errors = parse(&text).unwrap_err();
         assert!(
-            errors.iter().any(|e| e.contains("wol-agent requires agent.urls")),
+            errors
+                .iter()
+                .any(|e| e.contains("wol-agent requires agent.urls")),
             "{errors:?}"
         );
 
@@ -695,6 +921,7 @@ nodes:
             r#"
 apiVersion: {API_VERSION}
 agent:
+  listen: "127.0.0.1:9110"
   urls:
     - http://agent.example:9110
 nodes:
@@ -717,6 +944,7 @@ nodes:
             r#"
 apiVersion: {API_VERSION}
 agent:
+  listen: "127.0.0.1:9110"
   token: "t"
   urls:
     - ftp://agent.example:9110
@@ -746,7 +974,10 @@ nodes:
         let errors = parse(&text).unwrap_err();
         assert!(errors.iter().any(|e| e.contains("host")), "{errors:?}");
         assert!(errors.iter().any(|e| e.contains("user")), "{errors:?}");
-        assert!(errors.iter().any(|e| e.contains("knownHosts")), "{errors:?}");
+        assert!(
+            errors.iter().any(|e| e.contains("knownHosts")),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -782,6 +1013,97 @@ nodes:
     }
 
     #[test]
+    fn agent_listen_is_required_and_must_be_explicit() {
+        // No listen: the agent section fails to parse.
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+agent:
+  token: "t"
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+"#
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("listen")),
+            "listen must be required: {errors:?}"
+        );
+
+        // ":9110" would bind every interface implicitly: rejected.
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+agent:
+  listen: ":9110"
+  token: "t"
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+"#
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("agent listen")),
+            "an implicit bind must be rejected: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn missing_token_file_fails_validation_with_the_path() {
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+agent:
+  listen: "127.0.0.1:9110"
+  tokenFile: /nonexistent/wol-proxy/agent-token
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+"#
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors.iter().any(
+                |e| e.contains("tokenFile") && e.contains("/nonexistent/wol-proxy/agent-token")
+            ),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn empty_token_file_fails_validation() {
+        let dir = std::env::temp_dir().join("wol-proxy-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("empty-token");
+        std::fs::write(&path, "  \n").unwrap();
+        let path = path.display().to_string();
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+agent:
+  listen: "127.0.0.1:9110"
+  tokenFile: {path}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+"#
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("empty")), "{errors:?}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
     fn full_example_config_is_valid() {
         let text = format!(
             r#"
@@ -790,7 +1112,7 @@ admin:
   listen: "0.0.0.0:9109"
 agent:
   listen: "0.0.0.0:9110"
-  tokenFile: /etc/wol-proxy/agent-token
+  token: "local-testing-only"
   defaultBroadcast: "192.0.2.255"
   urls:
     - http://192.0.2.10:9110
@@ -818,8 +1140,212 @@ nodes:
     ready:
       kubernetesNodeReady: true
     kubernetesNode: worker-2
+triggers:
+  - http:
+      listen: "0.0.0.0:8080"
+      node: desktop
+      wakeMode: wakePage
+      hosts:
+        - hostname: app.example
+          target: "192.0.2.30:8000"
+          pathRoutes:
+            - prefix: /api
+              target: "192.0.2.30:9000"
+      cachedPaths:
+        - /api/health
+      cachedPathDefaults:
+        /api/health: '{{"status": "starting"}}'
 "#
         );
         assert!(parse(&text).is_ok());
+    }
+
+    #[test]
+    fn http_trigger_parses_with_defaults() {
+        // Ports the NodeGroupBackend/PathRoute parsing of wol_proxy/config.py
+        // (hostname -> target, path prefix overrides, cached paths/defaults).
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+triggers:
+  - http:
+      listen: "0.0.0.0:8080"
+      node: desktop
+      hosts:
+        - hostname: app.example
+          target: "192.0.2.30:8000"
+"#
+        );
+        let config = parse(&text).expect("valid");
+        let trigger = config.triggers[0].http.clone();
+        assert_eq!(trigger.listen, "0.0.0.0:8080");
+        assert_eq!(trigger.wake_mode, WakeMode::Blocking);
+        assert_eq!(trigger.hosts.len(), 1);
+        assert_eq!(trigger.hosts[0].target, "192.0.2.30:8000");
+        assert!(trigger.cached_paths.is_empty());
+        assert!(trigger.cached_path_defaults.is_empty());
+        // Path routes resolve: first prefix match wins, else the host target.
+        assert_eq!(trigger.hosts[0].resolve_target("/other"), "192.0.2.30:8000");
+        let mut with_routes = trigger.hosts[0].clone();
+        with_routes
+            .path_routes
+            .push(crate::config::PathRouteConfig {
+                prefix: "/api".to_string(),
+                target: "192.0.2.30:9000".to_string(),
+            });
+        assert_eq!(with_routes.resolve_target("/api/v1"), "192.0.2.30:9000");
+        // Prefix matching is plain string prefixing, like Python's
+        // `path.startswith(route.prefix)` — `/apidocs` matches `/api`.
+        assert_eq!(with_routes.resolve_target("/apidocs"), "192.0.2.30:9000");
+        assert_eq!(with_routes.resolve_target("/other"), "192.0.2.30:8000");
+    }
+
+    #[test]
+    fn trigger_node_and_targets_are_validated() {
+        let base = || {
+            format!(
+                r#"
+apiVersion: {API_VERSION}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+triggers:
+  - http:
+      listen: "0.0.0.0:8080"
+      node: desktop
+      hosts:
+        - hostname: app.example
+          target: "192.0.2.30:8000"
+"#
+            )
+        };
+
+        // Unknown node reference.
+        let errors = parse(&base().replace("node: desktop", "node: missing")).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("not one of the configured nodes")),
+            "{errors:?}"
+        );
+
+        // Trigger port colliding with the admin listener.
+        let text = format!(
+            "admin:\n  listen: \"0.0.0.0:8080\"\n{}",
+            base().trim_start_matches('\n')
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("duplicate listen port 8080")),
+            "{errors:?}"
+        );
+
+        // Implicit bind address is rejected (host is required).
+        let errors = parse(&base().replace("0.0.0.0:8080", ":8080")).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("listen") && e.contains("host")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn trigger_hosts_and_paths_are_validated() {
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+triggers:
+  - http:
+      listen: "0.0.0.0:8080"
+      node: desktop
+      hosts:
+        - hostname: app.example
+          target: "192.0.2.30:8000"
+        - hostname: app.example
+          target: "192.0.2.31:8000"
+        - hostname: other.example
+          target: "not-a-target"
+          pathRoutes:
+            - prefix: api
+              target: "192.0.2.31:9000"
+"#
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("duplicate hostname")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("not-a-target") || e.contains("missing port")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("prefix must start with '/'")),
+            "{errors:?}"
+        );
+
+        // No hosts at all is rejected.
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+triggers:
+  - http:
+      listen: "0.0.0.0:8080"
+      node: desktop
+      hosts: []
+"#
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("at least one host")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_wake_mode_is_rejected() {
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+triggers:
+  - http:
+      listen: "0.0.0.0:8080"
+      node: desktop
+      wakeMode: teleport
+      hosts:
+        - hostname: app.example
+          target: "192.0.2.30:8000"
+"#
+        );
+        assert!(parse(&text).is_err());
     }
 }

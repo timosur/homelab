@@ -40,7 +40,7 @@ pub fn init() {
     STATE.get_or_init(|| {
         let mut registry = Registry::default();
         let attempts = Family::<NodeMethod, Counter>::default();
-        let failures = Family<NodeMethod, Counter>::default();
+        let failures = Family::<NodeMethod, Counter>::default();
         let success = Family::<Node, Counter>::default();
         let phase = Family::<Node, Gauge>::default();
         // Counter families get the `_total` sample suffix automatically
@@ -146,18 +146,9 @@ mod tests {
         record_success("desktop");
         set_phase("desktop", 2);
         let body = render().unwrap();
-        assert!(
-            body.contains("wol_proxy_wake_attempts_total"),
-            "{body}"
-        );
-        assert!(
-            body.contains("wol_proxy_wake_failures_total"),
-            "{body}"
-        );
-        assert!(
-            body.contains("wol_proxy_wake_success_total"),
-            "{body}"
-        );
+        assert!(body.contains("wol_proxy_wake_attempts_total"), "{body}");
+        assert!(body.contains("wol_proxy_wake_failures_total"), "{body}");
+        assert!(body.contains("wol_proxy_wake_success_total"), "{body}");
         assert!(body.contains("wol_proxy_node_phase"), "{body}");
         assert!(body.contains(r#"node="desktop""#), "{body}");
     }

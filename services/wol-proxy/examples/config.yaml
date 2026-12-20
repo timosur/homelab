@@ -7,9 +7,10 @@ admin:
 
 agent:
   listen: "0.0.0.0:9110"
-  # In Kubernetes, prefer tokenFile backed by a Secret; `token` is for local
-  # testing only.
-  tokenFile: /etc/wol-proxy/agent-token
+  # In Kubernetes, prefer tokenFile backed by a Secret; `validate` requires
+  # the file to exist and be readable where it runs, so use `token` for
+  # local testing only.
+  token: "local-testing-only"
   defaultBroadcast: "192.0.2.255"
   # Agents the wol-agent wake method calls, in order. The agent subcommand
   # runs on always-on nodes with hostNetwork.
@@ -18,7 +19,7 @@ agent:
 
 nodes:
   - name: desktop
-    mac: "30:9c:23:8a:30:e3"
+    mac: "02:00:00:00:00:01"
     broadcast: "192.0.2.255"
     kubernetesNode: homelab-amd-desktop
     wake:
@@ -45,3 +46,26 @@ nodes:
     ready:
       kubernetesNodeReady: true
     kubernetesNode: homelab-arm-media
+
+triggers:
+  # HTTP listener that wakes `desktop` on demand and reverse-proxies to it.
+  - http:
+      listen: "0.0.0.0:8080"
+      node: desktop
+      # blocking: requests wait for the node. wakePage: GET requests get a
+      # wake-up page that polls /wol-proxy/status; others get 503 + Retry-After.
+      wakeMode: wakePage
+      hosts:
+        # Requests are routed by the Host header (port stripped).
+        - hostname: app.example
+          target: "192.0.2.30:8000"
+          # Path-prefix overrides, first match wins.
+          pathRoutes:
+            - prefix: /api
+              target: "192.0.2.30:9000"
+      # GET requests to these paths are served from the last successful
+      # upstream response while the node is asleep.
+      cachedPaths:
+        - /api/health
+      cachedPathDefaults:
+        /api/health: '{"status": "starting"}'

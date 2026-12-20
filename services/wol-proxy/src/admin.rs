@@ -7,7 +7,6 @@ use axum::Router;
 use serde_json::json;
 
 use crate::config::parse_listen_addr;
-use crate::metrics;
 
 /// Endpoints on the admin port. `/healthz` is liveness: 200 while the process
 /// runs. `/readyz` is readiness: 200 once the server is up and serving (the
@@ -15,8 +14,8 @@ use crate::metrics;
 /// state must not gate readiness; node phases are reported via `/metrics`).
 /// `/metrics` exposes the Prometheus registry.
 pub async fn serve(admin_listen: &str) -> Result<(), String> {
-    let listen = parse_listen_addr(admin_listen, "admin listen")
-        .map_err(|err| format!("admin: {err}"))?;
+    let listen =
+        parse_listen_addr(admin_listen, "admin listen").map_err(|err| format!("admin: {err}"))?;
 
     let app = Router::new()
         .route("/healthz", get(healthz))
@@ -40,10 +39,7 @@ async fn healthz() -> impl IntoResponse {
 }
 
 async fn readyz() -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        axum::Json(json!({"status": "ready"})),
-    )
+    (StatusCode::OK, axum::Json(json!({"status": "ready"})))
 }
 
 /// The metrics endpoint renders the Open Metrics text exposition. The classic
@@ -108,7 +104,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let health = client
             .get(format!("http://{addr}/healthz"))
             .send()

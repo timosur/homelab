@@ -6,17 +6,22 @@
 //! - `validate <config>` — parse and validate a configuration file.
 //! - `wake <node>` — wake one configured node from the CLI.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
+mod activity;
 mod admin;
 mod agent;
 mod config;
+mod http;
 mod metrics;
 mod node;
 mod readiness;
 mod wake;
+mod wake_page;
 mod wol;
 
 use config::Config;
@@ -94,18 +99,78 @@ fn validate(path: &Path) -> Result<(), String> {
 
 async fn serve(path: &Path) -> Result<(), String> {
     let config = Config::load(path)?;
-    publish_agent_settings(&config);
     metrics::init();
     let listen = config
         .admin
         .as_ref()
         .map(|admin| admin.listen.clone())
         .unwrap_or_else(|| config::DEFAULT_ADMIN_LISTEN.to_string());
+    let agent_settings = agent_client_settings(&config)?;
+    let activity = Arc::new(crate::activity::InMemoryActivity::new());
+
+    // One task per configured HTTP trigger; every listener shares the same
+    // `Node` state machines (single-flight per node). Bind failures surface
+    // as task errors and fail the whole serve loop below.
+    let nodes: HashMap<String, Node> = config
+        .nodes
+        .iter()
+        .map(|node| {
+            (
+                node.name.clone(),
+                Node::new(node.clone(), agent_settings.clone()),
+            )
+        })
+        .collect();
+    let mut triggers: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
+    for trigger in &config.triggers {
+        let node = nodes
+            .get(&trigger.http.node)
+            .cloned()
+            .ok_or_else(|| format!("trigger node {:?} is not configured", trigger.http.node))?;
+        let http_config = trigger.http.clone();
+        let activity = activity.clone();
+        triggers.spawn(async move { http::serve(http_config, node, activity).await });
+    }
+
     tracing::info!(
         nodes = config.nodes.len(),
-        "wol-proxy serve starting (admin endpoints only in stage 1)"
+        triggers = config.triggers.len(),
+        "wol-proxy serve starting"
     );
-    admin::serve(&listen).await
+    let listen_for_task = listen.clone();
+    let mut admin_task = tokio::spawn(async move { admin::serve(&listen_for_task).await });
+
+    // Fail fast: if the admin server or any trigger listener dies, the
+    // process exits with its error (a bind failure surfaces immediately).
+    // With triggers configured, shut them all down before returning.
+    let outcome = if triggers.is_empty() {
+        admin_task
+            .await
+            .map_err(|_| "admin task panicked".to_string())?
+    } else {
+        let outcome = loop {
+            tokio::select! {
+                admin_result = &mut admin_task => {
+                    // Break (not `?`) so the cleanup below always runs.
+                    match admin_result {
+                        Ok(outcome) => break outcome,
+                        Err(_) => break Err("admin task panicked".to_string()),
+                    }
+                }
+                trigger_result = triggers.join_next() => match trigger_result {
+                    Some(Ok(Err(err))) => break Err(format!("http trigger failed: {err}")),
+                    Some(Err(_)) => break Err("http trigger task panicked".to_string()),
+                    // A listener ended cleanly or the set drained: keep going.
+                    _ => continue,
+                },
+            }
+        };
+        admin_task.abort();
+        triggers.abort_all();
+        while triggers.join_next().await.is_some() {}
+        outcome
+    };
+    outcome
 }
 
 async fn agent_cmd(path: &Path) -> Result<(), String> {
@@ -119,7 +184,7 @@ async fn agent_cmd(path: &Path) -> Result<(), String> {
 
 async fn wake_cmd(path: &Path, node_name: &str) -> Result<(), String> {
     let config = Config::load(path)?;
-    publish_agent_settings(&config);
+    let agent = agent_client_settings(&config)?;
     metrics::init();
     let node = config
         .nodes
@@ -136,7 +201,7 @@ async fn wake_cmd(path: &Path, node_name: &str) -> Result<(), String> {
                     .join(", ")
             )
         })?;
-    let node = Node::new(node.clone());
+    let node = Node::new(node.clone(), agent);
     match node.wake().await {
         Ok(()) => {
             println!("node {node_name:?} is ready");
@@ -146,16 +211,19 @@ async fn wake_cmd(path: &Path, node_name: &str) -> Result<(), String> {
     }
 }
 
-fn publish_agent_settings(config: &Config) {
-    let (urls, token) = config.agent.as_ref().map_or((Vec::new(), None), |agent| {
-        let token = agent.token.clone().or_else(|| {
-            agent
-                .token_file
-                .as_ref()
-                .and_then(|path| std::fs::read_to_string(path).ok())
-                .map(|token| token.trim().to_string())
-        });
-        (agent.urls.clone(), token.filter(|token| !token.is_empty()))
-    });
-    wake::set_agent_settings(urls, token);
+/// Build the `wol-agent` client settings from the configuration. Token-file
+/// problems are reported with the path and the I/O error.
+fn agent_client_settings(config: &Config) -> Result<Arc<wake::AgentClientSettings>, String> {
+    let (urls, token, default_broadcast) = match config.agent.as_ref() {
+        None => (Vec::new(), None, None),
+        Some(agent) => {
+            let token = crate::config::resolve_agent_token(agent)?;
+            (agent.urls.clone(), token, agent.default_broadcast.clone())
+        }
+    };
+    Ok(Arc::new(wake::AgentClientSettings::new(
+        urls,
+        token,
+        default_broadcast,
+    )))
 }

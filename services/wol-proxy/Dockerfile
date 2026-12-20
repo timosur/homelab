@@ -3,18 +3,16 @@
 FROM rust:1-bookworm AS build
 WORKDIR /src
 
-# Cache dependencies first: the manifest alone triggers a re-build only when
-# Cargo.toml changes.
-COPY Cargo.toml Cargo.toml
+# Cache dependencies first: the manifest and lock file alone trigger a
+# re-build only when they change.
+COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && echo "fn main() {}" > src/main.rs \
-    && cargo build --release \
+    && cargo build --release --locked \
     && rm -rf src target/release/.fingerprint/wol-proxy-*
 
 COPY src src
 # Build for the target architecture; the image is built per arch (amd64, arm64).
-# NOTE: add Cargo.lock to the repository and pass --locked once it is
-# committed (the crate has not been built in this environment yet).
-RUN cargo build --release
+RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
 
