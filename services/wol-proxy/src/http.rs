@@ -348,10 +348,16 @@ async fn proxy_http_inner(
                     .into_response();
             }
             tracing::warn!(node = %node, target = %target, "upstream request failed: {err}");
-            // The node went away: whoever saw this marks it asleep so the
-            // next request runs the wake flow (wake-page mode turns this
-            // request itself into the wake page).
-            state.inner.node.mark_asleep();
+            // Only an upstream *connect* error (connection refused, connect
+            // timeout, unreachable — `reqwest::Error::is_connect`) means the
+            // node went away: mark it asleep so the next request runs the
+            // wake flow (wake-page mode turns this request itself into the
+            // wake page). A failure after the connection was up (5xx is a
+            // successful exchange; a mid-stream reset) says nothing about
+            // the node's power state and must not mark it asleep.
+            if err.is_connect() {
+                state.inner.node.mark_asleep();
+            }
             // A cached GET may still answer while the upstream is down.
             if let Some(response) = cached_response(state, &method, path) {
                 return response;
@@ -1608,7 +1614,8 @@ mod tests {
         // The upstream announces a 100-byte body, sends fewer bytes and
         // closes: the connection ends mid-message. The proxied stream ends
         // with an error instead of a clean end; the request must not stay
-        // active.
+        // active. The node answered the connection, so a mid-stream error
+        // must not mark it asleep either.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1653,6 +1660,10 @@ mod tests {
             vec![],
         )
         .await;
+        // The node is up before the request: the mid-stream error below
+        // must not pull it back to Sleeping.
+        state.inner.node.wake().await.unwrap();
+        assert_eq!(state.inner.node.phase(), Phase::Ready);
 
         let client = test_client();
         let mut response = client
@@ -1677,6 +1688,43 @@ mod tests {
             state.inner.activity.active_requests("desktop"),
             0,
             "an upstream reset mid-stream must finish the request"
+        );
+        assert_eq!(
+            state.inner.node.phase(),
+            Phase::Ready,
+            "a mid-stream upstream error must not mark the node asleep"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_error_still_marks_the_node_asleep() {
+        // The mirror of the mid-stream test: nothing listens upstream, so
+        // the request fails at *connect* time. That is the one failure that
+        // proves the node went away and must mark it asleep.
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (base, state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config("127.0.0.1:1".to_string())],
+            vec![],
+        )
+        .await;
+        // The node is up before the request.
+        state.inner.node.wake().await.unwrap();
+        assert_eq!(state.inner.node.phase(), Phase::Ready);
+
+        let client = test_client();
+        let response = client
+            .get(format!("{base}/anything"))
+            .header("host", "app.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            state.inner.node.phase(),
+            Phase::Sleeping,
+            "a connect error must mark the node asleep"
         );
     }
 
