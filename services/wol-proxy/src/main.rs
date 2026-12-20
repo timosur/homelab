@@ -16,10 +16,12 @@ mod activity;
 mod admin;
 mod agent;
 mod config;
+mod gate;
 mod http;
 mod metrics;
 mod node;
 mod readiness;
+mod tcp;
 mod wake;
 mod wake_page;
 mod wol;
@@ -108,9 +110,11 @@ async fn serve(path: &Path) -> Result<(), String> {
     let agent_settings = agent_client_settings(&config)?;
     let activity = Arc::new(crate::activity::InMemoryActivity::new());
 
-    // One task per configured HTTP trigger; every listener shares the same
-    // `Node` state machines (single-flight per node). Bind failures surface
-    // as task errors and fail the whole serve loop below.
+    // One task per configured trigger; every listener shares the same `Node`
+    // state machines (single-flight per node). Bind failures surface as task
+    // errors and fail the whole serve loop below. HTTP and TCP triggers are
+    // tracked separately: on shutdown the TCP listeners drain their sessions
+    // while the HTTP triggers stop immediately.
     let nodes: HashMap<String, Node> = config
         .nodes
         .iter()
@@ -121,15 +125,54 @@ async fn serve(path: &Path) -> Result<(), String> {
             )
         })
         .collect();
-    let mut triggers: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
+    // The shutdown signal fires once (SIGTERM/SIGINT); the TCP listeners use
+    // their own receiver of the same signal to stop accepting and drain.
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::broadcast::channel(1);
+    tokio::spawn(async move {
+        admin::shutdown_signal().await;
+        let _ = shutdown_tx.send(());
+    });
+    let mut http_triggers: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
+    let mut tcp_triggers: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
+    // Owned per trigger so the spawned tasks are `'static` (the config out
+    // lives this function but the borrow checker cannot see it).
+    let drain = std::time::Duration::from_secs(
+        config
+            .shutdown
+            .as_ref()
+            .map_or(tcp::DEFAULT_DRAIN.as_secs(), |shutdown| {
+                shutdown.drain_timeout_seconds
+            }),
+    );
     for trigger in &config.triggers {
-        let node = nodes
-            .get(&trigger.http.node)
-            .cloned()
-            .ok_or_else(|| format!("trigger node {:?} is not configured", trigger.http.node))?;
-        let http_config = trigger.http.clone();
-        let activity = activity.clone();
-        triggers.spawn(async move { http::serve(http_config, node, activity).await });
+        if let Some(http_config) = trigger.http.as_ref() {
+            let activity = activity.clone();
+            let http_config = http_config.clone();
+            let nodes = nodes.clone();
+            http_triggers.spawn(async move {
+                let node = nodes.get(&http_config.node).cloned().ok_or_else(|| {
+                    format!("trigger node {:?} is not configured", http_config.node)
+                })?;
+                http::serve(http_config, node, activity).await
+            });
+        } else if let Some(tcp_config) = trigger.tcp.as_ref() {
+            let activity = activity.clone();
+            let tcp_config = tcp_config.clone();
+            let nodes = nodes.clone();
+            tcp_triggers.spawn(async move {
+                let node = nodes.get(&tcp_config.node).cloned().ok_or_else(|| {
+                    format!("trigger node {:?} is not configured", tcp_config.node)
+                })?;
+                tcp::serve(
+                    tcp_config,
+                    node,
+                    activity,
+                    Arc::new(gate::AlwaysAllowGate),
+                    drain,
+                )
+                .await
+            });
+        }
     }
 
     tracing::info!(
@@ -142,34 +185,62 @@ async fn serve(path: &Path) -> Result<(), String> {
 
     // Fail fast: if the admin server or any trigger listener dies, the
     // process exits with its error (a bind failure surfaces immediately).
-    // With triggers configured, shut them all down before returning.
-    let outcome = if triggers.is_empty() {
-        admin_task
-            .await
-            .map_err(|_| "admin task panicked".to_string())?
-    } else {
-        let outcome = loop {
-            tokio::select! {
-                admin_result = &mut admin_task => {
-                    // Break (not `?`) so the cleanup below always runs.
-                    match admin_result {
-                        Ok(outcome) => break outcome,
-                        Err(_) => break Err("admin task panicked".to_string()),
-                    }
-                }
-                trigger_result = triggers.join_next() => match trigger_result {
-                    Some(Ok(Err(err))) => break Err(format!("http trigger failed: {err}")),
-                    Some(Err(_)) => break Err("http trigger task panicked".to_string()),
-                    // A listener ended cleanly or the set drained: keep going.
-                    _ => continue,
-                },
+    // On the shutdown signal the HTTP triggers and the admin server stop at
+    // once while the TCP listeners drain their sessions, then the process
+    // exits cleanly.
+    let outcome = loop {
+        // An empty JoinSet would resolve `join_next` immediately; park so
+        // the select does not spin.
+        let http_next = async {
+            if http_triggers.is_empty() {
+                std::future::pending::<Option<Result<Result<(), String>, tokio::task::JoinError>>>()
+                    .await
+            } else {
+                http_triggers.join_next().await
             }
         };
-        admin_task.abort();
-        triggers.abort_all();
-        while triggers.join_next().await.is_some() {}
-        outcome
+        let tcp_next = async {
+            if tcp_triggers.is_empty() {
+                std::future::pending::<Option<Result<Result<(), String>, tokio::task::JoinError>>>()
+                    .await
+            } else {
+                tcp_triggers.join_next().await
+            }
+        };
+        tokio::select! {
+            admin_result = &mut admin_task => {
+                // Break (not `?`) so the cleanup below always runs.
+                match admin_result {
+                    Ok(outcome) => break outcome,
+                    Err(_) => break Err("admin task panicked".to_string()),
+                }
+            }
+            http_result = http_next => match http_result {
+                Some(Ok(Err(err))) => break Err(format!("http trigger failed: {err}")),
+                Some(Err(_)) => break Err("http trigger task panicked".to_string()),
+                // A listener ended cleanly or the set drained: keep going.
+                _ => {}
+            },
+            tcp_result = tcp_next => match tcp_result {
+                Some(Ok(Err(err))) => break Err(format!("tcp trigger failed: {err}")),
+                Some(Err(_)) => break Err("tcp trigger task panicked".to_string()),
+                _ => {}
+            },
+            _ = shutdown_rx.recv() => {
+                admin_task.abort();
+                http_triggers.abort_all();
+                while http_triggers.join_next().await.is_some() {}
+                // The TCP listeners saw the signal too; wait for their drain.
+                while tcp_triggers.join_next().await.is_some() {}
+                break Ok(());
+            }
+        }
     };
+    admin_task.abort();
+    http_triggers.abort_all();
+    tcp_triggers.abort_all();
+    while http_triggers.join_next().await.is_some() {}
+    while tcp_triggers.join_next().await.is_some() {}
     outcome
 }
 

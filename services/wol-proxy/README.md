@@ -91,12 +91,53 @@ triggers:
 - If the upstream cannot be reached after the node is ready, the proxy
   answers `502 Upstream service unavailable`.
 
+### Triggers (TCP)
+
+`triggers` entries can also bind raw-TCP listeners that wake a configured
+`node` on connect and then pipe bytes in both directions (protocol-agnostic;
+the intended use is SSH). Every accepted connection:
+
+1. probes the `target`; when it is down the node is woken (concurrent
+   connections share one wake) and client bytes are buffered up to
+   `maxBufferBytes` — beyond that TCP backpressure applies, no data is
+   dropped;
+2. waits until the target accepts connections (up to `wakeTimeoutSeconds`),
+   then flushes the buffered bytes first and pipes both ways with correct
+   half-close (an EOF in one direction keeps the other direction open);
+3. counts every byte in either direction as node activity. A session silent
+   for `idleTimeoutMinutes` releases its power-coordinator claim but stays
+   connected; the next byte re-acquires the claim before it is forwarded,
+   and the connection closes when that fails.
+
+Rejected connections (gate refusal or wake timeout) get `rejectBanner` (or a
+default message) and a close.
+
+```yaml
+triggers:
+  - tcp:
+      listen: "0.0.0.0:2222"    # required, explicit host:port, unique
+      target: "192.0.2.20:22"   # required, host:port proxied to once up
+      node: desktop             # must name a configured node
+      probeTimeoutSeconds: 2    # timeout of one probe attempt (default 2)
+      wakeTimeoutSeconds: 300   # wait budget before rejection (default 300)
+      idleTimeoutMinutes: 30    # claim release after byte silence (default 30)
+      maxBufferBytes: 65536     # client bytes buffered while waking (default 65536)
+      # rejectBanner: "..."     # replaces the default rejection message
+```
+
+### Shutdown
+
+On `SIGTERM`/`SIGINT` the listeners stop accepting. TCP trigger sessions keep
+running for up to `shutdown.drainTimeoutSeconds` (default 30) and are then
+ended; their claims and metrics are released exactly once.
+
 ### Validation
 
 `validate` reports every problem at once: duplicate node names, duplicate MAC
-addresses, duplicate listen ports, unknown fields, bad addresses, missing
-references (`wol-agent` without `agent.urls`, `kubernetesNodeReady` without
-`kubernetesNode`).
+addresses, duplicate listen ports, duplicate TCP trigger targets, unknown
+fields, bad addresses, missing references (`wol-agent` without `agent.urls`,
+`kubernetesNodeReady` without `kubernetesNode`), non-positive timeouts and a
+trigger that sets both or neither of `http`/`tcp`.
 
 ## Admin port
 

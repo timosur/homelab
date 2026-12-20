@@ -1,0 +1,1558 @@
+//! TCP trigger: a raw-TCP wake-on-connect listener (port of
+//! `wol_proxy/ssh.py` `SshTargetListener`, protocol-agnostic).
+//!
+//! Every accepted connection acquires a [`SessionGate`] claim, probes the
+//! target, wakes the configured node (single-flight through [`Node::wake`],
+//! so concurrent clients share one wake) and buffers client bytes up to
+//! `maxBufferBytes` while waiting. Then it pipes both directions with correct
+//! half-close: an EOF in one direction shuts down the write side of the other
+//! and keeps the opposite direction open.
+//!
+//! Every byte in either direction (SSH keepalives too) touches the
+//! per-session idle clock and the node's `ActivityTracker`, so an open TCP
+//! session counts as activity for the coordinator. A session silent for
+//! `idleTimeoutMinutes` releases its claim but stays connected; the next byte
+//! re-acquires the claim before it is forwarded, and the connection is closed
+//! when that fails. Claims, activity accounting and the in-flight session
+//! gauge are released exactly once through RAII guards, on errors and on task
+//! cancellation alike.
+
+use std::sync::{Arc, Mutex as StdMutex};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::TcpStream;
+
+use crate::activity::{ActivityTracker, InMemoryActivity};
+use crate::config::{parse_target_addr, ListenAddr, TcpTriggerConfig};
+use crate::gate::{Reject, SessionClaim, SessionGate};
+use crate::metrics::TcpMetricsHandle;
+use crate::node::{Node, WakeError};
+
+/// Chunk size of the pump copies (`SSH_CHUNK_SIZE` in `wol_proxy/ssh.py`).
+const CHUNK_SIZE: usize = 32768;
+/// Read chunk size while buffering client bytes during the wake wait.
+const WAIT_READ_CHUNK: usize = 4096;
+/// Poll interval while the woken target is not reachable yet
+/// (`WAKE_POLL_SECONDS` in Python; readiness polling itself lives in
+/// `Node::wake`).
+const WAKE_POLL: std::time::Duration = std::time::Duration::from_secs(3);
+/// How often the idle watcher scans the sessions (`IDLE_CHECK_SECONDS`).
+const IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(30);
+/// After one side half-closes, the other direction is given this long before
+/// a silent session ends (`HALF_CLOSE_DRAIN_SECONDS` in Python).
+pub const HALF_CLOSE_DRAIN: std::time::Duration = std::time::Duration::from_secs(30);
+/// Default graceful-drain timeout when no `shutdown` section is configured.
+pub const DEFAULT_DRAIN: std::time::Duration = std::time::Duration::from_secs(30);
+/// Poll interval of the shutdown drain loop.
+const DRAIN_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Timing knobs. The defaults come from the configuration and the constants
+/// above; tests inject short values.
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    /// A session releases its claim after this much byte silence.
+    pub idle_timeout: std::time::Duration,
+    /// How often the idle watcher scans the sessions.
+    pub idle_check: std::time::Duration,
+    /// Poll interval while waiting for a woken target.
+    pub wake_poll: std::time::Duration,
+    /// How long the remaining direction may run after a half-close.
+    pub half_close_drain: std::time::Duration,
+}
+
+impl Timing {
+    pub fn from_config(config: &TcpTriggerConfig) -> Timing {
+        Timing {
+            idle_timeout: std::time::Duration::from_secs(config.idle_timeout_minutes * 60),
+            idle_check: IDLE_CHECK,
+            wake_poll: WAKE_POLL,
+            half_close_drain: HALF_CLOSE_DRAIN,
+        }
+    }
+}
+
+/// Bind and serve one TCP trigger listener until it is shut down.
+///
+/// The listener stops accepting when the `shutdown` future completes (the
+/// process signal) and lets the existing sessions run for up to `drain`,
+/// then ends them and returns.
+pub async fn serve(
+    config: TcpTriggerConfig,
+    node: Node,
+    activity: Arc<InMemoryActivity>,
+    gate: Arc<dyn SessionGate>,
+    drain: std::time::Duration,
+) -> Result<(), String> {
+    let listener = tokio::net::TcpListener::bind(&config.listen)
+        .await
+        .map_err(|err| format!("cannot bind tcp trigger {}: {err}", config.listen))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|err| format!("tcp trigger {}: {err}", config.listen))?;
+    tracing::info!(addr = %addr, node = %node.name(), "tcp trigger listening");
+    let shared = Shared::new(config, node, activity, gate);
+    // Boxed: `shutdown_signal` is `!Unpin` and `run_listener` needs to
+    // re-poll it across loop iterations.
+    let shutdown = Box::pin(crate::admin::shutdown_signal());
+    run_listener(listener, shared, drain, shutdown).await
+}
+
+/// Everything the session tasks and the idle watcher share.
+#[derive(Clone)]
+struct Shared {
+    config: TcpTriggerConfig,
+    node: Node,
+    activity: Arc<InMemoryActivity>,
+    gate: Arc<dyn SessionGate>,
+    /// Injectable timing knobs (tests); the lock is never held across an
+    /// await.
+    timing: Arc<StdMutex<Timing>>,
+    table: Arc<SessionTable>,
+    metrics: TcpMetricsHandle,
+}
+
+impl Shared {
+    fn new(
+        config: TcpTriggerConfig,
+        node: Node,
+        activity: Arc<InMemoryActivity>,
+        gate: Arc<dyn SessionGate>,
+    ) -> Shared {
+        let metrics = TcpMetricsHandle::new(&config.listen);
+        let timing = Timing::from_config(&config);
+        Shared {
+            config,
+            node,
+            activity,
+            gate,
+            timing: Arc::new(StdMutex::new(timing)),
+            table: Arc::new(SessionTable::default()),
+            metrics,
+        }
+    }
+
+    fn timing(&self) -> Timing {
+        *self.timing.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+/// The live sessions of one listener; the idle watcher scans them.
+#[derive(Default)]
+struct SessionTable {
+    sessions: StdMutex<Vec<Arc<Session>>>,
+}
+
+impl SessionTable {
+    fn register(&self, session: &Arc<Session>) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(Arc::clone(session));
+    }
+
+    fn remove(&self, session: &Arc<Session>) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .retain(|live| !Arc::ptr_eq(live, session));
+    }
+
+    fn snapshot(&self) -> Vec<Arc<Session>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+}
+
+/// One accepted client connection.
+struct Session {
+    shared: Shared,
+    peer: String,
+    /// The current claim, if any. The lock is never held across an await.
+    claim: StdMutex<Option<SessionClaim>>,
+    /// Serializes the claim operations of this session, so a byte that
+    /// arrives while an idle release is in flight waits for it and then
+    /// re-acquires instead of being forwarded without a claim.
+    op: tokio::sync::Mutex<()>,
+    /// Time of the last byte in either direction (the idle clock).
+    last_activity: StdMutex<std::time::Instant>,
+}
+
+impl Session {
+    fn new(shared: Shared, peer: String) -> Session {
+        Session {
+            shared,
+            peer,
+            claim: StdMutex::new(None),
+            op: tokio::sync::Mutex::new(()),
+            last_activity: StdMutex::new(std::time::Instant::now()),
+        }
+    }
+
+    /// Every byte in either direction touches the idle clock and the node's
+    /// activity tracker.
+    fn touch(&self) {
+        *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = std::time::Instant::now();
+        self.shared.activity.touch(self.shared.node.name());
+    }
+
+    fn last_activity(&self) -> std::time::Instant {
+        *self
+            .last_activity
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn age(&self) -> std::time::Duration {
+        self.last_activity().elapsed()
+    }
+
+    fn held(&self) -> bool {
+        self.claim
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_some()
+    }
+
+    /// Acquire the claim when this session does not hold one (a no-op while
+    /// held). Called before the first byte and before every forwarded byte
+    /// after an idle release.
+    async fn ensure_claim(&self) -> Result<(), Reject> {
+        let _op = self.op.lock().await;
+        if self.held() {
+            return Ok(());
+        }
+        let claim = self.shared.gate.acquire(self.shared.node.name()).await?;
+        *self.claim.lock().unwrap_or_else(|err| err.into_inner()) = Some(claim);
+        self.shared
+            .activity
+            .request_started(self.shared.node.name());
+        Ok(())
+    }
+
+    /// Release the claim of a session idle past the threshold; the session
+    /// stays connected. Returns whether a claim was released.
+    async fn release_if_idle(&self) -> bool {
+        let _op = self.op.lock().await;
+        if !self.held() || self.age() < self.shared.timing().idle_timeout {
+            return false;
+        }
+        self.release_claim();
+        tracing::info!(
+            node = %self.shared.node.name(),
+            peer = %self.peer,
+            "releasing the claim of an idle session; the connection stays open"
+        );
+        true
+    }
+
+    /// Drop the claim exactly once. Callable from any thread and from
+    /// `Drop` (task cancellation included); never awaits.
+    fn release_claim(&self) {
+        if let Some(claim) = self
+            .claim
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+        {
+            tracing::debug!(
+                node = %self.shared.node.name(),
+                peer = %self.peer,
+                claim = %claim.id(),
+                "releasing the session claim"
+            );
+            self.shared.gate.release(&claim);
+            self.shared
+                .activity
+                .request_finished(self.shared.node.name());
+        }
+    }
+
+    /// Probe the target and wake the node until it is reachable, reading and
+    /// buffering client bytes meanwhile. Bytes over `maxBufferBytes` stop
+    /// being read so TCP applies backpressure instead of dropping data; the
+    /// buffered bytes are flushed to the target in order before the pipe
+    /// starts. A client disconnect aborts the wait (the shared wake keeps
+    /// running for the other clients).
+    async fn connect_watching_client(
+        &self,
+        stream: &mut TcpStream,
+    ) -> Result<(TcpStream, Vec<u8>), ServeErr> {
+        let config = self.shared.config.clone();
+        let target =
+            parse_target_addr(&config.target, "tcp trigger target").map_err(ServeErr::Reject)?;
+        let probe_timeout = std::time::Duration::from_secs(config.probe_timeout_seconds);
+        let wake_timeout = std::time::Duration::from_secs(config.wake_timeout_seconds);
+        let poll = self.shared.timing().wake_poll;
+        let node = self.shared.node.clone();
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut scratch = [0u8; WAIT_READ_CHUNK];
+
+        // The wait runs in its own task: a client disconnect or a cancelled
+        // session task drops the join handle without aborting the shared
+        // wake, whose outcome the other clients still need. The boxed outer
+        // future adds the hard budget of the whole wait (it must not block
+        // on a slow `Node::wake` chain); the task's own deadline ends its
+        // reachability polling.
+        let wait = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + wake_timeout;
+            // Probe first; once the target refuses and the budget remains,
+            // wake the node (single-flight) and poll until the deadline.
+            if let Some(stream) = probe_target(&target, probe_timeout).await {
+                return Ok(stream);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Wait::Timeout);
+            }
+            match node.wake().await {
+                Ok(()) => {
+                    // Woken: poll the target until the deadline.
+                    loop {
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            return Err(Wait::Timeout);
+                        }
+                        tokio::time::sleep(remaining.min(poll)).await;
+                        if let Some(stream) = probe_target(&target, probe_timeout).await {
+                            return Ok(stream);
+                        }
+                    }
+                }
+                // A failed wake chain is client-visible right away.
+                Err(WakeError::Failed(reason)) => Err(Wait::Failed(reason)),
+                // The node's own wake timeout or an interrupted wake: the
+                // client sees the same "not reachable" rejection.
+                Err(WakeError::Timeout(_) | WakeError::Interrupted) => Err(Wait::Timeout),
+            }
+        });
+        // Boxed so the select below can re-poll it across loop iterations.
+        let mut wait: WaitFuture = Box::pin(tokio::time::timeout(wake_timeout, wait));
+        let metrics = self.shared.metrics.clone();
+        let node_name = self.shared.node.name().to_string();
+
+        let outcome = loop {
+            // Read only while the buffer has room: at the limit the read
+            // stops and TCP applies backpressure (no data is dropped). The
+            // guard is a plain bool so the read future can be built fresh
+            // every iteration without borrowing conflicts.
+            let full = buffer.len() >= config.max_buffer_bytes;
+            tokio::select! {
+                outcome = &mut wait => break match outcome {
+                    // The hard wake budget ran out.
+                    Err(_) => {
+                        metrics.wake_timeout();
+                        Err(ServeErr::Timeout(format!(
+                            "wol-proxy: {node_name} did not become reachable within {}s",
+                            config.wake_timeout_seconds
+                        )))
+                    }
+                    Ok(Ok(Ok(stream))) => Ok((stream, std::mem::take(&mut buffer))),
+                    Ok(Ok(Err(Wait::Timeout))) => {
+                        metrics.wake_timeout();
+                        Err(ServeErr::Timeout(format!(
+                            "wol-proxy: {node_name} did not become reachable within {}s",
+                            config.wake_timeout_seconds
+                        )))
+                    }
+                    Ok(Ok(Err(Wait::Failed(reason)))) => Err(ServeErr::Reject(format!(
+                        "wol-proxy: failed to wake {node_name}: {reason}"
+                    ))),
+                    // The wait task itself failed: the session ends without
+                    // a banner.
+                    Ok(Err(_)) => Err(ServeErr::Io(std::io::Error::other(
+                        "the wake wait task ended unexpectedly",
+                    ))),
+                },
+                read = stream.read(&mut scratch), if !full => match read {
+                    Ok(0) => break Err(ServeErr::ClientGone),
+                    Ok(n) => buffer.extend_from_slice(&scratch[..n]),
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break Err(ServeErr::ClientGone),
+                },
+            }
+        };
+        outcome
+    }
+}
+
+/// Why the wake wait ended.
+enum Wait {
+    Timeout,
+    Failed(String),
+}
+
+/// The hard-budget wrapper of the wake wait: boxed because `Timeout` is
+/// `!Unpin` and has no `as_mut`, while `Pin<Box<dyn Future>>` is `Unpin` and
+/// can be re-polled across `select!` iterations.
+type WaitFuture = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<
+                    Result<Result<TcpStream, Wait>, tokio::task::JoinError>,
+                    tokio::time::error::Elapsed,
+                >,
+            > + Send,
+    >,
+>;
+
+/// One probe connection attempt to the trigger target: `Some` as soon as the
+/// target accepts connections.
+async fn probe_target(
+    target: &ListenAddr,
+    probe_timeout: std::time::Duration,
+) -> Option<TcpStream> {
+    match tokio::time::timeout(
+        probe_timeout,
+        TcpStream::connect((target.host.as_str(), target.port)),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => Some(stream),
+        _ => None,
+    }
+}
+
+/// Why a session ended; `Timeout` and `Reject` carry the message the client
+/// sees (the configured `rejectBanner` replaces it when set).
+enum ServeErr {
+    /// The client gets the configured banner.
+    Reject(String),
+    /// The wake budget ran out; also counted as a wake timeout.
+    Timeout(String),
+    /// The client disconnected before the endpoint became reachable.
+    ClientGone,
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for ServeErr {
+    fn from(err: std::io::Error) -> ServeErr {
+        ServeErr::Io(err)
+    }
+}
+
+/// Flush the bytes buffered during the wake, then pump both directions with
+/// half-close. Ends when either direction breaks, both end cleanly, or a
+/// half-closed session stays silent for `half_close_drain`. The client and
+/// target sockets close when the last halves drop.
+async fn pipe(session: Arc<Session>, client: TcpStream, endpoint: TcpStream, early: Vec<u8>) {
+    // Split into owned halves; each pump owns one read and one write half,
+    // so an EOF shuts down only the write side of the other direction.
+    let (client_read, client_write) = client.into_split();
+    let (target_read, mut target_write) = endpoint.into_split();
+
+    // The bytes the client sent while the node woke arrive first, in order
+    // (SSH clients speak first, so they must arrive first).
+    if !early.is_empty() {
+        if target_write.write_all(&early).await.is_err() {
+            return;
+        }
+        if target_write.flush().await.is_err() {
+            return;
+        }
+    }
+
+    let mut client_to_target = tokio::spawn(pump(Arc::clone(&session), client_read, target_write));
+    let mut target_to_client = tokio::spawn(pump(Arc::clone(&session), target_read, client_write));
+
+    // Wait for both pumps. When one ends cleanly (half-close) the other
+    // keeps running while it stays active; a drain window of silence ends
+    // the session (`_pipe` in `wol_proxy/ssh.py`). The window is armed at
+    // the start of every iteration: when it elapses, activity during the
+    // window slides it (a fresh window next iteration), silence ends it.
+    let mut done: [Option<bool>; 2] = [None, None];
+    loop {
+        if done.iter().all(Option::is_some) {
+            break;
+        }
+        let half_closed = done.iter().any(Option::is_some);
+        let mark = session.last_activity();
+        tokio::select! {
+            outcome = &mut client_to_target, if done[0].is_none() => {
+                done[0] = Some(outcome.unwrap_or(false));
+            }
+            outcome = &mut target_to_client, if done[1].is_none() => {
+                done[1] = Some(outcome.unwrap_or(false));
+            }
+            () = async {
+                if half_closed {
+                    tokio::time::sleep(session.shared.timing().half_close_drain).await;
+                } else {
+                    // Without a half-close, only a pump outcome matters.
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                // Half-closed and the drain window passed: end the session
+                // when the remaining direction went silent; bytes during
+                // the window slide it.
+                if session.last_activity() == mark {
+                    break;
+                }
+            }
+        }
+        if done.contains(&Some(false)) {
+            break;
+        }
+    }
+    // Ending the session cancels whichever pump is still running.
+    client_to_target.abort();
+    target_to_client.abort();
+    let _ = tokio::try_join!(client_to_target, target_to_client);
+}
+
+/// One pump direction: `true` for a clean EOF, `false` when the session must
+/// end (write error or reset).
+async fn pump(
+    session: Arc<Session>,
+    mut reader: OwnedReadHalf,
+    mut writer: OwnedWriteHalf,
+) -> bool {
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => {
+                // Clean EOF: shut down the write side of the other direction
+                // and keep the opposite direction open (`_pump` in Python).
+                let _ = writer.shutdown().await;
+                return true;
+            }
+            Ok(n) => {
+                // Every byte, keepalives included, is activity: it touches
+                // the idle clock and the node's activity tracker.
+                session.touch();
+                session.shared.metrics.bytes(n as u64);
+                // After an idle release the next byte re-acquires the claim
+                // before it is forwarded; a failed re-acquire ends the
+                // session without forwarding.
+                if session.ensure_claim().await.is_err() {
+                    return false;
+                }
+                if writer.write_all(&buf[..n]).await.is_err() {
+                    return false;
+                }
+                if writer.flush().await.is_err() {
+                    return false;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Writes the reject banner (or the configured replacement) and closes.
+async fn write_banner(stream: &mut TcpStream, message: &str, banner: Option<&str>) {
+    let text = banner.unwrap_or(message);
+    let _ = stream.write_all(format!("{text}\r\n").as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+/// The RAII cleanup of one session task: removes it from the idle table,
+/// releases a still-held claim and closes the in-flight gauge — exactly once,
+/// on errors and on task cancellation alike.
+struct SessionKeeper {
+    table: Arc<SessionTable>,
+    session: Option<Arc<Session>>,
+    metrics: TcpMetricsHandle,
+}
+
+impl SessionKeeper {
+    fn new(
+        table: Arc<SessionTable>,
+        session: &Arc<Session>,
+        metrics: TcpMetricsHandle,
+    ) -> SessionKeeper {
+        metrics.session_open();
+        table.register(session);
+        SessionKeeper {
+            table,
+            session: Some(Arc::clone(session)),
+            metrics,
+        }
+    }
+}
+
+impl Drop for SessionKeeper {
+    fn drop(&mut self) {
+        self.metrics.session_close();
+        if let Some(session) = self.session.take() {
+            self.table.remove(&session);
+            session.release_claim();
+        }
+    }
+}
+
+/// One connection: RAII bookkeeping, the session flow and the banner on
+/// rejection.
+async fn serve_connection(shared: Shared, session: Arc<Session>, stream: TcpStream) {
+    let _keeper = SessionKeeper::new(shared.table.clone(), &session, shared.metrics.clone());
+    let mut stream = Some(stream);
+    let result = match session.ensure_claim().await {
+        Err(reject) => Err(ServeErr::Reject(reject.0)),
+        Ok(()) => {
+            // Probe and wake, buffering client bytes meanwhile.
+            let connected = {
+                let stream = stream.as_mut().expect("the client stream is open");
+                session.connect_watching_client(stream).await
+            };
+            match connected {
+                Err(err) => Err(err),
+                Ok((endpoint, early)) => {
+                    // Pipe both ways with half-close; the pipe owns the
+                    // sockets from here on.
+                    let client = stream.take().expect("the client stream is open");
+                    pipe(Arc::clone(&session), client, endpoint, early).await;
+                    Ok(())
+                }
+            }
+        }
+    };
+    match result {
+        Ok(()) => {}
+        Err(ServeErr::ClientGone) => {
+            tracing::info!(
+                node = %shared.node.name(),
+                peer = %session.peer,
+                "client disconnected before the endpoint became reachable"
+            );
+        }
+        Err(ServeErr::Io(err)) => {
+            tracing::info!(
+                node = %shared.node.name(),
+                peer = %session.peer,
+                "tcp session failed: {err}"
+            );
+        }
+        Err(ServeErr::Reject(message)) | Err(ServeErr::Timeout(message)) => {
+            shared.metrics.rejected();
+            tracing::warn!(
+                node = %shared.node.name(),
+                peer = %session.peer,
+                "rejecting tcp connection: {message}"
+            );
+            if let Some(stream) = stream.as_mut() {
+                write_banner(stream, &message, shared.config.reject_banner.as_deref()).await;
+            }
+        }
+    }
+}
+
+/// Run one bound listener: accept loop, idle watcher and graceful drain.
+/// `shutdown` fires once when the process should stop accepting; it may be
+/// shared by several listeners of one process.
+async fn run_listener(
+    listener: tokio::net::TcpListener,
+    shared: Shared,
+    drain: std::time::Duration,
+    mut shutdown: impl std::future::Future<Output = ()> + Unpin,
+) -> Result<(), String> {
+    let tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>> = StdMutex::new(Vec::new());
+    let watcher = tokio::spawn(idle_watcher(shared.clone()));
+
+    let accept = async {
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (stream, peer) = accepted
+                        .map_err(|err| format!("tcp listener accept failed: {err}"))?;
+                    let peer = peer.to_string();
+                    let session = Arc::new(Session::new(shared.clone(), peer.clone()));
+                    tracing::info!(node = %shared.node.name(), %peer, "tcp connection accepted");
+                    shared.metrics.accepted();
+                    let handle = tokio::spawn(serve_connection(shared.clone(), session, stream));
+                    let mut tasks = tasks.lock().unwrap_or_else(|err| err.into_inner());
+                    // Keep the handle list bounded: drop the handles of
+                    // sessions that already ended.
+                    if tasks.len() >= 64 {
+                        tasks.retain(|handle| !handle.is_finished());
+                    }
+                    tasks.push(handle);
+                }
+                () = &mut shutdown => break,
+            }
+        }
+        Ok::<(), String>(())
+    };
+    let outcome = accept.await;
+    watcher.abort();
+    let _ = watcher.await;
+
+    // Drain: let the running sessions finish for `drain`, then end them.
+    let deadline = tokio::time::Instant::now() + drain;
+    loop {
+        {
+            let mut tasks = tasks.lock().unwrap_or_else(|err| err.into_inner());
+            tasks.retain(|handle| !handle.is_finished());
+            if tasks.is_empty() {
+                break;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(DRAIN_POLL).await;
+    }
+    let remaining: Vec<_> = {
+        let mut tasks = tasks.lock().unwrap_or_else(|err| err.into_inner());
+        std::mem::take(&mut *tasks)
+    };
+    for handle in &remaining {
+        handle.abort();
+    }
+    for handle in remaining {
+        let _ = handle.await;
+    }
+    outcome
+}
+
+/// Release the claims of sessions idle past the threshold; never dies.
+async fn idle_watcher(shared: Shared) {
+    loop {
+        tokio::time::sleep(shared.timing().idle_check).await;
+        for session in shared.table.snapshot() {
+            let _ = session.release_if_idle().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Ports behaviors of tests/test_ssh_listener.py (target up pipes both
+    // ways, target down wakes then delivers the buffered bytes in order,
+    // two concurrent clients share one wake, wake timeout rejects with the
+    // banner, gate rejection never wakes, half-close in both directions,
+    // buffer-limit backpressure without data loss), tests/test_ssh_sessions.py
+    // (session bookkeeping on client abort, upstream reset and cancelled
+    // tasks, idle claim release and re-acquire, close on failed re-acquire)
+    // and tests/test_ssh_activity.py (bytes touch the node activity
+    // tracker, an open session counts as activity). Config validation is
+    // covered in config.rs (test_ssh_config.py).
+    use super::*;
+    use crate::config::{NodeConfig, WakeMethod};
+    use crate::gate::AlwaysAllowGate;
+    use crate::metrics;
+    use crate::node::Phase;
+    use futures_util::future::BoxFuture;
+    use std::future;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    /// Short timing knobs so the tests run in milliseconds.
+    fn timing() -> Timing {
+        Timing {
+            idle_timeout: Duration::from_millis(50),
+            idle_check: Duration::from_millis(10),
+            wake_poll: Duration::from_millis(10),
+            half_close_drain: Duration::from_millis(30),
+        }
+    }
+
+    fn trigger_config(target: String) -> TcpTriggerConfig {
+        TcpTriggerConfig {
+            listen: "127.0.0.1:0".to_string(),
+            target,
+            node: "desktop".to_string(),
+            probe_timeout_seconds: 1,
+            wake_timeout_seconds: 2,
+            idle_timeout_minutes: 30,
+            max_buffer_bytes: 65536,
+            reject_banner: None,
+        }
+    }
+
+    fn node_config() -> NodeConfig {
+        NodeConfig {
+            name: "desktop".to_string(),
+            mac: "02:00:00:00:00:01".to_string(),
+            broadcast: None,
+            kubernetes_node: None,
+            wake: vec![WakeMethod::WolUdp],
+            ready: None,
+            wake_timeout_seconds: 30,
+            ready_poll_seconds: 1,
+        }
+    }
+
+    /// A node whose wake fn sleeps `delay` then succeeds; readiness is
+    /// always true (the TCP trigger probes the target itself).
+    fn slow_ready_node(delay: Duration) -> Node {
+        Node::with_fns(
+            node_config(),
+            move |_| {
+                Box::pin(async move {
+                    tokio::time::sleep(delay).await;
+                    Ok(())
+                }) as BoxFuture<'static, Result<(), String>>
+            },
+            |_| Box::pin(async { true }) as BoxFuture<'static, bool>,
+        )
+    }
+
+    /// A gate whose acquire the test controls: counts acquires/releases and
+    /// can be flipped to reject the next acquire. The counters live behind
+    /// an `Arc` so `acquire` can hand out a `'static` future without
+    /// borrowing the gate.
+    struct FakeGate {
+        state: Arc<FakeGateState>,
+    }
+
+    struct FakeGateState {
+        acquires: AtomicUsize,
+        releases: AtomicUsize,
+        reject: StdMutex<Option<String>>,
+    }
+
+    impl FakeGate {
+        fn allow() -> FakeGate {
+            FakeGate {
+                state: Arc::new(FakeGateState {
+                    acquires: AtomicUsize::new(0),
+                    releases: AtomicUsize::new(0),
+                    reject: StdMutex::new(None),
+                }),
+            }
+        }
+
+        fn reject_next(&self, reason: &str) {
+            *self.state.reject.lock().unwrap() = Some(reason.to_string());
+        }
+
+        fn acquires(&self) -> usize {
+            self.state.acquires.load(Ordering::SeqCst)
+        }
+
+        fn releases(&self) -> usize {
+            self.state.releases.load(Ordering::SeqCst)
+        }
+    }
+
+    impl SessionGate for FakeGate {
+        fn acquire(&self, node: &str) -> BoxFuture<'static, Result<SessionClaim, Reject>> {
+            let state = Arc::clone(&self.state);
+            let node = node.to_string();
+            Box::pin(async move {
+                if let Some(reason) = state.reject.lock().unwrap().take() {
+                    return Err(Reject(reason));
+                }
+                state.acquires.fetch_add(1, Ordering::SeqCst);
+                Ok(SessionClaim::new(format!("fake:{node}")))
+            })
+        }
+
+        fn release(&self, _claim: &SessionClaim) {
+            self.state.releases.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Bind a port and release it again: a target that is down right now and
+    /// comes up when the wake fn binds it.
+    fn reserved_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        port
+    }
+
+    /// An in-process target: accepts connections and runs `serve` on each.
+    struct Target {
+        address: String,
+        connections: Arc<AtomicUsize>,
+    }
+
+    impl Target {
+        async fn new<F, Fut>(serve: F) -> Target
+        where
+            F: Fn(TcpStream) -> Fut + Send + Sync + 'static,
+            Fut: future::Future<Output = ()> + Send + 'static,
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let address = listener.local_addr().expect("addr").to_string();
+            let connections = Arc::new(AtomicUsize::new(0));
+            let serve = Arc::new(serve);
+            // The target counts its connections so tests can assert on them.
+            let counter = Arc::clone(&connections);
+            tokio::spawn(async move {
+                while let Ok((stream, _peer)) = listener.accept().await {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let serve = Arc::clone(&serve);
+                    tokio::spawn(async move { serve(stream).await });
+                }
+            });
+            Target {
+                address,
+                connections,
+            }
+        }
+
+        fn address(&self) -> String {
+            self.address.clone()
+        }
+
+        fn connection_count(&self) -> usize {
+            self.connections.load(Ordering::SeqCst)
+        }
+    }
+
+    /// The echo endpoint of the Python tests: read chunks, write them back,
+    /// until the connection ends.
+    async fn echo(mut stream: TcpStream) {
+        let mut buf = vec![0u8; 65536];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if stream.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Start a listener on an ephemeral port with the injected timing; the
+    /// listener never shuts down on its own (the test ends the runtime).
+    /// Returns the bound address, the shared state and the listener task.
+    async fn start(
+        config: TcpTriggerConfig,
+        node: Node,
+        gate: Arc<dyn SessionGate>,
+    ) -> (
+        SocketAddr,
+        Shared,
+        tokio::task::JoinHandle<Result<(), String>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut config = config;
+        // The metrics label follows the real bind address.
+        config.listen = addr.to_string();
+        let shared = Shared::new(config, node, Arc::new(InMemoryActivity::new()), gate);
+        *shared.timing.lock().unwrap() = timing();
+        // The listener task takes ownership; the test keeps a handle on the
+        // same shared state.
+        let shared_for_test = shared.clone();
+        let handle = tokio::spawn(async move {
+            run_listener(listener, shared, Duration::from_secs(60), future::pending()).await
+        });
+        (addr, shared_for_test, handle)
+    }
+
+    /// Read to EOF with a generous timeout (banner and close assertions).
+    async fn read_all(stream: &mut TcpStream) -> Vec<u8> {
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut out))
+            .await
+            .expect("read to end")
+            .expect("read");
+        out
+    }
+
+    /// Poll until `check` holds; panic otherwise (test failure, not hang).
+    async fn wait_until(mut check: impl FnMut() -> bool) {
+        for _ in 0..1200 {
+            if check() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("condition never became true");
+    }
+
+    /// The active-session gauge of `listen` reads zero (or the family was
+    /// never registered because metrics were not initialised).
+    fn gauge_zero(listen: &str) -> bool {
+        metrics::tcp_metric_line("wol_proxy_tcp_active_sessions", listen).is_none_or(|line| {
+            line.rsplit_once(' ')
+                .is_some_and(|(_, value)| value.trim() == "0")
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn target_up_pipes_both_directions() {
+        let target = Target::new(echo).await;
+        let (addr, _shared, _handle) = start(
+            trigger_config(target.address()),
+            slow_ready_node(Duration::ZERO),
+            Arc::new(AlwaysAllowGate),
+        )
+        .await;
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client.write_all(b"hello").await.expect("write");
+        client.flush().await.expect("flush");
+        let mut out = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut out))
+            .await
+            .expect("echo")
+            .expect("read");
+        assert_eq!(&out, b"hello");
+        assert!(target.connection_count() >= 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn target_down_wakes_then_delivers_buffered_bytes_in_order() {
+        // The target is down; the wake fn brings it up after a delay. The
+        // client bytes sent while waiting must arrive in order.
+        let port = reserved_port();
+        let node = Node::with_fns(
+            node_config(),
+            move |_| {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                        .await
+                        .expect("target comes up");
+                    tokio::spawn(async move {
+                        while let Ok((stream, _peer)) = listener.accept().await {
+                            tokio::spawn(echo(stream));
+                        }
+                    });
+                    Ok(())
+                }) as BoxFuture<'static, Result<(), String>>
+            },
+            |_| Box::pin(async { true }) as BoxFuture<'static, bool>,
+        );
+        let (addr, _shared, _handle) = start(
+            trigger_config(format!("127.0.0.1:{port}")),
+            node,
+            Arc::new(AlwaysAllowGate),
+        )
+        .await;
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        let payload: String = (0..500u32)
+            .map(|i| (b'a' + (i % 26) as u8) as char)
+            .collect();
+        client.write_all(payload.as_bytes()).await.expect("write");
+        client.flush().await.expect("flush");
+        let mut out = vec![0u8; payload.len()];
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut out))
+            .await
+            .expect("buffered bytes delivered")
+            .expect("read");
+        assert_eq!(out, payload.as_bytes());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_concurrent_clients_share_one_wake() {
+        let port = reserved_port();
+        let wake_calls = Arc::new(AtomicUsize::new(0));
+        let node = Node::with_fns(
+            node_config(),
+            {
+                let calls = wake_calls.clone();
+                move |_| {
+                    let calls = calls.clone();
+                    Box::pin(async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        // Hold the wake open so the second client piles
+                        // onto the same flight.
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                            .await
+                            .expect("target comes up");
+                        tokio::spawn(async move {
+                            while let Ok((stream, _peer)) = listener.accept().await {
+                                tokio::spawn(echo(stream));
+                            }
+                        });
+                        Ok(())
+                    }) as BoxFuture<'static, Result<(), String>>
+                }
+            },
+            |_| Box::pin(async { true }) as BoxFuture<'static, bool>,
+        );
+        let (addr, _shared, _handle) = start(
+            trigger_config(format!("127.0.0.1:{port}")),
+            node,
+            Arc::new(AlwaysAllowGate),
+        )
+        .await;
+
+        let first = TcpStream::connect(addr).await.expect("connect 1");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let second = TcpStream::connect(addr).await.expect("connect 2");
+        drop((first, second));
+        wait_until(|| wake_calls.load(Ordering::SeqCst) >= 1).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            wake_calls.load(Ordering::SeqCst),
+            1,
+            "both clients must share the single flight"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn wake_timeout_rejects_with_banner_and_closes() {
+        // No target ever comes up: the session ends with the default banner
+        // and a close.
+        let port = reserved_port();
+        let mut config = trigger_config(format!("127.0.0.1:{port}"));
+        config.wake_timeout_seconds = 1;
+        let (addr, _shared, _handle) = start(
+            config,
+            slow_ready_node(Duration::from_secs(60)),
+            Arc::new(AlwaysAllowGate),
+        )
+        .await;
+        let banner = String::from_utf8(
+            read_all(&mut TcpStream::connect(addr).await.expect("connect")).await,
+        )
+        .expect("utf8");
+        assert_eq!(
+            banner,
+            "wol-proxy: desktop did not become reachable within 1s\r\n"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn wake_chain_failure_writes_failed_banner() {
+        let port = reserved_port();
+        let node = Node::with_fns(
+            node_config(),
+            |_| {
+                Box::pin(async { Err("magic packet refused".to_string()) })
+                    as BoxFuture<'static, Result<(), String>>
+            },
+            |_| Box::pin(async { true }) as BoxFuture<'static, bool>,
+        );
+        let (addr, _shared, _handle) = start(
+            trigger_config(format!("127.0.0.1:{port}")),
+            node,
+            Arc::new(AlwaysAllowGate),
+        )
+        .await;
+        let banner = String::from_utf8(
+            read_all(&mut TcpStream::connect(addr).await.expect("connect")).await,
+        )
+        .expect("utf8");
+        assert_eq!(
+            banner,
+            "wol-proxy: failed to wake desktop: magic packet refused\r\n"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn configured_reject_banner_replaces_the_default_message() {
+        let mut config = trigger_config("192.0.2.1:9".to_string());
+        config.wake_timeout_seconds = 1;
+        config.reject_banner = Some("nope".to_string());
+        let (addr, _shared, _handle) = start(
+            config,
+            slow_ready_node(Duration::from_secs(60)),
+            Arc::new(AlwaysAllowGate),
+        )
+        .await;
+        let banner = String::from_utf8(
+            read_all(&mut TcpStream::connect(addr).await.expect("connect")).await,
+        )
+        .expect("utf8");
+        assert_eq!(banner, "nope\r\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn gate_rejection_writes_banner_and_never_wakes() {
+        let port = reserved_port();
+        let wake_calls = Arc::new(AtomicUsize::new(0));
+        let node = Node::with_fns(
+            node_config(),
+            {
+                let calls = wake_calls.clone();
+                move |_| {
+                    let calls = calls.clone();
+                    Box::pin(async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }) as BoxFuture<'static, Result<(), String>>
+                }
+            },
+            |_| Box::pin(async { true }) as BoxFuture<'static, bool>,
+        );
+        let gate = FakeGate::allow();
+        gate.reject_next("cannot be verified");
+        let (addr, _shared, _handle) = start(
+            trigger_config(format!("127.0.0.1:{port}")),
+            node,
+            Arc::new(gate),
+        )
+        .await;
+        let banner = String::from_utf8(
+            read_all(&mut TcpStream::connect(addr).await.expect("connect")).await,
+        )
+        .expect("utf8");
+        assert_eq!(banner, "cannot be verified\r\n");
+        assert_eq!(wake_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn client_half_close_delivers_the_remaining_reply() {
+        // Port of test_client_half_close_still_delivers_the_remaining_reply
+        // from test_ssh_sessions.py: the target greets first (like an sshd
+        // banner) so the client knows the pipe is established before it
+        // half-closes; the target then reads to the client's EOF and answers
+        // with the data it received.
+        let target = Target::new(|mut stream| async move {
+            let _ = stream.write_all(b"hello\n").await;
+            let _ = stream.flush().await;
+            let mut buf = vec![0u8; 4096];
+            let mut data = Vec::new();
+            while let Ok(n) = stream.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..n]);
+            }
+            let _ = stream.write_all(b"reply:").await;
+            let _ = stream.write_all(&data).await;
+            let _ = stream.flush().await;
+        })
+        .await;
+        let (addr, _shared, _handle) = start(
+            trigger_config(target.address()),
+            slow_ready_node(Duration::ZERO),
+            Arc::new(AlwaysAllowGate),
+        )
+        .await;
+
+        // Owned halves: shutting down only the write half mirrors Python's
+        // `write_eof()` (tokio's `TcpStream::shutdown` closes both ways).
+        let (mut reader, mut writer) = TcpStream::connect(addr)
+            .await
+            .expect("connect")
+            .into_split();
+        // Read the greeting first: it arrives through the pipe, so the
+        // half-close below is handled in the pipe phase, not the connect one.
+        let mut greeting = [0u8; 6];
+        reader.read_exact(&mut greeting).await.expect("greeting");
+        assert_eq!(&greeting, b"hello\n");
+        writer.write_all(b"request").await.expect("write");
+        writer.flush().await.expect("flush");
+        writer.shutdown().await.expect("half-close");
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), reader.read_to_end(&mut out))
+            .await
+            .expect("read to end")
+            .expect("read");
+        assert_eq!(out, b"reply:request");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn target_half_close_reaches_the_client() {
+        // The target writes, half-closes; the client must see the reply and
+        // the EOF (the opposite direction stays open until the client goes).
+        let target = Target::new(|mut stream| async move {
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            if n > 0 {
+                let _ = stream.write_all(b"pong:").await;
+                let _ = stream.write_all(&buf[..n]).await;
+                let _ = stream.flush().await;
+            }
+            let _ = stream.shutdown().await;
+        })
+        .await;
+        let (addr, _shared, _handle) = start(
+            trigger_config(target.address()),
+            slow_ready_node(Duration::ZERO),
+            Arc::new(AlwaysAllowGate),
+        )
+        .await;
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client.write_all(b"ping").await.expect("write");
+        client.flush().await.expect("flush");
+        let out = read_all(&mut client).await;
+        assert_eq!(out, b"pong:ping");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn upstream_reset_ends_the_session() {
+        // The target accepts, lets the client bytes arrive unread and then
+        // closes with them unread: the connection resets and the session
+        // must end without hanging (test_ssh_sessions.py aborts the
+        // upstream transport the same way).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((stream, _peer)) = listener.accept().await {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    drop(stream); // unread data: close sends a reset
+                });
+            }
+        });
+        let gate = Arc::new(FakeGate::allow());
+        let (listen, _shared, _handle) = start(
+            trigger_config(addr.to_string()),
+            slow_ready_node(Duration::ZERO),
+            gate.clone(),
+        )
+        .await;
+
+        let mut client = TcpStream::connect(listen).await.expect("connect");
+        client.write_all(b"x").await.expect("write");
+        client.flush().await.expect("flush");
+        // The reset surfaces as a read error or EOF; either ends the read.
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut out)).await;
+        // The reset ends the session; the RAII guard releases the claim.
+        wait_until(|| gate.releases() >= 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn idle_session_releases_the_claim_and_reacquires_on_the_next_byte() {
+        let target = Target::new(echo).await;
+        let gate = Arc::new(FakeGate::allow());
+        let (addr, _shared, _handle) = start(
+            trigger_config(target.address()),
+            slow_ready_node(Duration::ZERO),
+            gate.clone(),
+        )
+        .await;
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client.write_all(b"a").await.expect("write");
+        client.flush().await.expect("flush");
+        let mut out = [0u8; 1];
+        client.read_exact(&mut out).await.expect("echo a");
+        // The idle watcher releases the claim after the injected idle
+        // timeout; the connection stays open.
+        wait_until(|| gate.releases() >= 1).await;
+        assert_eq!(gate.acquires(), 1);
+        // The next byte re-acquires before it is forwarded.
+        client.write_all(b"b").await.expect("write");
+        client.flush().await.expect("flush");
+        let mut out = [0u8; 1];
+        client.read_exact(&mut out).await.expect("echo b");
+        assert_eq!(gate.acquires(), 2);
+        assert_eq!(gate.releases(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn failed_reacquire_after_idle_closes_the_session() {
+        let target = Target::new(echo).await;
+        let gate = Arc::new(FakeGate::allow());
+        let (addr, _shared, _handle) = start(
+            trigger_config(target.address()),
+            slow_ready_node(Duration::ZERO),
+            gate.clone(),
+        )
+        .await;
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client.write_all(b"a").await.expect("write");
+        client.flush().await.expect("flush");
+        let mut out = [0u8; 1];
+        client.read_exact(&mut out).await.expect("echo a");
+        wait_until(|| gate.releases() >= 1).await;
+        // The idle release freed the claim; a rejecting gate ends the
+        // session on the next byte without forwarding it.
+        gate.reject_next("cannot be verified");
+        client.write_all(b"b").await.expect("write");
+        client.flush().await.expect("flush");
+        let out = read_all(&mut client).await;
+        assert!(out.is_empty(), "the closed session must not echo: {out:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn buffer_limit_applies_backpressure_without_dropping_data() {
+        // The target is down and the client sends far more than
+        // maxBufferBytes: the read stops at the limit (TCP backpressure,
+        // nothing dropped) and everything arrives in order once the target
+        // is up.
+        let port = reserved_port();
+        let node = Node::with_fns(
+            node_config(),
+            move |_| {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                        .await
+                        .expect("target comes up");
+                    tokio::spawn(async move {
+                        while let Ok((stream, _peer)) = listener.accept().await {
+                            tokio::spawn(echo(stream));
+                        }
+                    });
+                    Ok(())
+                }) as BoxFuture<'static, Result<(), String>>
+            },
+            |_| Box::pin(async { true }) as BoxFuture<'static, bool>,
+        );
+        let mut config = trigger_config(format!("127.0.0.1:{port}"));
+        config.max_buffer_bytes = 4096;
+        config.wake_timeout_seconds = 5;
+        let (addr, _shared, _handle) = start(config, node, Arc::new(AlwaysAllowGate)).await;
+
+        let payload: Vec<u8> = (0..65536u32).map(|i| (i % 251) as u8).collect();
+        // Owned halves: the writer moves into the task that floods the
+        // connection while the reader stays here.
+        let (mut reader, mut writer) = TcpStream::connect(addr)
+            .await
+            .expect("connect")
+            .into_split();
+        let flood = payload.clone();
+        tokio::spawn(async move {
+            let _ = writer.write_all(&flood).await;
+            let _ = writer.flush().await;
+        });
+        let mut out = vec![0u8; payload.len()];
+        tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut out))
+            .await
+            .expect("all bytes delivered in order")
+            .expect("read");
+        assert_eq!(out, payload, "no data may be dropped");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn client_abort_ends_the_session_and_closes_the_gauge() {
+        metrics::init();
+        let target = Target::new(echo).await;
+        let gate = Arc::new(FakeGate::allow());
+        let (addr, _shared, _handle) = start(
+            trigger_config(target.address()),
+            slow_ready_node(Duration::ZERO),
+            gate.clone(),
+        )
+        .await;
+        let listen = addr.to_string();
+
+        // Abort the client mid-session: the RAII guard releases the claim
+        // and drops the session gauge back to zero.
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client.write_all(b"abort me").await.expect("write");
+        client.flush().await.expect("flush");
+        drop(client);
+        wait_until(|| gate.releases() >= 1).await;
+        assert_eq!(gate.acquires(), 1);
+        wait_until(|| gauge_zero(&listen)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn graceful_drain_cancels_running_sessions_and_releases_once() {
+        // Shutdown stops accepting; the drain (zero here) ends the running
+        // sessions, whose RAII guards release the claim exactly once.
+        metrics::init();
+        let target = Target::new(echo).await;
+        let gate = Arc::new(FakeGate::allow());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut config = trigger_config(target.address());
+        config.listen = addr.to_string();
+        let shared = Shared::new(
+            config,
+            slow_ready_node(Duration::ZERO),
+            Arc::new(InMemoryActivity::new()),
+            gate.clone(),
+        );
+        *shared.timing.lock().unwrap() = timing();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        // Boxed: `run_listener` re-polls the shutdown future, so it must be
+        // `Unpin` (a plain async block is not).
+        let shutdown = Box::pin(async move {
+            let _ = stop_rx.await;
+        });
+        let handle =
+            tokio::spawn(
+                async move { run_listener(listener, shared, Duration::ZERO, shutdown).await },
+            );
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client.write_all(b"drain me").await.expect("write");
+        client.flush().await.expect("flush");
+        let mut out = [0u8; 8];
+        client.read_exact(&mut out).await.expect("echo");
+        // The session is up; shut the listener down and let it drain.
+        stop_tx.send(()).expect("signal");
+        handle.await.expect("listener task").expect("clean outcome");
+        assert_eq!(gate.releases(), 1);
+        assert_eq!(gate.acquires(), 1);
+        assert!(gauge_zero(&addr.to_string()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn forwarded_bytes_touch_the_activity_tracker() {
+        // Every forwarded byte counts as node activity (test_ssh_activity.py):
+        // the open session shows up as an active request and a recent
+        // last-activity timestamp.
+        let target = Target::new(echo).await;
+        let activity = Arc::new(InMemoryActivity::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut config = trigger_config(target.address());
+        config.listen = addr.to_string();
+        let shared = Shared::new(
+            config,
+            slow_ready_node(Duration::ZERO),
+            activity.clone(),
+            Arc::new(AlwaysAllowGate),
+        );
+        *shared.timing.lock().unwrap() = timing();
+        let handle = tokio::spawn(async move {
+            run_listener(listener, shared, Duration::from_secs(60), future::pending()).await
+        });
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client.write_all(b"keepalive").await.expect("write");
+        client.flush().await.expect("flush");
+        let mut out = [0u8; 9];
+        client.read_exact(&mut out).await.expect("echo");
+        assert!(activity.last_activity("desktop").is_some());
+        assert_eq!(activity.active_requests("desktop"), 1);
+        assert!(activity.idle_seconds("desktop") < 5.0);
+        drop(client);
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn first_connection_drives_the_node_to_ready() {
+        // The first connection runs the wake flow; the node ends Ready.
+        let port = reserved_port();
+        let node = Node::with_fns(
+            node_config(),
+            move |_| {
+                Box::pin(async move {
+                    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                        .await
+                        .expect("target comes up");
+                    tokio::spawn(async move {
+                        while let Ok((stream, _peer)) = listener.accept().await {
+                            tokio::spawn(echo(stream));
+                        }
+                    });
+                    Ok(())
+                }) as BoxFuture<'static, Result<(), String>>
+            },
+            |_| Box::pin(async { true }) as BoxFuture<'static, bool>,
+        );
+        let (addr, _shared, _handle) = start(
+            trigger_config(format!("127.0.0.1:{port}")),
+            node.clone(),
+            Arc::new(AlwaysAllowGate),
+        )
+        .await;
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client.write_all(b"x").await.expect("write");
+        client.flush().await.expect("flush");
+        let mut out = [0u8; 1];
+        client.read_exact(&mut out).await.expect("echo");
+        assert_eq!(node.phase(), Phase::Ready);
+    }
+}
