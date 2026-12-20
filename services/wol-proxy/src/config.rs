@@ -31,6 +31,25 @@ pub struct Config {
     pub nodes: Vec<NodeConfig>,
     #[serde(default)]
     pub triggers: Vec<TriggerConfig>,
+    #[serde(default)]
+    pub shutdown: Option<ShutdownConfig>,
+}
+
+/// Process shutdown behaviour (stage 3: the graceful drain of TCP trigger
+/// sessions after SIGTERM).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShutdownConfig {
+    /// Seconds existing TCP trigger sessions may keep running after the
+    /// listener stopped accepting.
+    #[serde(rename = "drainTimeoutSeconds", default = "default_drain_timeout")]
+    pub drain_timeout_seconds: u64,
+}
+
+pub const DEFAULT_DRAIN_TIMEOUT_SECONDS: u64 = 30;
+
+fn default_drain_timeout() -> u64 {
+    DEFAULT_DRAIN_TIMEOUT_SECONDS
 }
 
 /// Admin endpoints: `/healthz`, `/readyz`, `/metrics`.
@@ -116,11 +135,66 @@ pub struct ReadyConfig {
     pub kubernetes_node_ready: Option<bool>,
 }
 
-/// One trigger entry; every entry binds one listener.
+/// One trigger entry; every entry binds one listener. Exactly one of the
+/// trigger kinds is set.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TriggerConfig {
-    pub http: HttpTriggerConfig,
+    #[serde(default)]
+    pub http: Option<HttpTriggerConfig>,
+    #[serde(default)]
+    pub tcp: Option<TcpTriggerConfig>,
+}
+
+/// A raw-TCP wake-on-connect listener (used for SSH, but protocol-agnostic;
+/// port of `SshTargetListener` from `wol_proxy/ssh.py`). Every accepted
+/// connection wakes the configured node, waits until the target is reachable
+/// and then pipes bytes in both directions.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TcpTriggerConfig {
+    /// Bind address, `host:port`. Required and unique across all listeners.
+    pub listen: String,
+    /// Target to proxy to once the node is up, `host:port`.
+    pub target: String,
+    /// Name of the `nodes` entry this listener wakes.
+    pub node: String,
+    /// Timeout of the probe connection in seconds.
+    #[serde(rename = "probeTimeoutSeconds", default = "default_probe_timeout")]
+    pub probe_timeout_seconds: u64,
+    /// Seconds to wait for the node before the connection is rejected.
+    #[serde(rename = "wakeTimeoutSeconds", default = "default_tcp_wake_timeout")]
+    pub wake_timeout_seconds: u64,
+    /// Minutes of byte silence after which a session releases its claim but
+    /// stays connected.
+    #[serde(
+        rename = "idleTimeoutMinutes",
+        default = "default_idle_timeout_minutes"
+    )]
+    pub idle_timeout_minutes: u64,
+    /// Client bytes buffered while the node wakes; beyond this TCP
+    /// backpressure applies.
+    #[serde(rename = "maxBufferBytes", default = "default_max_buffer_bytes")]
+    pub max_buffer_bytes: usize,
+    /// Text written to the client when the connection is rejected.
+    #[serde(rename = "rejectBanner", default)]
+    pub reject_banner: Option<String>,
+}
+
+fn default_probe_timeout() -> u64 {
+    2
+}
+
+fn default_tcp_wake_timeout() -> u64 {
+    300
+}
+
+fn default_idle_timeout_minutes() -> u64 {
+    30
+}
+
+fn default_max_buffer_bytes() -> usize {
+    65536
 }
 
 /// An HTTP listener that wakes a node on demand and reverse-proxies requests
@@ -562,56 +636,115 @@ impl Config {
         }
 
         let mut seen_trigger_ports: HashSet<u16> = HashSet::new();
+        let mut seen_tcp_targets: HashSet<String> = HashSet::new();
         for (index, trigger) in self.triggers.iter().enumerate() {
-            let label = format!("trigger http #{index}");
-            match parse_target_addr(&trigger.http.listen, &format!("{label} listen")) {
-                Ok(addr) => {
-                    if !seen_trigger_ports.insert(addr.port) {
-                        errors.push(format!("{label}: duplicate listen port {}", addr.port));
-                    } else {
-                        listen_ports.push((addr.port, label.clone()));
+            if let Some(http) = &trigger.http {
+                let label = format!("trigger http #{index}");
+                match parse_target_addr(&http.listen, &format!("{label} listen")) {
+                    Ok(addr) => {
+                        if !seen_trigger_ports.insert(addr.port) {
+                            errors.push(format!("{label}: duplicate listen port {}", addr.port));
+                        } else {
+                            listen_ports.push((addr.port, label.clone()));
+                        }
                     }
+                    Err(err) => errors.push(err),
                 }
-                Err(err) => errors.push(err),
-            }
-            if !self.nodes.iter().any(|node| node.name == trigger.http.node) {
-                errors.push(format!(
-                    "{label}: node {:?} is not one of the configured nodes",
-                    trigger.http.node
-                ));
-            }
-            if trigger.http.hosts.is_empty() {
-                errors.push(format!("{label}: at least one host is required"));
-            }
-            let mut seen_hostnames: HashSet<String> = HashSet::new();
-            for host in &trigger.http.hosts {
-                let host_label = format!("{label} host {:?}", host.hostname);
-                if host.hostname.is_empty() || host.hostname.contains([' ', '/']) {
+                if !self.nodes.iter().any(|node| node.name == http.node) {
                     errors.push(format!(
-                        "{host_label}: hostname must be a non-empty bare hostname"
+                        "{label}: node {:?} is not one of the configured nodes",
+                        http.node
                     ));
-                } else if !seen_hostnames.insert(host.hostname.clone()) {
-                    errors.push(format!("{label}: duplicate hostname {:?}", host.hostname));
                 }
-                if let Err(err) = parse_target_addr(&host.target, &host_label) {
-                    errors.push(err);
+                if http.hosts.is_empty() {
+                    errors.push(format!("{label}: at least one host is required"));
                 }
-                for route in &host.path_routes {
-                    if !route.prefix.starts_with('/') {
+                let mut seen_hostnames: HashSet<String> = HashSet::new();
+                for host in &http.hosts {
+                    let host_label = format!("{label} host {:?}", host.hostname);
+                    if host.hostname.is_empty() || host.hostname.contains([' ', '/']) {
                         errors.push(format!(
-                            "{host_label} path route {:?}: prefix must start with '/'",
-                            route.prefix
+                            "{host_label}: hostname must be a non-empty bare hostname"
                         ));
+                    } else if !seen_hostnames.insert(host.hostname.clone()) {
+                        errors.push(format!("{label}: duplicate hostname {:?}", host.hostname));
                     }
-                    if let Err(err) = parse_target_addr(&route.target, &host_label) {
+                    if let Err(err) = parse_target_addr(&host.target, &host_label) {
                         errors.push(err);
                     }
+                    for route in &host.path_routes {
+                        if !route.prefix.starts_with('/') {
+                            errors.push(format!(
+                                "{host_label} path route {:?}: prefix must start with '/'",
+                                route.prefix
+                            ));
+                        }
+                        if let Err(err) = parse_target_addr(&route.target, &host_label) {
+                            errors.push(err);
+                        }
+                    }
+                }
+                for path in &http.cached_paths {
+                    if !path.starts_with('/') {
+                        errors.push(format!("{label} cachedPaths {path:?}: must start with '/'"));
+                    }
                 }
             }
-            for path in &trigger.http.cached_paths {
-                if !path.starts_with('/') {
-                    errors.push(format!("{label} cachedPaths {path:?}: must start with '/'"));
+            if let Some(tcp) = &trigger.tcp {
+                let label = format!("trigger tcp #{index}");
+                match parse_target_addr(&tcp.listen, &format!("{label} listen")) {
+                    Ok(addr) => {
+                        if !seen_trigger_ports.insert(addr.port) {
+                            errors.push(format!("{label}: duplicate listen port {}", addr.port));
+                        } else {
+                            listen_ports.push((addr.port, label.clone()));
+                        }
+                    }
+                    Err(err) => errors.push(err),
                 }
+                match parse_target_addr(&tcp.target, &format!("{label} target")) {
+                    Ok(addr) => {
+                        // Ports behaviors of test_ssh_config.py: a target may
+                        // only be used by one listener, so every session of
+                        // one node wakes through one endpoint.
+                        if !seen_tcp_targets.insert(addr.to_string()) {
+                            errors.push(format!("{label}: duplicate tcp target {}", tcp.target));
+                        }
+                    }
+                    Err(err) => errors.push(err),
+                }
+                if !self.nodes.iter().any(|node| node.name == tcp.node) {
+                    errors.push(format!(
+                        "{label}: node {:?} is not one of the configured nodes",
+                        tcp.node
+                    ));
+                }
+                if tcp.probe_timeout_seconds == 0 {
+                    errors.push(format!("{label}: probeTimeoutSeconds must be positive"));
+                }
+                if tcp.wake_timeout_seconds == 0 {
+                    errors.push(format!("{label}: wakeTimeoutSeconds must be positive"));
+                }
+                if tcp.idle_timeout_minutes == 0 {
+                    errors.push(format!("{label}: idleTimeoutMinutes must be positive"));
+                }
+                if tcp.max_buffer_bytes == 0 {
+                    errors.push(format!("{label}: maxBufferBytes must be positive"));
+                }
+            }
+            match (trigger.http.is_some(), trigger.tcp.is_some()) {
+                (false, false) | (true, true) => {
+                    errors.push(format!(
+                        "trigger #{index}: exactly one of http or tcp is required"
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(shutdown) = &self.shutdown {
+            if shutdown.drain_timeout_seconds == 0 {
+                errors.push("shutdown: drainTimeoutSeconds must be positive".to_string());
             }
         }
 
@@ -1182,7 +1315,7 @@ triggers:
 "#
         );
         let config = parse(&text).expect("valid");
-        let trigger = config.triggers[0].http.clone();
+        let trigger = config.triggers[0].http.clone().expect("http trigger");
         assert_eq!(trigger.listen, "0.0.0.0:8080");
         assert_eq!(trigger.wake_mode, WakeMode::Blocking);
         assert_eq!(trigger.hosts.len(), 1);
@@ -1347,5 +1480,223 @@ triggers:
 "#
         );
         assert!(parse(&text).is_err());
+    }
+
+    fn tcp_trigger_yaml() -> String {
+        format!(
+            r#"
+apiVersion: {API_VERSION}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+triggers:
+  - tcp:
+      listen: "0.0.0.0:2222"
+      target: "192.0.2.20:22"
+      node: desktop
+"#
+        )
+    }
+
+    #[test]
+    fn tcp_trigger_parses_with_defaults() {
+        // Ports the SshTargetListener config parsing of wol_proxy/ssh.py
+        // (test_ssh_config.py): listen/target/node are required and the
+        // timeouts and buffer default to the Python values.
+        let config = parse(&tcp_trigger_yaml()).expect("valid");
+        let trigger = config.triggers[0].tcp.clone().expect("tcp trigger");
+        assert!(config.triggers[0].http.is_none());
+        assert_eq!(trigger.listen, "0.0.0.0:2222");
+        assert_eq!(trigger.target, "192.0.2.20:22");
+        assert_eq!(trigger.node, "desktop");
+        assert_eq!(trigger.probe_timeout_seconds, 2);
+        assert_eq!(trigger.wake_timeout_seconds, 300);
+        assert_eq!(trigger.idle_timeout_minutes, 30);
+        assert_eq!(trigger.max_buffer_bytes, 65536);
+        assert_eq!(trigger.reject_banner, None);
+        assert!(config.shutdown.is_none());
+    }
+
+    #[test]
+    fn tcp_trigger_overrides_parse() {
+        let text = tcp_trigger_yaml().replace(
+            "node: desktop\n",
+            "node: desktop\n      probeTimeoutSeconds: 5\n      wakeTimeoutSeconds: 60\n      idleTimeoutMinutes: 10\n      maxBufferBytes: 1024\n      rejectBanner: \"nope\"\n",
+        );
+        let config = parse(&text).expect("valid");
+        let trigger = config.triggers[0].tcp.clone().expect("tcp trigger");
+        assert_eq!(trigger.probe_timeout_seconds, 5);
+        assert_eq!(trigger.wake_timeout_seconds, 60);
+        assert_eq!(trigger.idle_timeout_minutes, 10);
+        assert_eq!(trigger.max_buffer_bytes, 1024);
+        assert_eq!(trigger.reject_banner.as_deref(), Some("nope"));
+    }
+
+    #[test]
+    fn tcp_trigger_requires_the_node_to_exist() {
+        // Ports the node reference check of test_ssh_config.py.
+        let errors =
+            parse(&tcp_trigger_yaml().replace("node: desktop", "node: missing")).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("not one of the configured nodes")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn tcp_trigger_rejects_duplicate_listen_ports() {
+        // Ports the duplicate-listener-port check of test_ssh_config.py:
+        // every listener (http, tcp, admin, agent) binds a unique port.
+        let text = format!(
+            "admin:\n  listen: \"0.0.0.0:2222\"\n{}",
+            tcp_trigger_yaml().trim_start_matches('\n')
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("duplicate listen port 2222")),
+            "{errors:?}"
+        );
+
+        // Two TCP triggers on the same port.
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+triggers:
+  - tcp:
+      listen: "0.0.0.0:2222"
+      target: "192.0.2.20:22"
+      node: desktop
+  - tcp:
+      listen: "0.0.0.0:2222"
+      target: "192.0.2.21:22"
+      node: desktop
+"#
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("duplicate listen port 2222")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn tcp_trigger_rejects_duplicate_targets() {
+        // Ports the one-listener-per-target rule of test_ssh_config.py.
+        let text = format!(
+            r#"
+apiVersion: {API_VERSION}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+triggers:
+  - tcp:
+      listen: "0.0.0.0:2222"
+      target: "192.0.2.20:22"
+      node: desktop
+  - tcp:
+      listen: "0.0.0.0:2223"
+      target: "192.0.2.20:22"
+      node: desktop
+"#
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("duplicate tcp target 192.0.2.20:22")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn tcp_trigger_timeouts_must_be_positive() {
+        for field in [
+            "probeTimeoutSeconds",
+            "wakeTimeoutSeconds",
+            "idleTimeoutMinutes",
+            "maxBufferBytes",
+        ] {
+            let text = tcp_trigger_yaml().replace(
+                "node: desktop\n",
+                &format!("node: desktop\n      {field}: 0\n"),
+            );
+            let errors = parse(&text).unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.contains(field)),
+                "{field}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trigger_requires_exactly_one_kind() {
+        // Both kinds on one trigger entry.
+        let text = tcp_trigger_yaml().replace(
+            "      node: desktop\n",
+            "      node: desktop\n    http:\n      listen: \"0.0.0.0:8080\"\n      node: desktop\n      hosts:\n        - hostname: app.example\n          target: \"192.0.2.30:8000\"\n",
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("exactly one of http or tcp")),
+            "{errors:?}"
+        );
+
+        // Neither kind set (an explicit null is no trigger).
+        let text = tcp_trigger_yaml().replace(
+            "  - tcp:\n      listen: \"0.0.0.0:2222\"\n      target: \"192.0.2.20:22\"\n      node: desktop\n",
+            "  - tcp: null\n",
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("exactly one of http or tcp")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn shutdown_config_parses_and_defaults() {
+        // Stage 3: the graceful drain timeout of TCP trigger sessions.
+        let text = format!(
+            "{}\nshutdown:\n  drainTimeoutSeconds: 15\n",
+            tcp_trigger_yaml().trim_end()
+        );
+        let config = parse(&text).expect("valid");
+        let shutdown = config.shutdown.expect("shutdown section");
+        assert_eq!(shutdown.drain_timeout_seconds, 15);
+
+        let config = parse(&tcp_trigger_yaml()).expect("valid");
+        assert!(config.shutdown.is_none());
+    }
+
+    #[test]
+    fn drain_timeout_must_be_positive() {
+        let text = format!(
+            "{}\nshutdown:\n  drainTimeoutSeconds: 0\n",
+            tcp_trigger_yaml().trim_end()
+        );
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("drainTimeoutSeconds")),
+            "{errors:?}"
+        );
     }
 }

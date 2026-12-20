@@ -123,11 +123,16 @@ async fn serve(path: &Path) -> Result<(), String> {
         .collect();
     let mut triggers: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
     for trigger in &config.triggers {
+        // The TCP trigger kind is validated from this commit on; its
+        // listener lands with the wake-on-connect implementation.
+        let Some(http_config) = trigger.http.as_ref() else {
+            continue;
+        };
         let node = nodes
-            .get(&trigger.http.node)
+            .get(&http_config.node)
             .cloned()
-            .ok_or_else(|| format!("trigger node {:?} is not configured", trigger.http.node))?;
-        let http_config = trigger.http.clone();
+            .ok_or_else(|| format!("trigger node {:?} is not configured", http_config.node))?;
+        let http_config = http_config.clone();
         let activity = activity.clone();
         triggers.spawn(async move { http::serve(http_config, node, activity).await });
     }
