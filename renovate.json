@@ -128,6 +128,24 @@
         "ghcr.io/open-webui/open-webui"
       ],
       "automerge": false
+    },
+    {
+      "description": "Rust excluded for now: cargo bumps (incl. 0.x minors) broke services/wol-proxy without Cargo.lock updates. Re-enable once wol-proxy CI runs cargo test --locked.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Rust toolchain images excluded for now (wol-proxy Dockerfile, .dark-factory Containerfile)",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "rust",
+        "docker.io/library/rust"
+      ],
+      "enabled": false
     }
   ],
   "kubernetes": {
