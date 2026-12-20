@@ -48,6 +48,29 @@ nodes:
     kubernetesNode: homelab-arm-media
 
 triggers:
+  # Raw-TCP listener that wakes `desktop` on connect and then pipes bytes
+  # both ways (protocol-agnostic; this is the SSH use case). The node wakes
+  # on the first connection; client bytes sent while it boots are buffered
+  # and delivered in order once the target accepts connections.
+  - tcp:
+      listen: "0.0.0.0:2222"
+      # The endpoint proxied to once the node is up.
+      target: "192.0.2.20:22"
+      node: desktop
+      # Seconds for a single probe connection attempt.
+      probeTimeoutSeconds: 2
+      # Seconds to wait for the node before the connection is rejected.
+      wakeTimeoutSeconds: 300
+      # Minutes of byte silence after which a session releases its claim
+      # but stays connected (the next byte re-acquires it).
+      idleTimeoutMinutes: 30
+      # Client bytes buffered while the node wakes; beyond this TCP
+      # backpressure applies (no data is dropped).
+      maxBufferBytes: 65536
+      # Text written to the client when a connection is rejected; the
+      # default is a Python-style wol-proxy message.
+      # rejectBanner: "this node is not available yet; retry shortly"
+
   # HTTP listener that wakes `desktop` on demand and reverse-proxies to it.
   - http:
       listen: "0.0.0.0:8080"
@@ -69,3 +92,8 @@ triggers:
         - /api/health
       cachedPathDefaults:
         /api/health: '{"status": "starting"}'
+
+# Graceful shutdown: on SIGTERM the listeners stop accepting; TCP trigger
+# sessions keep running for up to drainTimeoutSeconds before they are ended.
+shutdown:
+  drainTimeoutSeconds: 30
