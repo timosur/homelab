@@ -561,6 +561,39 @@ async fn with_gate_timeout<T>(
 /// never outlive the session that spawned it.
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 
+/// The session task handles of one listener, abort-on-drop: the normal drain
+/// path empties the list (every task ends, aborted or not) before dropping
+/// it, so the `Drop` aborts only what a hard stop leaves behind — a stuck
+/// session must not outlive the listener that owns it.
+struct SessionHandles(StdMutex<Vec<tokio::task::JoinHandle<()>>>);
+
+impl SessionHandles {
+    /// Record a spawned session task. The list is kept bounded: handles of
+    /// tasks that already ended are dropped.
+    fn push(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut tasks = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if tasks.len() >= 64 {
+            tasks.retain(|handle| !handle.is_finished());
+        }
+        tasks.push(handle);
+    }
+
+    /// Take and forget the handles (the normal drain path): the `Drop` abort
+    /// no longer touches them.
+    fn take(&self) -> Vec<tokio::task::JoinHandle<()>> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|err| err.into_inner()))
+    }
+}
+
+impl Drop for SessionHandles {
+    fn drop(&mut self) {
+        let tasks = std::mem::take(&mut *self.0.lock().unwrap_or_else(|err| err.into_inner()));
+        for handle in tasks {
+            handle.abort();
+        }
+    }
+}
+
 /// A claim taken out of a session whose release is being awaited: when the
 /// awaiting task is cancelled mid-release (drain, hard stop), the guard
 /// hands the claim to the retry queue instead of losing it. Disarm once the
@@ -1091,8 +1124,10 @@ async fn run_listener(
     drain: std::time::Duration,
     mut shutdown: impl std::future::Future<Output = ()> + Unpin,
 ) -> Result<(), String> {
-    let tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>> = StdMutex::new(Vec::new());
-    let watcher = tokio::spawn(idle_watcher(shared.clone()));
+    let tasks = SessionHandles(StdMutex::new(Vec::new()));
+    // The watcher aborts on drop like the session handles: a hard stop
+    // (abort_all in main) must not leave it scanning a dead listener.
+    let mut watcher = AbortOnDrop(tokio::spawn(idle_watcher(shared.clone())));
 
     let accept = async {
         loop {
@@ -1105,12 +1140,6 @@ async fn run_listener(
                     tracing::info!(node = %shared.node.name(), %peer, "tcp connection accepted");
                     shared.metrics.accepted();
                     let handle = tokio::spawn(serve_connection(shared.clone(), session, stream));
-                    let mut tasks = tasks.lock().unwrap_or_else(|err| err.into_inner());
-                    // Keep the handle list bounded: drop the handles of
-                    // sessions that already ended.
-                    if tasks.len() >= 64 {
-                        tasks.retain(|handle| !handle.is_finished());
-                    }
                     tasks.push(handle);
                 }
                 () = &mut shutdown => break,
@@ -1119,16 +1148,20 @@ async fn run_listener(
         Ok::<(), String>(())
     };
     let outcome = accept.await;
-    watcher.abort();
-    let _ = watcher.await;
+    // The watcher is dead before the drain: abort and join, so an in-flight
+    // release of its last session has queued its claim (the guard's `Drop`)
+    // before the shutdown reconcile counts. The wrapper's `Drop` covers the
+    // hard stop, where this point is never reached.
+    watcher.0.abort();
+    let _ = (&mut watcher.0).await;
 
     // Drain: let the running sessions finish for `drain`, then end them.
     let deadline = tokio::time::Instant::now() + drain;
     loop {
         {
-            let mut tasks = tasks.lock().unwrap_or_else(|err| err.into_inner());
-            tasks.retain(|handle| !handle.is_finished());
-            if tasks.is_empty() {
+            let mut tasks_guard = tasks.0.lock().unwrap_or_else(|err| err.into_inner());
+            tasks_guard.retain(|handle| !handle.is_finished());
+            if tasks_guard.is_empty() {
                 break;
             }
         }
@@ -1137,10 +1170,10 @@ async fn run_listener(
         }
         tokio::time::sleep(DRAIN_POLL).await;
     }
-    let remaining: Vec<_> = {
-        let mut tasks = tasks.lock().unwrap_or_else(|err| err.into_inner());
-        std::mem::take(&mut *tasks)
-    };
+    // The handles are taken (forgotten) here: the drain aborts and joins
+    // them itself, and the `Drop` must not abort twice — a hard stop aborts
+    // through the wrapper instead.
+    let remaining = tasks.take();
     for handle in &remaining {
         handle.abort();
     }
@@ -2428,6 +2461,69 @@ mod tests {
         client.read_exact(&mut out).await.expect("the pushed bytes");
         assert_eq!(&out, b"push");
         assert_eq!(gate.acquires(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aborting_the_listener_task_cascades_to_the_session_tasks() {
+        // The hard stop aborts the listener task; the session handles and
+        // the watcher are abort-on-drop, so the abort cascades: the stuck
+        // session's keeper queues its claim and the client sees the
+        // connection close. Without the cascade the session task (and its
+        // sockets) would outlive the listener.
+        metrics::init();
+        let target = Target::new(echo).await;
+        let gate = FakeGate::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let listen = addr.to_string();
+        let mut config = trigger_config(target.address());
+        config.listen = listen.clone();
+        let shared = Shared::new(
+            config,
+            slow_ready_node(Duration::ZERO),
+            Arc::new(InMemoryActivity::new()),
+            Arc::new(gate.clone()),
+        );
+        let shared_for_test = shared.clone();
+        // The sender stays alive (unused): dropping it would resolve the
+        // shutdown and let the graceful drain run instead of the hard stop.
+        let (_stop_tx, stop_rx) = oneshot::channel::<()>();
+        let shutdown = Box::pin(async move {
+            let _ = stop_rx.await;
+        });
+        let handle =
+            tokio::spawn(
+                async move { run_listener(listener, shared, Duration::ZERO, shutdown).await },
+            );
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client.write_all(b"stuck").await.expect("write");
+        client.flush().await.expect("flush");
+        let mut out = [0u8; 5];
+        client.read_exact(&mut out).await.expect("echo");
+        // The session is live: the gauge reads one before the hard stop.
+        wait_until(|| gauge_one(&listen)).await;
+        // The hard stop: abort the listener task (what main does past the
+        // grace period) while the shutdown is still pending — the graceful
+        // drain never runs, so only the abort-on-drop handles can end the
+        // session. (Dropping the sender instead would resolve the shutdown
+        // and race the graceful drain path.)
+        handle.abort();
+        let _ = handle.await;
+        // The cascade ended the session: the keeper queued the claim (the
+        // detached retry worker releases it) and the gauge is back to zero.
+        wait_until(|| gate.releases() >= 1).await;
+        wait_until(|| gauge_zero(&listen)).await;
+        assert_eq!(shared_for_test.release.pending(), 0);
+        // The client sees the connection close: the aborted session's
+        // sockets went with it.
+        let mut rest = Vec::new();
+        match tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut rest)).await {
+            Ok(_) => {} // EOF or reset: the session sockets are gone.
+            Err(_) => panic!("the hard stop must close the client connection"),
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
