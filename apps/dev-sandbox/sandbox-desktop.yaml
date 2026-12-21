@@ -70,11 +70,12 @@ spec:
             requests:
               cpu: 250m
               memory: 1Gi
-            # homelab-amd-desktop: 12 cores, 23 GiB. Sized for a Rust/Bazel build
-            # next to Postgres and a kind cluster (kind alone ~3.7 GiB).
+            # homelab-amd-desktop: 12 cores, ~23.4 GiB allocatable. All cores (a CPU
+            # limit only throttles) and most memory for Rust/Bazel builds next to
+            # Postgres and kind (~3.7 GiB); leaves room for the host and Kata VM.
             limits:
-              cpu: "8"
-              memory: 16Gi
+              cpu: "12"
+              memory: 20Gi
           volumeMounts:
             - name: home
               mountPath: /home/dev
