@@ -17,6 +17,7 @@
 //! gauge are released exactly once through RAII guards, on errors and on task
 //! cancellation alike.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -178,6 +179,10 @@ struct Session {
     op: tokio::sync::Mutex<()>,
     /// Time of the last byte in either direction (the idle clock).
     last_activity: StdMutex<std::time::Instant>,
+    /// Set when the session task ends (keeper drop, cancellation included):
+    /// no further claim is acquired for this session, so a pump that was
+    /// already scheduled cannot re-acquire after the release.
+    closed: AtomicBool,
 }
 
 impl Session {
@@ -188,6 +193,7 @@ impl Session {
             claim: StdMutex::new(None),
             op: tokio::sync::Mutex::new(()),
             last_activity: StdMutex::new(std::time::Instant::now()),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -221,9 +227,12 @@ impl Session {
 
     /// Acquire the claim when this session does not hold one (a no-op while
     /// held). Called before the first byte and before every forwarded byte
-    /// after an idle release.
+    /// after an idle release. A closed session never re-acquires.
     async fn ensure_claim(&self) -> Result<(), Reject> {
         let _op = self.op.lock().await;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Reject("the session is closing".to_string()));
+        }
         if self.held() {
             return Ok(());
         }
@@ -436,10 +445,20 @@ impl From<std::io::Error> for ServeErr {
     }
 }
 
+/// A pump direction as a future polled inside `pipe`: boxed and pinned so
+/// the select loop below re-polls it across iterations (like `WaitFuture`).
+type PumpFuture = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
+
 /// Flush the bytes buffered during the wake, then pump both directions with
 /// half-close. Ends when either direction breaks, both end cleanly, or a
 /// half-closed session stays silent for `half_close_drain`. The client and
 /// target sockets close when the last halves drop.
+///
+/// The pumps run as futures inside this task, never as spawned tasks: when
+/// the session task is cancelled (drain, any abort) the pump futures drop
+/// with it and the sockets close. A spawned pump would outlive the session,
+/// keep the sockets (an fd leak) and re-acquire a claim that the session
+/// already released.
 async fn pipe(session: Arc<Session>, client: TcpStream, endpoint: TcpStream, early: Vec<u8>) {
     // Split into owned halves; each pump owns one read and one write half,
     // so an EOF shuts down only the write side of the other direction.
@@ -457,8 +476,10 @@ async fn pipe(session: Arc<Session>, client: TcpStream, endpoint: TcpStream, ear
         }
     }
 
-    let mut client_to_target = tokio::spawn(pump(Arc::clone(&session), client_read, target_write));
-    let mut target_to_client = tokio::spawn(pump(Arc::clone(&session), target_read, client_write));
+    let mut client_to_target: PumpFuture =
+        Box::pin(pump(Arc::clone(&session), client_read, target_write));
+    let mut target_to_client: PumpFuture =
+        Box::pin(pump(Arc::clone(&session), target_read, client_write));
 
     // Wait for both pumps. When one ends cleanly (half-close) the other
     // keeps running while it stays active; a drain window of silence ends
@@ -474,10 +495,10 @@ async fn pipe(session: Arc<Session>, client: TcpStream, endpoint: TcpStream, ear
         let mark = session.last_activity();
         tokio::select! {
             outcome = &mut client_to_target, if done[0].is_none() => {
-                done[0] = Some(outcome.unwrap_or(false));
+                done[0] = Some(outcome);
             }
             outcome = &mut target_to_client, if done[1].is_none() => {
-                done[1] = Some(outcome.unwrap_or(false));
+                done[1] = Some(outcome);
             }
             () = async {
                 if half_closed {
@@ -499,10 +520,8 @@ async fn pipe(session: Arc<Session>, client: TcpStream, endpoint: TcpStream, ear
             break;
         }
     }
-    // Ending the session cancels whichever pump is still running.
-    client_to_target.abort();
-    target_to_client.abort();
-    let _ = tokio::try_join!(client_to_target, target_to_client);
+    // Returning (or being cancelled) drops whichever pump is still running,
+    // ending it together with the sockets it holds.
 }
 
 /// One pump direction: `true` for a clean EOF, `false` when the session must
@@ -581,6 +600,9 @@ impl Drop for SessionKeeper {
     fn drop(&mut self) {
         self.metrics.session_close();
         if let Some(session) = self.session.take() {
+            // Close the session first: a claim operation still queued on the
+            // `op` lock must not re-acquire after the release below.
+            session.closed.store(true, Ordering::SeqCst);
             self.table.remove(&session);
             session.release_claim();
         }
@@ -1483,6 +1505,22 @@ mod tests {
         assert_eq!(gate.releases(), 1);
         assert_eq!(gate.acquires(), 1);
         assert!(gauge_zero(&addr.to_string()));
+        // The cancelled session must not leave detached pumps behind: the
+        // client sees the connection end (EOF or reset), and bytes it sends
+        // afterwards can never re-acquire a claim (acquires stays 1).
+        let mut rest = Vec::new();
+        match tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut rest)).await {
+            Ok(_result) => {} // EOF or reset: the session sockets are gone.
+            Err(_) => panic!("the cancelled session must close the client connection"),
+        }
+        let _ = client.write_all(b"more bytes after the drain").await;
+        let _ = client.flush().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            gate.acquires(),
+            1,
+            "no pump may outlive the cancelled session and re-acquire"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
