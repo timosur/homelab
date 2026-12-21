@@ -191,6 +191,9 @@ pub(crate) mod testutil {
         /// The next N acquires park forever (only the injected gate timeout
         /// can end them).
         hang_acquires: StdMutex<usize>,
+        /// How many acquires consumed a queued hang (the test waits for this
+        /// to know a hang is in effect before steering the next acquire).
+        hung_acquires: AtomicUsize,
         /// Queued reasons for the next acquire calls to deny.
         deny_acquire: StdMutex<Vec<String>>,
         /// Recorded `(node, live)` pairs of every reconcile call.
@@ -229,6 +232,11 @@ pub(crate) mod testutil {
             *self.state.hang_acquires.lock().unwrap() = count;
         }
 
+        /// How many acquires consumed a queued hang and parked.
+        pub fn hung_acquires(&self) -> usize {
+            self.state.hung_acquires.load(Ordering::SeqCst)
+        }
+
         pub fn acquires(&self) -> usize {
             self.state.acquires.load(Ordering::SeqCst)
         }
@@ -265,6 +273,9 @@ pub(crate) mod testutil {
                     }
                 };
                 if hung {
+                    // Counted after the consumption: observing this means
+                    // the queued hang is definitely in effect.
+                    state.hung_acquires.fetch_add(1, Ordering::SeqCst);
                     std::future::pending::<()>().await;
                     unreachable!("the injected gate timeout ends a hung acquire");
                 }

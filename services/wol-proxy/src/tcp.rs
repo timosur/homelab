@@ -270,9 +270,13 @@ impl Session {
     }
 
     /// Release the claim of a session idle past the threshold; the session
-    /// stays connected. Returns whether a claim was released.
+    /// stays connected. The `op` lock is taken with `try_lock`: a session
+    /// busy in a gate call is skipped, so one hung session never stalls the
+    /// watcher for the others. Returns whether a claim was released.
     async fn release_if_idle(&self) -> bool {
-        let _op = self.op.lock().await;
+        let Ok(_op) = self.op.try_lock() else {
+            return false;
+        };
         if !self.held() || self.age() < self.shared.timing().idle_timeout {
             return false;
         }
@@ -1386,6 +1390,52 @@ mod tests {
                 .any(|(node, live)| node == "desktop" && *live == 0)
         })
         .await;
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_hung_acquire_does_not_stall_the_idle_release_of_another_session() {
+        // Session A re-acquires through a gate that hangs: its `op` lock is
+        // busy for the whole gate timeout. The watcher takes the `op` lock
+        // with `try_lock` and skips A, so session B — idle past the timeout —
+        // is still released on schedule. A watcher that waited for the lock
+        // would serialize behind A and delay B's release by the full gate
+        // timeout.
+        let target = Target::new(echo).await;
+        let gate = Arc::new(FakeGate::new());
+        let (addr, _shared, handle) = start_with(
+            trigger_config(target.address()),
+            slow_ready_node(Duration::ZERO),
+            gate.clone(),
+            Timing {
+                gate_timeout: Duration::from_secs(2),
+                ..timing()
+            },
+        )
+        .await;
+
+        let mut client_a = TcpStream::connect(addr).await.expect("connect A");
+        let mut client_b = TcpStream::connect(addr).await.expect("connect B");
+        // Both sessions acquire and then idle-release (the watcher's first
+        // pass); neither holds a claim any more.
+        wait_until(|| gate.releases() >= 2).await;
+        // The next acquire hangs: only the gate timeout ends it. A's byte
+        // is the only pending acquire, so A consumes the hang and parks —
+        // the test waits for that before steering B.
+        gate.hang_acquires(1);
+        client_a.write_all(b"a").await.expect("write a");
+        client_a.flush().await.expect("flush a");
+        wait_until(|| gate.hung_acquires() == 1).await;
+        // B re-acquires through the same gate (the hang is consumed) and
+        // its byte is echoed.
+        client_b.write_all(b"b").await.expect("write b");
+        client_b.flush().await.expect("flush b");
+        let mut out = [0u8; 1];
+        client_b.read_exact(&mut out).await.expect("echo b");
+        // B goes idle again: its release must land while A is still hung.
+        tokio::time::timeout(Duration::from_secs(1), wait_until(|| gate.releases() >= 3))
+            .await
+            .expect("B's idle release must not wait for A's hung acquire");
         handle.abort();
     }
 
