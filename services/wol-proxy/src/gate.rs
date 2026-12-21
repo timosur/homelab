@@ -213,8 +213,13 @@ impl ReleaseQueue {
         tokio::spawn(async move {
             let semaphore = Arc::new(tokio::sync::Semaphore::new(RELEASE_CONCURRENCY));
             while let Some(claim) = rx.recv().await {
-                // The permit is acquired inside the worker task: the intake
-                // never blocks on a worker, so the queue keeps receiving.
+                // The permit is acquired here, in the intake loop: it bounds
+                // the number of concurrent workers to [`RELEASE_CONCURRENCY`],
+                // and each worker task only holds it (dropped when its release
+                // settles). When every permit is busy the intake waits for one,
+                // pausing the receive — but producers never block (the channel
+                // is unbounded), so claims accumulate and are served as permits
+                // free up.
                 let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
                     break;
                 };

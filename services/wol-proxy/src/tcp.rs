@@ -420,6 +420,20 @@ impl Session {
         .await;
         match result {
             Ok(Ok(())) => pending.disarm(),
+            // A `Denied` verdict is a policy decision: retrying would not
+            // change the outcome, so the claim is dropped here instead of
+            // being re-queued — the gate's next reconcile heals its durable
+            // state. (The retry queue treats a `Denied` the same way.)
+            Ok(Err(GateError::Denied(err))) => {
+                tracing::warn!(
+                    node = %self.shared.node.name(),
+                    peer = %self.peer,
+                    claim = %pending.claim().id(),
+                    error = %err,
+                    "the gate denied the claim release; dropping the claim (the reconcile heals the state)"
+                );
+                pending.disarm();
+            }
             // The normal-close and idle-release paths await the release; a
             // failure (or a timeout) falls back to the retry queue — the
             // guard's `Drop` queues the claim and counts the retry, so the
@@ -669,8 +683,9 @@ impl<'a> PendingRelease<'a> {
             .expect("the guard holds the claim until it is disarmed")
     }
 
-    /// The release succeeded: the guard will no longer queue the claim, and
-    /// the in-flight count drops (the gate holds nothing for it any more).
+    /// The claim is resolved without the retry queue — the release succeeded,
+    /// or the gate denied it (a policy decision the reconcile heals): the
+    /// guard will no longer queue the claim, and the in-flight count drops.
     fn disarm(&mut self) {
         self.claim = None;
         self.shared.releasing.fetch_sub(1, Ordering::SeqCst);
@@ -2859,6 +2874,44 @@ mod tests {
             "the claim must be released exactly once"
         );
         assert_eq!(gate.release_attempts(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_denied_release_is_dropped_and_not_re_queued() {
+        // A `Denied` verdict is a policy decision: the release is dropped,
+        // not handed to the retry queue (a retry would not change the
+        // outcome — the next reconcile heals the gate's durable state). The
+        // retry worker would attempt the queued claim again within its
+        // initial backoff, so a single attempt after a generous wait proves
+        // the claim was dropped instead of re-queued.
+        let gate = FakeGate::new();
+        gate.deny_releases(1);
+        let shared = Shared::new(
+            trigger_config("192.0.2.1:22".to_string()),
+            slow_ready_node(Duration::ZERO),
+            Arc::new(InMemoryActivity::new()),
+            Arc::new(gate.clone()),
+        );
+        *shared.timing.lock().unwrap() = timing();
+        let session = Arc::new(Session::new(shared.clone(), "127.0.0.1:1".to_string()));
+        session.ensure_claim().await.expect("acquire");
+        session.release_claim().await;
+        // The single attempt is the denial itself: no retry follows.
+        assert_eq!(gate.release_attempts(), 1);
+        // Give a re-queued claim ample time to be retried (the retry worker's
+        // initial backoff is 50 ms); the attempt count must stay at one.
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if gate.release_attempts() > 1 {
+                break;
+            }
+        }
+        assert_eq!(
+            gate.release_attempts(),
+            1,
+            "a denied release must be dropped, not re-queued"
+        );
+        assert_eq!(shared.release.pending(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
