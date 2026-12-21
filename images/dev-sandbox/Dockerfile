@@ -100,9 +100,14 @@ RUN apt-get update \
         'HostKey /etc/ssh/host-keys/ssh_host_ed25519_key' \
         'UsePAM no' \
         'X11Forwarding no' \
+        'StreamLocalBindUnlink yes' \
         > /etc/ssh/sshd_config.d/dev-sandbox.conf \
     && chmod 0644 /etc/ssh/sshd_config.d/dev-sandbox.conf
 
+# StreamLocalBindUnlink lets a client's forwarded gpg-agent socket
+# (RemoteForward to ~/.gnupg/S.gpg-agent) replace the stale one a dropped
+# session leaves behind; commits are signed through the forwarded agent.
+#
 # useradd leaves the dev password locked ("!"); with UsePAM no, sshd rejects a
 # locked account even for key auth, so it is set to "*" (no password login, but
 # not locked). Keys are read through AuthorizedKeysCommand because the kubelet

@@ -38,3 +38,11 @@ socket exists, so `podman`, testcontainers, and `kind` work as `dev`.
 
 Delegating cgroups moves every process out of the container's root cgroup, which
 makes `kubectl exec` fail with `EUCLEAN`; use SSH.
+
+## Commit signing (gpg-agent forwarding)
+
+sshd sets `StreamLocalBindUnlink yes`, so a client can forward its gpg-agent
+with `RemoteForward /home/dev/.gnupg/S.gpg-agent <local agent-extra-socket>`
+and replace a stale socket from an earlier session. The secret key stays on the
+client; the personal dotfiles set `no-autostart` and import the public key in
+the sandbox.

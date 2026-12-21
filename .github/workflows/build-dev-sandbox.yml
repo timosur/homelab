@@ -67,6 +67,7 @@ jobs:
             grep -q "^PermitRootLogin no" /etc/ssh/sshd_config.d/dev-sandbox.conf
             grep -q "^AuthorizedKeysCommand /usr/bin/cat /etc/ssh/authorized_keys/authorized_keys" /etc/ssh/sshd_config.d/dev-sandbox.conf
             grep -q "^AllowUsers dev$" /etc/ssh/sshd_config.d/dev-sandbox.conf
+            grep -q "^StreamLocalBindUnlink yes$" /etc/ssh/sshd_config.d/dev-sandbox.conf
             # A locked account ("!") is rejected by sshd even for key auth.
             test "$(getent shadow dev | cut -d: -f2)" = "*"
             test ! -e /home/dev/.ssh
