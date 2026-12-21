@@ -53,7 +53,7 @@ spec:
           effect: NoExecute
       containers:
         - name: sshd
-          image: ghcr.io/timosur/homelab/dev-sandbox:sha-d29531ccb6acee35b02dcb703182eba49c022b12@sha256:602b51ec38f18c2e9bd4373b5df0d0e53c980ff96fd68877697b8e619e097c8c
+          image: ghcr.io/timosur/homelab/dev-sandbox:sha-998b845398a0890a84014c80b762c834f368705e@sha256:ed08e7e3abfad3923b167a3f8c92a2bcf4c18b9efbb556d10ddd2435a628ef1a
           # Podman and kind inside the sandbox (entrypoint). Privileged reaches the
           # Kata VM only: containerd runs kata with privileged_without_host_devices.
           securityContext:
