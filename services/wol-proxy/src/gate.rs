@@ -10,10 +10,10 @@
 //! Releasing is async and fallible, so:
 //! - the normal-close and idle-release paths *await* [`SessionGate::release`]
 //!   (bounded by the gate timeout);
-//! - a failing release — or a session task cancelled before it can await —
-//!   falls back to [`ReleaseQueue`]: a gate-owned mpsc channel whose worker
-//!   retries the release with backoff until it succeeds, so cancellation
-//!   never loses a release.
+//! - a failing release — or a release whose awaiting task was cancelled
+//!   (mid-release included) — falls back to [`ReleaseQueue`]: a
+//!   gate-owned mpsc channel whose worker retries the release with backoff
+//!   until it succeeds, so cancellation never loses a release.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -194,6 +194,13 @@ pub(crate) mod testutil {
         /// How many acquires consumed a queued hang (the test waits for this
         /// to know a hang is in effect before steering the next acquire).
         hung_acquires: AtomicUsize,
+        /// The next N release attempts park forever (only an abort of the
+        /// awaiting task, or the injected gate timeout, can end them).
+        hang_releases: StdMutex<usize>,
+        /// How many release attempts consumed a queued hang and parked (the
+        /// test waits for this to know the release is in flight before
+        /// aborting the awaiting task).
+        hung_releases: AtomicUsize,
         /// Queued reasons for the next acquire calls to deny.
         deny_acquire: StdMutex<Vec<String>>,
         /// Recorded `(node, live)` pairs of every reconcile call.
@@ -235,6 +242,18 @@ pub(crate) mod testutil {
         /// How many acquires consumed a queued hang and parked.
         pub fn hung_acquires(&self) -> usize {
             self.state.hung_acquires.load(Ordering::SeqCst)
+        }
+
+        /// Make the next `count` release attempts hang forever (only an
+        /// abort of the awaiting task, or the injected gate timeout, ends
+        /// them).
+        pub fn hang_releases(&self, count: usize) {
+            *self.state.hang_releases.lock().unwrap() = count;
+        }
+
+        /// How many release attempts consumed a queued hang and parked.
+        pub fn hung_releases(&self) -> usize {
+            self.state.hung_releases.load(Ordering::SeqCst)
         }
 
         pub fn acquires(&self) -> usize {
@@ -301,6 +320,24 @@ pub(crate) mod testutil {
             let state = Arc::clone(&self.state);
             Box::pin(async move {
                 state.release_attempts.fetch_add(1, Ordering::SeqCst);
+                // Consume a queued hang: the future parks until an abort of
+                // the awaiting task (or the injected gate timeout) ends it.
+                let hung = {
+                    let mut pending = state.hang_releases.lock().unwrap();
+                    if *pending > 0 {
+                        *pending -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if hung {
+                    // Counted after the consumption: observing this means
+                    // the queued hang is definitely in effect.
+                    state.hung_releases.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending::<()>().await;
+                    unreachable!("an abort of the awaiting task ends a hung release");
+                }
                 // Consume a queued failure when one is pending; after the
                 // queued failures the releases succeed (the retry tests).
                 let failed = {

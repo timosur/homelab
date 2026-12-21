@@ -329,9 +329,11 @@ impl Session {
     }
 
     /// Take the claim and release it at the gate (bounded by the gate
-    /// timeout), accounting the finished activity. A failed or timed-out
-    /// release is handed to the retry queue, so the awaited paths never lose
-    /// the claim.
+    /// timeout), accounting the finished activity. A failed, timed-out or
+    /// cancelled release is handed to the retry queue, so no path loses the
+    /// claim: the [`PendingRelease`] guard owns it until the release result
+    /// is seen and queues it on every path that is not a success, task
+    /// cancellation included.
     async fn release_claim(&self) {
         let Some(claim) = self.take_claim() else {
             return;
@@ -342,28 +344,28 @@ impl Session {
             claim = %claim.id(),
             "releasing the session claim"
         );
+        let mut pending = PendingRelease::new(claim, &self.shared);
         let gate_timeout = self.shared.timing().gate_timeout;
         match with_gate_timeout(
             gate_timeout,
-            self.shared.gate.release(claim.clone()),
+            self.shared.gate.release(pending.claim().clone()),
             "release",
         )
         .await
         {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => pending.disarm(),
             // The normal-close and idle-release paths await the release; a
-            // failure falls back to the retry queue (the drop path of a
-            // cancelled session goes there directly).
+            // failure (or a timeout) falls back to the retry queue — the
+            // guard's `Drop` queues the claim and counts the retry, so the
+            // cancelled path is covered by the same mechanism.
             Ok(Err(err)) | Err(err) => {
-                self.shared.metrics.release_retry();
                 tracing::warn!(
                     node = %self.shared.node.name(),
                     peer = %self.peer,
-                    claim = %claim.id(),
+                    claim = %pending.claim().id(),
                     error = %err,
                     "the claim release failed; the retry queue takes over"
                 );
-                self.shared.release.queue(claim);
             }
         }
     }
@@ -519,6 +521,53 @@ async fn with_gate_timeout<T>(
 /// Aborts the wrapped task when the guard drops: a background task must
 /// never outlive the session that spawned it.
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+/// A claim taken out of a session whose release is being awaited: when the
+/// awaiting task is cancelled mid-release (drain, hard stop), the guard
+/// hands the claim to the retry queue instead of losing it. Disarm once the
+/// release succeeded — with no await point between the release result and
+/// the disarm, so cancellation cannot slip in.
+struct PendingRelease<'a> {
+    claim: Option<SessionClaim>,
+    shared: &'a Shared,
+}
+
+impl<'a> PendingRelease<'a> {
+    fn new(claim: SessionClaim, shared: &'a Shared) -> Self {
+        PendingRelease {
+            claim: Some(claim),
+            shared,
+        }
+    }
+
+    /// The claim the guard holds: cloned into the release future, logged on
+    /// the failure paths, queued by `Drop` on every path that is not a
+    /// success.
+    fn claim(&self) -> &SessionClaim {
+        self.claim
+            .as_ref()
+            .expect("the guard holds the claim until it is disarmed")
+    }
+
+    /// The release succeeded: the guard will no longer queue the claim.
+    fn disarm(&mut self) {
+        self.claim = None;
+    }
+}
+
+impl Drop for PendingRelease<'_> {
+    fn drop(&mut self) {
+        if let Some(claim) = self.claim.take() {
+            self.shared.metrics.release_retry();
+            tracing::warn!(
+                node = %self.shared.node.name(),
+                claim = %claim.id(),
+                "the claim release did not complete; the retry queue takes over"
+            );
+            self.shared.release.queue(claim);
+        }
+    }
+}
 
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
@@ -2250,6 +2299,42 @@ mod tests {
         wait_until(|| gate.releases() >= 1).await;
         assert_eq!(gate.acquires(), 1);
         wait_until(|| gauge_zero(&listen)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cancelled_release_is_not_lost_the_retry_queue_completes_it() {
+        // The release hangs at the gate while the task awaiting it is
+        // cancelled (hard stop): the pending guard must hand the claim to
+        // the retry queue instead of losing it, and the queue must release
+        // it exactly once.
+        let gate = FakeGate::new();
+        gate.hang_releases(1);
+        let shared = Shared::new(
+            trigger_config("192.0.2.1:22".to_string()),
+            slow_ready_node(Duration::ZERO),
+            Arc::new(InMemoryActivity::new()),
+            Arc::new(gate.clone()),
+        );
+        *shared.timing.lock().unwrap() = timing();
+        let session = Arc::new(Session::new(shared, "127.0.0.1:1".to_string()));
+        session.ensure_claim().await.expect("acquire");
+        let releasing = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.release_claim().await })
+        };
+        // The release is in flight at the hung gate; now cancel the waiter.
+        wait_until(|| gate.hung_releases() == 1).await;
+        releasing.abort();
+        let _ = releasing.await;
+        // The guard queued the claim: the retry worker releases it once
+        // (the hung attempt is the first, the successful retry the second).
+        wait_until(|| gate.releases() >= 1).await;
+        assert_eq!(
+            gate.releases(),
+            1,
+            "the claim must be released exactly once"
+        );
+        assert_eq!(gate.release_attempts(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
