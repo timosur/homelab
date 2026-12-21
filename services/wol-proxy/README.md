@@ -117,6 +117,18 @@ Rejected connections (gate denial, gate unavailability, the session limit or
 wake timeout) get `rejectBanner` (or a default message) and a close; the
 default message for an unavailable gate hints at a retry.
 
+Every gate call of one listener (acquire, release, reconcile and the retry
+queue's workers) is serialised behind a single mutex, so the gate sees one
+call at a time and a reconcile can never race a session's claim
+bookkeeping. This is a deliberate throughput limit: a slow gate call delays
+the calls queued behind it. Every caller therefore bounds its whole
+lock+call by an overall budget of two `gateTimeoutSeconds` and treats an
+elapsed budget as gate unavailability (the client is told to try again)
+rather than stalling indefinitely; the retry-queue workers yield to foreground
+sessions (`try_lock` first, back off when the mutex is busy). A gate that is
+routinely slower than the budget turns into widespread "try again" verdicts,
+so keep gate calls fast.
+
 ```yaml
 triggers:
   - tcp:

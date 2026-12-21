@@ -87,6 +87,16 @@ impl std::error::Error for GateError {}
 /// The claim protocol one trigger session must pass. All calls are async and
 /// fallible: the stage-4 Kubernetes interlock updates a ConfigMap counter
 /// with optimistic compare-and-set and can conflict or be unreachable.
+///
+/// The caller serialises every gate call of one listener behind a single
+/// mutex (the gate sees one call at a time), held only around the individual
+/// call and never across a backoff sleep. That serialisation is a deliberate
+/// throughput limit: a slow gate call delays the calls queued behind it, so
+/// every caller bounds its whole lock+call by an overall budget (two gate
+/// timeouts) and treats an elapsed budget as `Unavailable` rather than
+/// stalling indefinitely. Implementations should keep calls fast; a gate that
+/// is routinely slower than the budget turns into widespread `Unavailable`
+/// verdicts.
 pub trait SessionGate: Send + Sync + 'static {
     /// Claim a session for `node`. [`GateError::Denied`] rejects the
     /// connection (banner + close); [`GateError::Unavailable`] tells the
@@ -186,7 +196,9 @@ impl ReleaseQueue {
     /// injectable timing knobs apply to the workers like to every other
     /// gate path). `gate_mutex` serialises the gate calls of the whole
     /// listener (one at a time): each release attempt holds it only around
-    /// the call, never across a backoff sleep.
+    /// the call, never across a backoff sleep. A worker `try_lock`s first and
+    /// backs off when the mutex is busy, so foreground sessions (which go
+    /// first) are not starved by the retry queue.
     pub fn spawn(
         gate: Arc<dyn SessionGate>,
         gate_timeout: impl Fn() -> Duration + Send + Sync + 'static,
@@ -339,10 +351,11 @@ impl QueueState {
 /// Retry one claim's release until it succeeds, the gate denies it (the
 /// claim is dropped; the periodic reconcile heals the durable state) or the
 /// retry deadline passes (logged and dropped). Every attempt is bounded by
-/// the gate timeout and serialised against the listener's other gate calls
-/// by `gate_mutex` — held only around the call, never across a backoff
-/// sleep. Failures and timeouts are counted by
-/// [`TcpMetricsHandle::release_retry`].
+/// the gate timeout and serialised against the listener's other gate calls by
+/// `gate_mutex` — the worker `try_lock`s first and backs off when the mutex
+/// is busy, so foreground sessions go first; the mutex is held only around
+/// the call, never across a backoff sleep. Failures and timeouts are counted
+/// by [`TcpMetricsHandle::release_retry`].
 async fn release_with_retry(
     gate: Arc<dyn SessionGate>,
     gate_timeout: Arc<dyn Fn() -> Duration + Send + Sync>,
@@ -353,15 +366,34 @@ async fn release_with_retry(
     let deadline = tokio::time::Instant::now() + RELEASE_RETRY_DEADLINE;
     let mut backoff = RELEASE_RETRY_INITIAL;
     loop {
-        // The mutex wait is unbounded (another session's gate call must not
-        // eat this attempt's budget); the gate timeout starts fresh once the
-        // mutex is held.
+        // The worker `try_lock`s first: a foreground gate call (a session's
+        // acquire or release, the reconcile) has priority, so the retry queue
+        // never starves it. When the mutex is busy the attempt backs off and
+        // retries — it does not queue behind the foreground caller. Once the
+        // mutex is held the gate timeout starts fresh; the mutex is held only
+        // around the call, never across the backoff sleep.
+        let Ok(_gate) = gate_mutex.try_lock() else {
+            // Not a release failure or timeout: the metric counts those. The
+            // worker just yields to the foreground caller and retries.
+            tracing::debug!(
+                claim = %claim.id(),
+                "the gate mutex is busy with a foreground call; the queued release backs off"
+            );
+            if tokio::time::Instant::now() >= deadline {
+                tracing::error!(
+                    claim = %claim.id(),
+                    retry_seconds = RELEASE_RETRY_DEADLINE.as_secs(),
+                    "the queued claim release outlived the retry deadline; dropping the claim (the reconcile heals the state)"
+                );
+                return;
+            }
+            tokio::time::sleep(jittered_backoff(backoff)).await;
+            backoff = (backoff * 2).min(RELEASE_RETRY_MAX);
+            continue;
+        };
         let timeout = gate_timeout();
-        let result = async {
-            let _gate = gate_mutex.lock().await;
-            tokio::time::timeout(timeout, gate.release(claim.clone())).await
-        }
-        .await;
+        let result = tokio::time::timeout(timeout, gate.release(claim.clone())).await;
+        drop(_gate);
         match result {
             Ok(Ok(())) => {
                 tracing::debug!(claim = %claim.id(), "the queued claim release succeeded");

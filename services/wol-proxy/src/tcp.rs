@@ -68,7 +68,9 @@ pub struct Timing {
     /// before the session ends.
     pub flush_timeout: std::time::Duration,
     /// How long one gate call (acquire, release, reconcile) may take before
-    /// it counts as `Unavailable`.
+    /// it counts as `Unavailable`. The whole lock+call of every gate path is
+    /// bounded by twice this (the overall budget also covers the wait for the
+    /// gate mutex), so a stuck gate never stalls a caller indefinitely.
     pub gate_timeout: std::time::Duration,
     /// How often the idle watcher reconciles the gate's durable state.
     pub reconcile_interval: std::time::Duration,
@@ -141,7 +143,11 @@ struct Shared {
     /// reconcile can never race a session's claim bookkeeping. Held only
     /// around the individual gate call — never across a backoff sleep — and
     /// always innermost (a session's `op` lock is taken first), so the lock
-    /// order is fixed and deadlock-free.
+    /// order is fixed and deadlock-free. The serialisation is a deliberate
+    /// throughput limit: every caller bounds its whole lock+call by an
+    /// overall budget (two gate timeouts) and treats an elapsed budget as
+    /// `Unavailable`, so one stuck gate call cannot stall the listener
+    /// indefinitely.
     gate_mutex: Arc<tokio::sync::Mutex<()>>,
     /// Claims taken out of their session whose release is in flight: taken
     /// before the gate call (so the gap between the take and the call counts
@@ -324,28 +330,25 @@ impl Session {
             return Ok(());
         }
         let gate_timeout = self.shared.timing().gate_timeout;
-        // The outer `Result` carries the gate timeout (`Unavailable`), the
-        // inner one the gate's own verdict. The gate mutex is taken before
-        // the timeout starts and held only around the call: waiting for the
-        // mutex (another session's gate call is in flight) does not eat into
-        // this call's budget.
-        let result = async {
-            let _gate = self.shared.gate_mutex.lock().await;
-            let result = with_gate_timeout(
-                gate_timeout,
-                self.shared.gate.acquire(self.shared.node.name()),
-                "acquire",
-            )
-            .await;
-            // The claim enters the session before the gate mutex drops: a
-            // reconcile that takes the mutex next counts this session as a
-            // holder, so a claim granted while a reconcile waits can never
-            // slip under its count.
-            if let Ok(Ok(claim)) = &result {
-                *self.claim.lock().unwrap_or_else(|err| err.into_inner()) = Some(claim.clone());
-            }
-            result
-        }
+        // The whole lock+call runs under the overall budget of `gate_call`
+        // (the gate timeout bounds the call, the overall budget the mutex
+        // wait too): a stuck gate mutex ends the wait with `Unavailable`
+        // instead of stalling this session forever. The claim enters the
+        // session before the gate mutex drops — a reconcile that takes the
+        // mutex next counts this session as a holder, so a claim granted
+        // while a reconcile waits can never slip under its count.
+        let result = gate_call(
+            gate_timeout,
+            &self.shared.gate_mutex,
+            async {
+                let result = self.shared.gate.acquire(self.shared.node.name()).await;
+                if let Ok(claim) = &result {
+                    *self.claim.lock().unwrap_or_else(|err| err.into_inner()) = Some(claim.clone());
+                }
+                result
+            },
+            "acquire",
+        )
         .await;
         match result {
             Ok(Ok(_)) => {
@@ -404,17 +407,16 @@ impl Session {
         );
         let mut pending = PendingRelease::new(claim, &self.shared);
         let gate_timeout = self.shared.timing().gate_timeout;
-        // The gate mutex wraps the timed call (as in `ensure_claim`): the
-        // mutex wait does not consume the release's budget.
-        let result = async {
-            let _gate = self.shared.gate_mutex.lock().await;
-            with_gate_timeout(
-                gate_timeout,
-                self.shared.gate.release(pending.claim().clone()),
-                "release",
-            )
-            .await
-        }
+        // The whole lock+call runs under the overall budget of `gate_call`:
+        // a stuck gate mutex ends the wait with `Unavailable` (the guard
+        // queues the claim for the retry queue) instead of stalling this
+        // release forever.
+        let result = gate_call(
+            gate_timeout,
+            &self.shared.gate_mutex,
+            self.shared.gate.release(pending.claim().clone()),
+            "release",
+        )
         .await;
         match result {
             Ok(Ok(())) => pending.disarm(),
@@ -567,17 +569,38 @@ fn wake_timeout_reject(config: &TcpTriggerConfig, node_name: &str) -> ServeErr {
     ))
 }
 
-/// Run one gate call under the gate timeout; an elapsed timeout counts as
-/// `Unavailable` (the client is told to try again).
-async fn with_gate_timeout<T>(
+/// Run a gate call bounded by the gate timeout *and* by an overall budget
+/// (`2 × gate_timeout`) that also covers the wait for the gate mutex. Every
+/// gate call of a listener is serialised behind the mutex, so one stuck
+/// caller would otherwise stall every other caller indefinitely; the overall
+/// budget ends the wait with `Unavailable` (the client is told to try again)
+/// instead. The mutex itself is held only around the call, never across the
+/// timeout — a timed-out caller releases it for the next one.
+async fn gate_call<T, F>(
     gate_timeout: std::time::Duration,
-    call: futures_util::future::BoxFuture<'static, T>,
+    gate_mutex: &tokio::sync::Mutex<()>,
+    call: F,
     what: &str,
-) -> Result<T, GateError> {
-    match tokio::time::timeout(gate_timeout, call).await {
-        Ok(result) => Ok(result),
+) -> Result<T, GateError>
+where
+    F: std::future::Future<Output = T> + Send,
+    T: Send,
+{
+    let overall = gate_timeout * 2;
+    match tokio::time::timeout(overall, async {
+        let _gate = gate_mutex.lock().await;
+        match tokio::time::timeout(gate_timeout, call).await {
+            Ok(result) => Ok(result),
+            Err(_) => Err(GateError::Unavailable(format!(
+                "the gate {what} call timed out"
+            ))),
+        }
+    })
+    .await
+    {
+        Ok(result) => result,
         Err(_) => Err(GateError::Unavailable(format!(
-            "the gate {what} call timed out"
+            "the gate {what} call did not complete; the gate is busy"
         ))),
     }
 }
@@ -1251,29 +1274,32 @@ async fn idle_watcher(shared: Shared) {
 /// completes. A failed reconcile is logged; the next one (or the shutdown
 /// one) retries.
 async fn reconcile_gate(shared: &Shared) {
-    let result = async {
-        let _gate = shared.gate_mutex.lock().await;
-        // The live count is computed under the gate mutex: every claim
-        // transition happens with the mutex held or is counted (the acquire
-        // stores the claim under the mutex, a release counts as releasing
-        // until it is confirmed or queued), so the count a reconcile reports
-        // is the one the gate's next call observes — a claim can never slip
-        // between the count and the mutex.
-        let live = shared
-            .table
-            .snapshot()
-            .iter()
-            .filter(|session| session.held())
-            .count()
-            + shared.releasing.load(Ordering::SeqCst)
-            + shared.release.pending();
-        with_gate_timeout(
-            shared.timing().gate_timeout,
-            shared.gate.reconcile(shared.node.name(), live),
-            "reconcile",
-        )
-        .await
-    }
+    let gate_timeout = shared.timing().gate_timeout;
+    // The whole lock+call runs under the overall budget of `gate_call`: a
+    // stuck gate mutex ends the wait with `Unavailable` (logged, retried by
+    // the next reconcile) instead of stalling the watcher forever.
+    let result = gate_call(
+        gate_timeout,
+        &shared.gate_mutex,
+        async {
+            // The live count is computed under the gate mutex: every claim
+            // transition happens with the mutex held or is counted (the
+            // acquire stores the claim under the mutex, a release counts as
+            // releasing until it is confirmed or queued), so the count a
+            // reconcile reports is the one the gate's next call observes — a
+            // claim can never slip between the count and the mutex.
+            let live = shared
+                .table
+                .snapshot()
+                .iter()
+                .filter(|session| session.held())
+                .count()
+                + shared.releasing.load(Ordering::SeqCst)
+                + shared.release.pending();
+            shared.gate.reconcile(shared.node.name(), live).await
+        },
+        "reconcile",
+    )
     .await;
     match result {
         Ok(Ok(())) => {}
@@ -2041,6 +2067,51 @@ mod tests {
             banner,
             "the gate acquire call timed out; please try again\r\n"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stuck_gate_mutex_does_not_stall_a_new_client_forever() {
+        // Every gate call of a listener is serialised behind `gate_mutex`, so
+        // one stuck call (or a backlog of queued ones) keeps the mutex busy.
+        // Without an overall budget a new client's wait for the mutex would
+        // stall for the whole hold. With the overall budget (two gate
+        // timeouts) the new client's wait ends with the `Unavailable` banner
+        // (a retry hint) instead — the listener answers new clients with a
+        // clear verdict while the gate is stuck, rather than hanging them.
+        //
+        // The test holds the mutex itself: the listener's own callers release
+        // it at the gate timeout, so only an outside hold can outlast the
+        // overall budget and stand in for a stuck gate call.
+        let (addr, shared, handle) = start_with(
+            trigger_config(format!("127.0.0.1:{}", reserved_port())),
+            slow_ready_node(Duration::ZERO),
+            Arc::new(FakeGate::new()),
+            Timing {
+                gate_timeout: Duration::from_millis(150),
+                ..timing()
+            },
+        )
+        .await;
+
+        // A stuck gate call (simulated): the mutex stays held well past the
+        // new client's overall budget of 2 × 150 ms.
+        let held = shared.gate_mutex.lock().await;
+
+        // A new client connects while the mutex is stuck. Its acquire waits
+        // for the mutex; the overall budget ends the wait and it gets the
+        // `Unavailable` banner. `read_all` has a 10 s budget, so a stall
+        // would fail the test rather than hang it.
+        let banner = String::from_utf8(
+            read_all(&mut TcpStream::connect(addr).await.expect("connect")).await,
+        )
+        .expect("utf8");
+        assert_eq!(
+            banner,
+            "the gate acquire call did not complete; the gate is busy; please try again\r\n"
+        );
+
+        drop(held);
+        handle.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
