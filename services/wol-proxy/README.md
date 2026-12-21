@@ -113,9 +113,9 @@ the intended use is SSH). Every accepted connection:
    next byte re-acquires the claim before it is forwarded, and the connection
    closes when that fails.
 
-Rejected connections (gate denial, gate unavailability or wake timeout) get
-`rejectBanner` (or a default message) and a close; the default message for an
-unavailable gate hints at a retry.
+Rejected connections (gate denial, gate unavailability, the session limit or
+wake timeout) get `rejectBanner` (or a default message) and a close; the
+default message for an unavailable gate hints at a retry.
 
 ```yaml
 triggers:
@@ -126,7 +126,8 @@ triggers:
       probeTimeoutSeconds: 2    # timeout of one probe attempt (default 2)
       wakeTimeoutSeconds: 300   # wait budget before rejection (default 300)
       idleTimeoutMinutes: 30    # claim release after byte silence (default 30)
-      maxBufferBytes: 65536     # client bytes buffered while waking (default 65536)
+      maxBufferBytes: 65536     # client bytes buffered while waking (default 65536, at most 1 MiB)
+      maxSessions: 256          # live sessions of the listener (default 256)
       flushTimeoutSeconds: 10   # budget for the early-byte flush (default 10)
       gateTimeoutSeconds: 10    # timeout of one gate call (default 10)
       reconcileIntervalSeconds: 60  # gate reconcile interval (default 60)

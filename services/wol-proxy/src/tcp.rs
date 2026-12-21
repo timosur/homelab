@@ -121,6 +121,10 @@ struct Shared {
     node: Node,
     activity: Arc<InMemoryActivity>,
     gate: Arc<dyn SessionGate>,
+    /// The live-session budget of this listener: one permit per session,
+    /// released by the session's keeper. A connection over the budget is
+    /// rejected instead of waiting.
+    slots: Arc<tokio::sync::Semaphore>,
     /// Last-resort release path for cancelled sessions and failed releases.
     release: ReleaseQueue,
     /// Injectable timing knobs (tests); the lock is never held across an
@@ -140,11 +144,13 @@ impl Shared {
         let metrics = TcpMetricsHandle::new(&config.listen);
         let timing = Timing::from_config(&config);
         let release = ReleaseQueue::spawn(Arc::clone(&gate), timing.gate_timeout, metrics.clone());
+        let slots = Arc::new(tokio::sync::Semaphore::new(config.max_sessions));
         Shared {
             config,
             node,
             activity,
             gate,
+            slots,
             release,
             timing: Arc::new(StdMutex::new(timing)),
             table: Arc::new(SessionTable::default()),
@@ -833,12 +839,17 @@ async fn write_banner(stream: &mut TcpStream, message: &str, banner: Option<&str
 }
 
 /// The RAII cleanup of one session task: removes it from the idle table,
-/// releases a still-held claim and closes the in-flight gauge — exactly once,
-/// on errors and on task cancellation alike.
+/// releases a still-held claim, closes the in-flight gauge and hands the
+/// session slot back — exactly once, on errors and on task cancellation
+/// alike.
 struct SessionKeeper {
     table: Arc<SessionTable>,
     session: Option<Arc<Session>>,
     metrics: TcpMetricsHandle,
+    /// The listener slot of the session; releasing it frees the budget for
+    /// the next connection. Never read: the permit exists for its `Drop`.
+    #[allow(dead_code)]
+    slot: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl SessionKeeper {
@@ -846,6 +857,7 @@ impl SessionKeeper {
         table: Arc<SessionTable>,
         session: &Arc<Session>,
         metrics: TcpMetricsHandle,
+        slot: tokio::sync::OwnedSemaphorePermit,
     ) -> SessionKeeper {
         metrics.session_open();
         table.register(session);
@@ -853,6 +865,7 @@ impl SessionKeeper {
             table,
             session: Some(Arc::clone(session)),
             metrics,
+            slot,
         }
     }
 }
@@ -877,8 +890,26 @@ impl Drop for SessionKeeper {
 
 /// One connection: RAII bookkeeping, the session flow and the banner on
 /// rejection.
-async fn serve_connection(shared: Shared, session: Arc<Session>, stream: TcpStream) {
-    let _keeper = SessionKeeper::new(shared.table.clone(), &session, shared.metrics.clone());
+async fn serve_connection(shared: Shared, session: Arc<Session>, mut stream: TcpStream) {
+    // The listener budget is checked before any bookkeeping: a connection
+    // over the budget is rejected with the banner (or the configured
+    // replacement) and never wakes or pipes.
+    let Ok(slot) = Arc::clone(&shared.slots).try_acquire_owned() else {
+        shared.metrics.rejected();
+        tracing::warn!(
+            node = %shared.node.name(),
+            peer = %session.peer,
+            "rejecting tcp connection: the listener is at its session limit"
+        );
+        write_banner(
+            &mut stream,
+            "the listener is at its session limit; please try again",
+            shared.config.reject_banner.as_deref(),
+        )
+        .await;
+        return;
+    };
+    let _keeper = SessionKeeper::new(shared.table.clone(), &session, shared.metrics.clone(), slot);
     let mut stream = Some(stream);
     let result = match session.ensure_claim().await {
         // A policy denial passes its reason through verbatim; a transient
@@ -1099,6 +1130,7 @@ mod tests {
             wake_timeout_seconds: 2,
             idle_timeout_minutes: 30,
             max_buffer_bytes: 65536,
+            max_sessions: 256,
             flush_timeout_seconds: 10,
             gate_timeout_seconds: 10,
             reconcile_interval_seconds: 60,
@@ -1688,6 +1720,61 @@ mod tests {
         )
         .expect("utf8");
         assert_eq!(banner, "nope\r\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn over_max_sessions_rejects_and_closing_frees_the_slot() {
+        // The listener budget is one session: the first client holds the
+        // slot, the second is rejected with the banner (and never reaches
+        // the gate), and closing the first frees the slot for the next one.
+        metrics::init();
+        let target = Target::new(echo).await;
+        let mut config = trigger_config(target.address());
+        config.max_sessions = 1;
+        let (addr, _shared, _handle) = start(
+            config,
+            slow_ready_node(Duration::ZERO),
+            Arc::new(AlwaysAllowGate),
+        )
+        .await;
+
+        // The first client holds the slot.
+        let mut first = TcpStream::connect(addr).await.expect("connect");
+        first.write_all(b"in").await.expect("write");
+        first.flush().await.expect("flush");
+        let mut out = [0u8; 2];
+        first.read_exact(&mut out).await.expect("echo");
+        assert_eq!(&out, b"in");
+
+        // The second client is over the budget: rejected with the default
+        // banner and counted as a rejection.
+        let banner = String::from_utf8(
+            read_all(&mut TcpStream::connect(addr).await.expect("connect")).await,
+        )
+        .expect("utf8");
+        assert_eq!(
+            banner,
+            "the listener is at its session limit; please try again\r\n"
+        );
+        let listen = addr.to_string();
+        assert!(
+            metrics::tcp_metric_line("wol_proxy_tcp_rejected_total", &listen)
+                .is_some_and(|line| line.ends_with(" 1")),
+            "the rejection must be counted"
+        );
+
+        // Closing the first client frees the slot: the next client is served.
+        drop(first);
+        wait_until(|| gauge_zero(&listen)).await;
+        let mut next = TcpStream::connect(addr).await.expect("connect");
+        next.write_all(b"again").await.expect("write");
+        next.flush().await.expect("flush");
+        let mut out = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(5), next.read_exact(&mut out))
+            .await
+            .expect("the freed slot serves the next client")
+            .expect("echo");
+        assert_eq!(&out, b"again");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
