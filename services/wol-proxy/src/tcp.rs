@@ -21,7 +21,7 @@
 //! reconciles the gate's durable state with the live session count on an
 //! interval and once at shutdown.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -143,6 +143,13 @@ struct Shared {
     /// always innermost (a session's `op` lock is taken first), so the lock
     /// order is fixed and deadlock-free.
     gate_mutex: Arc<tokio::sync::Mutex<()>>,
+    /// Claims taken out of their session whose release is in flight: taken
+    /// before the gate call (so the gap between the take and the call counts
+    /// as live), handed to the retry queue or confirmed released (then the
+    /// count drops and the queue depth or nothing carries it). The reconcile
+    /// counts them with the held and the queued claims: the gate holds every
+    /// one of them until its release completes.
+    releasing: Arc<AtomicUsize>,
     /// Injectable timing knobs (tests); the lock is never held across an
     /// await.
     timing: Arc<StdMutex<Timing>>,
@@ -187,6 +194,7 @@ impl Shared {
             slots,
             release,
             gate_mutex,
+            releasing: Arc::new(AtomicUsize::new(0)),
             timing,
             table: Arc::new(SessionTable::default()),
             metrics,
@@ -321,21 +329,33 @@ impl Session {
         // the timeout starts and held only around the call: waiting for the
         // mutex (another session's gate call is in flight) does not eat into
         // this call's budget.
-        let claim = async {
+        let result = async {
             let _gate = self.shared.gate_mutex.lock().await;
-            with_gate_timeout(
+            let result = with_gate_timeout(
                 gate_timeout,
                 self.shared.gate.acquire(self.shared.node.name()),
                 "acquire",
             )
-            .await
+            .await;
+            // The claim enters the session before the gate mutex drops: a
+            // reconcile that takes the mutex next counts this session as a
+            // holder, so a claim granted while a reconcile waits can never
+            // slip under its count.
+            if let Ok(Ok(claim)) = &result {
+                *self.claim.lock().unwrap_or_else(|err| err.into_inner()) = Some(claim.clone());
+            }
+            result
         }
-        .await??;
-        *self.claim.lock().unwrap_or_else(|err| err.into_inner()) = Some(claim);
-        self.shared
-            .activity
-            .request_started(self.shared.node.name());
-        Ok(())
+        .await;
+        match result {
+            Ok(Ok(_)) => {
+                self.shared
+                    .activity
+                    .request_started(self.shared.node.name());
+                Ok(())
+            }
+            Ok(Err(err)) | Err(err) => Err(err),
+        }
     }
 
     /// Release the claim of a session idle past the threshold; the session
@@ -368,7 +388,12 @@ impl Session {
     /// is seen and queues it on every path that is not a success, task
     /// cancellation included.
     async fn release_claim(&self) {
+        // The claim counts as releasing before it leaves the session: the
+        // reconcile counts held + releasing + queued claims, so the claim
+        // is never uncounted between the take and the release result.
+        self.shared.releasing.fetch_add(1, Ordering::SeqCst);
         let Some(claim) = self.take_claim() else {
+            self.shared.releasing.fetch_sub(1, Ordering::SeqCst);
             return;
         };
         tracing::debug!(
@@ -621,9 +646,11 @@ impl<'a> PendingRelease<'a> {
             .expect("the guard holds the claim until it is disarmed")
     }
 
-    /// The release succeeded: the guard will no longer queue the claim.
+    /// The release succeeded: the guard will no longer queue the claim, and
+    /// the in-flight count drops (the gate holds nothing for it any more).
     fn disarm(&mut self) {
         self.claim = None;
+        self.shared.releasing.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -640,6 +667,10 @@ impl Drop for PendingRelease<'_> {
                 "the claim release did not complete; the retry queue takes over"
             );
             self.shared.release.queue(claim);
+            // The queue's pending count carries the claim from here on: the
+            // in-flight count drops after the hand-off, so the claim is
+            // never uncounted for the reconcile.
+            self.shared.releasing.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -1010,6 +1041,11 @@ impl Drop for SessionKeeper {
             // Close the session first: a claim operation still queued on the
             // `op` lock must not re-acquire after the release below.
             session.closed.store(true, Ordering::SeqCst);
+            // The claim counts as releasing before the session leaves the
+            // table and the claim leaves the session: the reconcile counts
+            // held + releasing + queued claims, so the claim is never
+            // uncounted across the hand-off to the retry queue.
+            session.shared.releasing.fetch_add(1, Ordering::SeqCst);
             self.table.remove(&session);
             // The normal-close path already awaited the release; a claim
             // still held here belongs to a cancelled session, which cannot
@@ -1017,6 +1053,8 @@ impl Drop for SessionKeeper {
             if let Some(claim) = session.take_claim() {
                 session.shared.release.queue(claim);
             }
+            // The queue's pending count carries a queued claim from here on.
+            session.shared.releasing.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -1208,23 +1246,27 @@ async fn idle_watcher(shared: Shared) {
 
 /// Tell the gate the number of live claims so it repairs its durable state
 /// (stage 4 sets the interlock counter to it): the sessions that hold one,
-/// plus the claims still queued for release — the gate holds those until a
-/// retry worker releases them. A failed reconcile is logged; the next one
-/// (or the shutdown one) retries.
+/// plus the claims whose release is in flight and the claims still queued
+/// for release — the gate holds every one of them until its release
+/// completes. A failed reconcile is logged; the next one (or the shutdown
+/// one) retries.
 async fn reconcile_gate(shared: &Shared) {
-    // The live count is computed outside the gate mutex: the snapshot and
-    // the queue depth only change when the mutex is not held by the gate
-    // path being serialised against, and holding the mutex across the
-    // snapshot would serialise bookkeeping behind a hung gate call.
-    let live = shared
-        .table
-        .snapshot()
-        .iter()
-        .filter(|session| session.held())
-        .count()
-        + shared.release.pending();
     let result = async {
         let _gate = shared.gate_mutex.lock().await;
+        // The live count is computed under the gate mutex: every claim
+        // transition happens with the mutex held or is counted (the acquire
+        // stores the claim under the mutex, a release counts as releasing
+        // until it is confirmed or queued), so the count a reconcile reports
+        // is the one the gate's next call observes — a claim can never slip
+        // between the count and the mutex.
+        let live = shared
+            .table
+            .snapshot()
+            .iter()
+            .filter(|session| session.held())
+            .count()
+            + shared.releasing.load(Ordering::SeqCst)
+            + shared.release.pending();
         with_gate_timeout(
             shared.timing().gate_timeout,
             shared.gate.reconcile(shared.node.name(), live),
@@ -2137,6 +2179,118 @@ mod tests {
                 .any(|(node, live)| node == "desktop" && *live == 1)
         })
         .await;
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_reconcile_counts_a_claim_whose_release_is_in_flight() {
+        // A claim whose release is in flight (taken out of the session, not
+        // yet released, queued or confirmed) must still be counted: the gate
+        // holds it until the release completes. A second session's acquire
+        // parks on the gate mutex so the watcher's reconcile queues behind
+        // the in-flight release; when the mutex frees, the reconcile counts
+        // the in-flight claim (via the `releasing` count) together with the
+        // newly granted one. A held-only count would report one and let the
+        // gate drop the interlock entry of a claim it still holds.
+        let target = Target::new(echo).await;
+        let gate = Arc::new(FakeGate::new());
+        let (addr, shared, handle) = start_with(
+            trigger_config(target.address()),
+            slow_ready_node(Duration::ZERO),
+            gate.clone(),
+            Timing {
+                reconcile_interval: Duration::from_millis(20),
+                ..timing()
+            },
+        )
+        .await;
+
+        let mut client_a = TcpStream::connect(addr).await.expect("connect A");
+        client_a.write_all(b"hello").await.expect("write A");
+        client_a.flush().await.expect("flush A");
+        let mut out = [0u8; 5];
+        client_a.read_exact(&mut out).await.expect("echo A");
+        // Session A holds its claim: a one before the steer.
+        wait_until(|| {
+            gate.reconciles()
+                .iter()
+                .any(|(node, live)| node == "desktop" && *live == 1)
+        })
+        .await;
+
+        // Park the next acquire: session B's grant holds the gate mutex, so
+        // the watcher's reconcile queues behind it.
+        gate.park_acquires(1);
+        let mut client_b = TcpStream::connect(addr).await.expect("connect B");
+        client_b.write_all(b"world").await.expect("write B");
+        client_b.flush().await.expect("flush B");
+        wait_until(|| gate.parked_acquires() >= 1).await;
+        // Let the watcher fire a reconcile and queue it behind the parked
+        // acquire (it cannot record while the mutex is held).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // The disconnect ends session A: its release takes the claim and
+        // queues behind the parked acquire — the claim is now in flight
+        // (releasing), held by neither the session nor the queue.
+        drop(client_a);
+        wait_until(|| shared.releasing.load(Ordering::SeqCst) == 1).await;
+
+        // The parked acquire completes: the claim enters session B under the
+        // gate mutex, the mutex frees and the waiting reconcile runs first
+        // (the release queues behind it). It must count both claims.
+        gate.unhang_acquires();
+        wait_until(|| {
+            gate.reconciles()
+                .iter()
+                .any(|(node, live)| node == "desktop" && *live == 2)
+        })
+        .await;
+        drop(client_b);
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_reconcile_counts_a_claim_granted_while_a_reconcile_waited() {
+        // The first acquire parks on the gate mutex: the watcher's reconcile
+        // queues behind it. The claim enters the session before the mutex
+        // drops, so the waiting reconcile — which counts under the mutex —
+        // sees the session as a holder. A count computed before the mutex
+        // would miss the claim and report zero while the gate holds one.
+        let target = Target::new(echo).await;
+        let gate = Arc::new(FakeGate::new());
+        let (addr, _shared, handle) = start_with(
+            trigger_config(target.address()),
+            slow_ready_node(Duration::ZERO),
+            gate.clone(),
+            Timing {
+                reconcile_interval: Duration::from_millis(20),
+                ..timing()
+            },
+        )
+        .await;
+
+        gate.park_acquires(1);
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client.write_all(b"hello").await.expect("write");
+        client.flush().await.expect("flush");
+        wait_until(|| gate.parked_acquires() >= 1).await;
+        // Let the watcher fire a reconcile and queue it behind the parked
+        // acquire (it cannot record while the mutex is held).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let before = gate.reconciles().len();
+
+        // The parked acquire completes: the claim is stored under the gate
+        // mutex, the mutex frees and the waiting reconcile runs. Its record
+        // is the first after the snapshot and must count the claim.
+        gate.unhang_acquires();
+        let mut out = [0u8; 5];
+        client.read_exact(&mut out).await.expect("echo");
+        wait_until(|| gate.reconciles().len() > before).await;
+        assert_eq!(
+            gate.reconciles()[before].1, 1,
+            "the reconcile that waited for the gate mutex must count the claim granted while it waited"
+        );
+        drop(client);
         handle.abort();
     }
 

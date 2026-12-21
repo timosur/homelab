@@ -101,10 +101,11 @@ pub trait SessionGate: Send + Sync + 'static {
     /// so a repeated call is always recognisable as the same claim.
     fn release(&self, claim: SessionClaim) -> BoxFuture<'static, Result<(), GateError>>;
     /// Called periodically (the idle watcher) and once at shutdown with the
-    /// number of live claims — the sessions that hold one plus the claims
-    /// still queued for release (the gate holds them until a worker
-    /// releases them); the gate repairs its durable state (stage 4 sets the
-    /// interlock counter to the live count).
+    /// number of live claims — the sessions that hold one, the claims whose
+    /// release is in flight and the claims still queued for release (the gate
+    /// holds every one of them until its release completes); the gate repairs
+    /// its durable state (stage 4 sets the interlock counter to the live
+    /// count).
     fn reconcile(&self, node: &str, live: usize) -> BoxFuture<'static, Result<(), GateError>>;
 }
 
@@ -411,7 +412,7 @@ async fn release_with_retry(
 pub(crate) mod testutil {
     //! A controllable gate for the gate and TCP tests.
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex as StdMutex,
     };
 
@@ -431,6 +432,13 @@ pub(crate) mod testutil {
         /// How many acquires consumed a queued hang (the test waits for this
         /// to know a hang is in effect before steering the next acquire).
         hung_acquires: AtomicUsize,
+        /// The next N acquires park until the test unhangs them (the
+        /// concurrency tests steer the exact moment the acquire completes).
+        park_acquires: StdMutex<usize>,
+        /// Set when parked acquires should proceed.
+        unhang_acquires: AtomicBool,
+        /// How many acquires consumed a queued park and parked.
+        parked_acquires: AtomicUsize,
         /// The next N release attempts park forever (only an abort of the
         /// awaiting task, or the injected gate timeout, can end them).
         hang_releases: StdMutex<usize>,
@@ -482,6 +490,24 @@ pub(crate) mod testutil {
         /// How many acquires consumed a queued hang and parked.
         pub fn hung_acquires(&self) -> usize {
             self.state.hung_acquires.load(Ordering::SeqCst)
+        }
+
+        /// Make the next `count` acquires park until [`unhang_acquires`]
+        /// fires (the concurrency tests steer the exact moment the acquire
+        /// completes: a reconcile waiting on the gate mutex observes the
+        /// stored claim only after the acquire finishes).
+        pub fn park_acquires(&self, count: usize) {
+            *self.state.park_acquires.lock().unwrap() = count;
+        }
+
+        /// Let every parked acquire proceed.
+        pub fn unhang_acquires(&self) {
+            self.state.unhang_acquires.store(true, Ordering::SeqCst);
+        }
+
+        /// How many acquires consumed a queued park and parked.
+        pub fn parked_acquires(&self) -> usize {
+            self.state.parked_acquires.load(Ordering::SeqCst)
         }
 
         /// Make the next `count` release attempts hang forever (only an
@@ -543,6 +569,27 @@ pub(crate) mod testutil {
                     state.hung_acquires.fetch_add(1, Ordering::SeqCst);
                     std::future::pending::<()>().await;
                     unreachable!("the injected gate timeout ends a hung acquire");
+                }
+                // Consume a queued park: the acquire sleeps until the test
+                // unhangs it (polling: the flag may be set before the park
+                // starts, and a one-shot signal would be consumed by one
+                // acquirer only).
+                let parked = {
+                    let mut pending = state.park_acquires.lock().unwrap();
+                    if *pending > 0 {
+                        *pending -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if parked {
+                    // Counted after the consumption: observing this means
+                    // the queued park is definitely in effect.
+                    state.parked_acquires.fetch_add(1, Ordering::SeqCst);
+                    while !state.unhang_acquires.load(Ordering::SeqCst) {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
                 }
                 // Consume a queued denial (pop under one lock: concurrent
                 // acquires must not pop the same reason twice).
