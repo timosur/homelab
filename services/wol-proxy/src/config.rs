@@ -176,6 +176,17 @@ pub struct TcpTriggerConfig {
     /// backpressure applies.
     #[serde(rename = "maxBufferBytes", default = "default_max_buffer_bytes")]
     pub max_buffer_bytes: usize,
+    /// Seconds one gate call (acquire, release, reconcile) may take before
+    /// it counts as unavailable.
+    #[serde(rename = "gateTimeoutSeconds", default = "default_gate_timeout")]
+    pub gate_timeout_seconds: u64,
+    /// Seconds between gate reconciles by the idle watcher; the gate is
+    /// also reconciled once at shutdown.
+    #[serde(
+        rename = "reconcileIntervalSeconds",
+        default = "default_reconcile_interval"
+    )]
+    pub reconcile_interval_seconds: u64,
     /// Text written to the client when the connection is rejected.
     #[serde(rename = "rejectBanner", default)]
     pub reject_banner: Option<String>,
@@ -195,6 +206,14 @@ fn default_idle_timeout_minutes() -> u64 {
 
 fn default_max_buffer_bytes() -> usize {
     65536
+}
+
+fn default_gate_timeout() -> u64 {
+    10
+}
+
+fn default_reconcile_interval() -> u64 {
+    60
 }
 
 /// An HTTP listener that wakes a node on demand and reverse-proxies requests
@@ -730,6 +749,14 @@ impl Config {
                 }
                 if tcp.max_buffer_bytes == 0 {
                     errors.push(format!("{label}: maxBufferBytes must be positive"));
+                }
+                if tcp.gate_timeout_seconds == 0 {
+                    errors.push(format!("{label}: gateTimeoutSeconds must be positive"));
+                }
+                if tcp.reconcile_interval_seconds == 0 {
+                    errors.push(format!(
+                        "{label}: reconcileIntervalSeconds must be positive"
+                    ));
                 }
             }
             match (trigger.http.is_some(), trigger.tcp.is_some()) {
@@ -1515,6 +1542,8 @@ triggers:
         assert_eq!(trigger.wake_timeout_seconds, 300);
         assert_eq!(trigger.idle_timeout_minutes, 30);
         assert_eq!(trigger.max_buffer_bytes, 65536);
+        assert_eq!(trigger.gate_timeout_seconds, 10);
+        assert_eq!(trigger.reconcile_interval_seconds, 60);
         assert_eq!(trigger.reject_banner, None);
         assert!(config.shutdown.is_none());
     }
@@ -1523,7 +1552,7 @@ triggers:
     fn tcp_trigger_overrides_parse() {
         let text = tcp_trigger_yaml().replace(
             "node: desktop\n",
-            "node: desktop\n      probeTimeoutSeconds: 5\n      wakeTimeoutSeconds: 60\n      idleTimeoutMinutes: 10\n      maxBufferBytes: 1024\n      rejectBanner: \"nope\"\n",
+            "node: desktop\n      probeTimeoutSeconds: 5\n      wakeTimeoutSeconds: 60\n      idleTimeoutMinutes: 10\n      maxBufferBytes: 1024\n      gateTimeoutSeconds: 3\n      reconcileIntervalSeconds: 15\n      rejectBanner: \"nope\"\n",
         );
         let config = parse(&text).expect("valid");
         let trigger = config.triggers[0].tcp.clone().expect("tcp trigger");
@@ -1531,6 +1560,8 @@ triggers:
         assert_eq!(trigger.wake_timeout_seconds, 60);
         assert_eq!(trigger.idle_timeout_minutes, 10);
         assert_eq!(trigger.max_buffer_bytes, 1024);
+        assert_eq!(trigger.gate_timeout_seconds, 3);
+        assert_eq!(trigger.reconcile_interval_seconds, 15);
         assert_eq!(trigger.reject_banner.as_deref(), Some("nope"));
     }
 
@@ -1630,6 +1661,8 @@ triggers:
             "wakeTimeoutSeconds",
             "idleTimeoutMinutes",
             "maxBufferBytes",
+            "gateTimeoutSeconds",
+            "reconcileIntervalSeconds",
         ] {
             let text = tcp_trigger_yaml().replace(
                 "node: desktop\n",

@@ -109,8 +109,9 @@ the intended use is SSH). Every accepted connection:
    connected; the next byte re-acquires the claim before it is forwarded,
    and the connection closes when that fails.
 
-Rejected connections (gate refusal or wake timeout) get `rejectBanner` (or a
-default message) and a close.
+Rejected connections (gate denial, gate unavailability or wake timeout) get
+`rejectBanner` (or a default message) and a close; the default message for an
+unavailable gate hints at a retry.
 
 ```yaml
 triggers:
@@ -122,6 +123,8 @@ triggers:
       wakeTimeoutSeconds: 300   # wait budget before rejection (default 300)
       idleTimeoutMinutes: 30    # claim release after byte silence (default 30)
       maxBufferBytes: 65536     # client bytes buffered while waking (default 65536)
+      gateTimeoutSeconds: 10    # timeout of one gate call (default 10)
+      reconcileIntervalSeconds: 60  # gate reconcile interval (default 60)
       # rejectBanner: "..."     # replaces the default rejection message
 ```
 
@@ -161,7 +164,8 @@ expose it through an Ingress or `Service` of type `LoadBalancer`.
   `wol_proxy_tcp_wake_timeouts_total`,
   `wol_proxy_tcp_bytes_forwarded_total` (counted only after a successful
   write), `wol_proxy_tcp_idle_releases_total`,
-  `wol_proxy_tcp_reacquire_failures_total` (labels: `listen`).
+  `wol_proxy_tcp_reacquire_failures_total`,
+  `wol_proxy_tcp_release_retries_total` (labels: `listen`).
 
 ## Host power guard
 

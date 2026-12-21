@@ -45,6 +45,7 @@ struct State {
     tcp_bytes: Family<TcpTrigger, Counter>,
     tcp_idle_releases: Family<TcpTrigger, Counter>,
     tcp_reacquire_failures: Family<TcpTrigger, Counter>,
+    tcp_release_retries: Family<TcpTrigger, Counter>,
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
@@ -86,6 +87,7 @@ pub fn init() {
         let tcp_bytes = Family::<TcpTrigger, Counter>::default();
         let tcp_idle_releases = Family::<TcpTrigger, Counter>::default();
         let tcp_reacquire_failures = Family::<TcpTrigger, Counter>::default();
+        let tcp_release_retries = Family::<TcpTrigger, Counter>::default();
         registry.register(
             "wol_proxy_tcp_active_sessions",
             "TCP trigger sessions currently open.",
@@ -121,6 +123,11 @@ pub fn init() {
             "TCP trigger bytes not forwarded because the claim re-acquire failed.",
             tcp_reacquire_failures.clone(),
         );
+        registry.register(
+            "wol_proxy_tcp_release_retries",
+            "TCP trigger claim releases retried after a failure or timeout.",
+            tcp_release_retries.clone(),
+        );
         State {
             registry,
             attempts,
@@ -134,6 +141,7 @@ pub fn init() {
             tcp_bytes,
             tcp_idle_releases,
             tcp_reacquire_failures,
+            tcp_release_retries,
         }
     });
 }
@@ -263,6 +271,13 @@ impl TcpMetricsHandle {
             state.tcp_reacquire_failures.get_or_create(&labels).inc();
         }
     }
+
+    /// A claim release failed or timed out and was queued for a retry.
+    pub fn release_retry(&self) {
+        if let (Some(state), Some(labels)) = (state(), self.labels()) {
+            state.tcp_release_retries.get_or_create(&labels).inc();
+        }
+    }
 }
 
 /// Render all registered metrics in the Open Metrics text exposition format.
@@ -324,6 +339,7 @@ mod tests {
         handle.bytes(10);
         handle.idle_release();
         handle.reacquire_failed();
+        handle.release_retry();
         let body = render().unwrap();
         for name in [
             "wol_proxy_tcp_accepted_total",
@@ -332,6 +348,7 @@ mod tests {
             "wol_proxy_tcp_bytes_forwarded_total",
             "wol_proxy_tcp_idle_releases_total",
             "wol_proxy_tcp_reacquire_failures_total",
+            "wol_proxy_tcp_release_retries_total",
         ] {
             assert!(body.contains(name), "{name} missing from: {body}");
         }

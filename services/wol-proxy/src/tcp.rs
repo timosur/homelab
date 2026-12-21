@@ -15,7 +15,10 @@
 //! re-acquires the claim before it is forwarded, and the connection is closed
 //! when that fails. Claims, activity accounting and the in-flight session
 //! gauge are released exactly once through RAII guards, on errors and on task
-//! cancellation alike.
+//! cancellation alike: a release that fails — or that belongs to a cancelled
+//! session — is retried by the gate-owned release queue, and the idle watcher
+//! reconciles the gate's durable state with the live session count on an
+//! interval and once at shutdown.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -26,7 +29,7 @@ use tokio::net::TcpStream;
 
 use crate::activity::{ActivityTracker, InMemoryActivity};
 use crate::config::{parse_target_addr, ListenAddr, TcpTriggerConfig};
-use crate::gate::{Reject, SessionClaim, SessionGate};
+use crate::gate::{GateError, ReleaseQueue, SessionClaim, SessionGate};
 use crate::metrics::TcpMetricsHandle;
 use crate::node::{Node, WakeError};
 
@@ -60,6 +63,11 @@ pub struct Timing {
     pub wake_poll: std::time::Duration,
     /// How long the remaining direction may run after a half-close.
     pub half_close_drain: std::time::Duration,
+    /// How long one gate call (acquire, release, reconcile) may take before
+    /// it counts as `Unavailable`.
+    pub gate_timeout: std::time::Duration,
+    /// How often the idle watcher reconciles the gate's durable state.
+    pub reconcile_interval: std::time::Duration,
 }
 
 impl Timing {
@@ -69,6 +77,8 @@ impl Timing {
             idle_check: IDLE_CHECK,
             wake_poll: WAKE_POLL,
             half_close_drain: HALF_CLOSE_DRAIN,
+            gate_timeout: std::time::Duration::from_secs(config.gate_timeout_seconds),
+            reconcile_interval: std::time::Duration::from_secs(config.reconcile_interval_seconds),
         }
     }
 }
@@ -106,6 +116,8 @@ struct Shared {
     node: Node,
     activity: Arc<InMemoryActivity>,
     gate: Arc<dyn SessionGate>,
+    /// Last-resort release path for cancelled sessions and failed releases.
+    release: ReleaseQueue,
     /// Injectable timing knobs (tests); the lock is never held across an
     /// await.
     timing: Arc<StdMutex<Timing>>,
@@ -122,11 +134,13 @@ impl Shared {
     ) -> Shared {
         let metrics = TcpMetricsHandle::new(&config.listen);
         let timing = Timing::from_config(&config);
+        let release = ReleaseQueue::spawn(Arc::clone(&gate), timing.gate_timeout, metrics.clone());
         Shared {
             config,
             node,
             activity,
             gate,
+            release,
             timing: Arc::new(StdMutex::new(timing)),
             table: Arc::new(SessionTable::default()),
             metrics,
@@ -175,7 +189,8 @@ struct Session {
     claim: StdMutex<Option<SessionClaim>>,
     /// Serializes the claim operations of this session, so a byte that
     /// arrives while an idle release is in flight waits for it and then
-    /// re-acquires instead of being forwarded without a claim.
+    /// re-acquires instead of being forwarded without a claim. The idle
+    /// watcher takes it with `try_lock` and skips a busy session.
     op: tokio::sync::Mutex<()>,
     /// Time of the last byte in either direction (the idle clock).
     last_activity: StdMutex<std::time::Instant>,
@@ -227,16 +242,26 @@ impl Session {
 
     /// Acquire the claim when this session does not hold one (a no-op while
     /// held). Called before the first byte and before every forwarded byte
-    /// after an idle release. A closed session never re-acquires.
-    async fn ensure_claim(&self) -> Result<(), Reject> {
+    /// after an idle release. A closed session never re-acquires; the gate
+    /// call is bounded by the gate timeout, whose elapse counts as
+    /// unavailable.
+    async fn ensure_claim(&self) -> Result<(), GateError> {
         let _op = self.op.lock().await;
         if self.closed.load(Ordering::SeqCst) {
-            return Err(Reject("the session is closing".to_string()));
+            return Err(GateError::Unavailable("the session is closing".to_string()));
         }
         if self.held() {
             return Ok(());
         }
-        let claim = self.shared.gate.acquire(self.shared.node.name()).await?;
+        let gate_timeout = self.shared.timing().gate_timeout;
+        // The outer `Result` carries the gate timeout (`Unavailable`), the
+        // inner one the gate's own verdict.
+        let claim = with_gate_timeout(
+            gate_timeout,
+            self.shared.gate.acquire(self.shared.node.name()),
+            "acquire",
+        )
+        .await??;
         *self.claim.lock().unwrap_or_else(|err| err.into_inner()) = Some(claim);
         self.shared
             .activity
@@ -251,36 +276,70 @@ impl Session {
         if !self.held() || self.age() < self.shared.timing().idle_timeout {
             return false;
         }
-        self.release_claim();
-        self.shared.metrics.idle_release();
         tracing::info!(
             node = %self.shared.node.name(),
             peer = %self.peer,
             "releasing the claim of an idle session; the connection stays open"
         );
+        self.release_claim().await;
+        self.shared.metrics.idle_release();
         true
     }
 
-    /// Drop the claim exactly once. Callable from any thread and from
-    /// `Drop` (task cancellation included); never awaits.
-    fn release_claim(&self) {
-        if let Some(claim) = self
+    /// Take the claim and release it at the gate (bounded by the gate
+    /// timeout), accounting the finished activity. A failed or timed-out
+    /// release is handed to the retry queue, so the awaited paths never lose
+    /// the claim.
+    async fn release_claim(&self) {
+        let Some(claim) = self.take_claim() else {
+            return;
+        };
+        tracing::debug!(
+            node = %self.shared.node.name(),
+            peer = %self.peer,
+            claim = %claim.id(),
+            "releasing the session claim"
+        );
+        let gate_timeout = self.shared.timing().gate_timeout;
+        match with_gate_timeout(
+            gate_timeout,
+            self.shared.gate.release(claim.clone()),
+            "release",
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            // The normal-close and idle-release paths await the release; a
+            // failure falls back to the retry queue (the drop path of a
+            // cancelled session goes there directly).
+            Ok(Err(err)) | Err(err) => {
+                self.shared.metrics.release_retry();
+                tracing::warn!(
+                    node = %self.shared.node.name(),
+                    peer = %self.peer,
+                    claim = %claim.id(),
+                    error = %err,
+                    "the claim release failed; the retry queue takes over"
+                );
+                self.shared.release.queue(claim);
+            }
+        }
+    }
+
+    /// Take the held claim (if any) and account the finished activity.
+    /// Callable from any thread and from `Drop`.
+    fn take_claim(&self) -> Option<SessionClaim> {
+        let claim = self
             .claim
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .take()
-        {
-            tracing::debug!(
-                node = %self.shared.node.name(),
-                peer = %self.peer,
-                claim = %claim.id(),
-                "releasing the session claim"
-            );
-            self.shared.gate.release(&claim);
+            .take();
+        if claim.is_some() {
             self.shared
                 .activity
                 .request_finished(self.shared.node.name());
         }
+        claim
     }
 
     /// Probe the target and wake the node until it is reachable, reading and
@@ -393,6 +452,21 @@ fn wake_timeout_reject(config: &TcpTriggerConfig, node_name: &str) -> ServeErr {
         "wol-proxy: {node_name} did not become reachable within {}s",
         config.wake_timeout_seconds
     ))
+}
+
+/// Run one gate call under the gate timeout; an elapsed timeout counts as
+/// `Unavailable` (the client is told to try again).
+async fn with_gate_timeout<T>(
+    gate_timeout: std::time::Duration,
+    call: futures_util::future::BoxFuture<'static, T>,
+    what: &str,
+) -> Result<T, GateError> {
+    match tokio::time::timeout(gate_timeout, call).await {
+        Ok(result) => Ok(result),
+        Err(_) => Err(GateError::Unavailable(format!(
+            "the gate {what} call timed out"
+        ))),
+    }
 }
 
 /// Aborts the wrapped task when the guard drops: a background task must
@@ -624,7 +698,12 @@ impl Drop for SessionKeeper {
             // `op` lock must not re-acquire after the release below.
             session.closed.store(true, Ordering::SeqCst);
             self.table.remove(&session);
-            session.release_claim();
+            // The normal-close path already awaited the release; a claim
+            // still held here belongs to a cancelled session, which cannot
+            // await: hand it to the retry queue.
+            if let Some(claim) = session.take_claim() {
+                session.shared.release.queue(claim);
+            }
         }
     }
 }
@@ -635,7 +714,12 @@ async fn serve_connection(shared: Shared, session: Arc<Session>, stream: TcpStre
     let _keeper = SessionKeeper::new(shared.table.clone(), &session, shared.metrics.clone());
     let mut stream = Some(stream);
     let result = match session.ensure_claim().await {
-        Err(reject) => Err(ServeErr::Reject(reject.0)),
+        // A policy denial passes its reason through verbatim; a transient
+        // unavailability tells the client to try again.
+        Err(GateError::Denied(reason)) => Err(ServeErr::Reject(reason)),
+        Err(GateError::Unavailable(reason)) => {
+            Err(ServeErr::Reject(format!("{reason}; please try again")))
+        }
         Ok(()) => {
             // Probe and wake, buffering client bytes meanwhile.
             let connected = {
@@ -682,6 +766,10 @@ async fn serve_connection(shared: Shared, session: Arc<Session>, stream: TcpStre
             }
         }
     }
+    // Normal end: await the release (bounded by the gate timeout; a failure
+    // falls back to the retry queue). A cancelled task never gets here — its
+    // keeper's `Drop` queues the claim instead.
+    session.release_claim().await;
 }
 
 /// Run one bound listener: accept loop, idle watcher and graceful drain.
@@ -749,15 +837,47 @@ async fn run_listener(
     for handle in remaining {
         let _ = handle.await;
     }
+    // One last reconcile at shutdown: the drained sessions are gone and the
+    // gate repairs its durable state to the final live count.
+    reconcile_gate(&shared).await;
     outcome
 }
 
-/// Release the claims of sessions idle past the threshold; never dies.
+/// Release the claims of sessions idle past the threshold and reconcile the
+/// gate's durable state on its own interval; never dies.
 async fn idle_watcher(shared: Shared) {
+    let mut last_reconcile = std::time::Instant::now();
     loop {
         tokio::time::sleep(shared.timing().idle_check).await;
         for session in shared.table.snapshot() {
             let _ = session.release_if_idle().await;
+        }
+        if last_reconcile.elapsed() >= shared.timing().reconcile_interval {
+            last_reconcile = std::time::Instant::now();
+            reconcile_gate(&shared).await;
+        }
+    }
+}
+
+/// Tell the gate the number of live sessions so it repairs its durable
+/// state (stage 4 sets the interlock counter to it). A failed reconcile is
+/// logged; the next one (or the shutdown one) retries.
+async fn reconcile_gate(shared: &Shared) {
+    let live = shared.table.snapshot().len();
+    let result = with_gate_timeout(
+        shared.timing().gate_timeout,
+        shared.gate.reconcile(shared.node.name(), live),
+        "reconcile",
+    )
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) | Err(err) => {
+            tracing::warn!(
+                node = %shared.node.name(),
+                error = %err,
+                "the gate reconcile failed; the next reconcile retries"
+            );
         }
     }
 }
@@ -776,7 +896,7 @@ mod tests {
     // covered in config.rs (test_ssh_config.py).
     use super::*;
     use crate::config::{NodeConfig, WakeMethod};
-    use crate::gate::AlwaysAllowGate;
+    use crate::gate::{testutil::FakeGate, AlwaysAllowGate};
     use crate::metrics;
     use crate::node::Phase;
     use futures_util::future::BoxFuture;
@@ -786,13 +906,16 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::oneshot;
 
-    /// Short timing knobs so the tests run in milliseconds.
+    /// Short timing knobs so the tests run in milliseconds. The gate and
+    /// reconcile timeouts stay generous: no test gate call hangs.
     fn timing() -> Timing {
         Timing {
             idle_timeout: Duration::from_millis(50),
             idle_check: Duration::from_millis(10),
             wake_poll: Duration::from_millis(10),
             half_close_drain: Duration::from_millis(30),
+            gate_timeout: Duration::from_secs(5),
+            reconcile_interval: Duration::from_secs(3600),
         }
     }
 
@@ -805,6 +928,8 @@ mod tests {
             wake_timeout_seconds: 2,
             idle_timeout_minutes: 30,
             max_buffer_bytes: 65536,
+            gate_timeout_seconds: 10,
+            reconcile_interval_seconds: 60,
             reject_banner: None,
         }
     }
@@ -835,62 +960,6 @@ mod tests {
             },
             |_| Box::pin(async { true }) as BoxFuture<'static, bool>,
         )
-    }
-
-    /// A gate whose acquire the test controls: counts acquires/releases and
-    /// can be flipped to reject the next acquire. The counters live behind
-    /// an `Arc` so `acquire` can hand out a `'static` future without
-    /// borrowing the gate.
-    struct FakeGate {
-        state: Arc<FakeGateState>,
-    }
-
-    struct FakeGateState {
-        acquires: AtomicUsize,
-        releases: AtomicUsize,
-        reject: StdMutex<Option<String>>,
-    }
-
-    impl FakeGate {
-        fn allow() -> FakeGate {
-            FakeGate {
-                state: Arc::new(FakeGateState {
-                    acquires: AtomicUsize::new(0),
-                    releases: AtomicUsize::new(0),
-                    reject: StdMutex::new(None),
-                }),
-            }
-        }
-
-        fn reject_next(&self, reason: &str) {
-            *self.state.reject.lock().unwrap() = Some(reason.to_string());
-        }
-
-        fn acquires(&self) -> usize {
-            self.state.acquires.load(Ordering::SeqCst)
-        }
-
-        fn releases(&self) -> usize {
-            self.state.releases.load(Ordering::SeqCst)
-        }
-    }
-
-    impl SessionGate for FakeGate {
-        fn acquire(&self, node: &str) -> BoxFuture<'static, Result<SessionClaim, Reject>> {
-            let state = Arc::clone(&self.state);
-            let node = node.to_string();
-            Box::pin(async move {
-                if let Some(reason) = state.reject.lock().unwrap().take() {
-                    return Err(Reject(reason));
-                }
-                state.acquires.fetch_add(1, Ordering::SeqCst);
-                Ok(SessionClaim::new(format!("fake:{node}")))
-            })
-        }
-
-        fn release(&self, _claim: &SessionClaim) {
-            self.state.releases.fetch_add(1, Ordering::SeqCst);
-        }
     }
 
     /// Bind a port and release it again: a target that is down right now and
@@ -960,13 +1029,28 @@ mod tests {
         }
     }
 
-    /// Start a listener on an ephemeral port with the injected timing; the
-    /// listener never shuts down on its own (the test ends the runtime).
+    /// Start a listener on an ephemeral port with the default test timing;
+    /// the listener never shuts down on its own (the test ends the runtime).
     /// Returns the bound address, the shared state and the listener task.
     async fn start(
         config: TcpTriggerConfig,
         node: Node,
         gate: Arc<dyn SessionGate>,
+    ) -> (
+        SocketAddr,
+        Shared,
+        tokio::task::JoinHandle<Result<(), String>>,
+    ) {
+        start_with(config, node, gate, timing()).await
+    }
+
+    /// [`start`] with timing knobs the test steers (a short gate timeout or
+    /// reconcile interval, for the gate tests).
+    async fn start_with(
+        config: TcpTriggerConfig,
+        node: Node,
+        gate: Arc<dyn SessionGate>,
+        timing: Timing,
     ) -> (
         SocketAddr,
         Shared,
@@ -980,7 +1064,7 @@ mod tests {
         // The metrics label follows the real bind address.
         config.listen = addr.to_string();
         let shared = Shared::new(config, node, Arc::new(InMemoryActivity::new()), gate);
-        *shared.timing.lock().unwrap() = timing();
+        *shared.timing.lock().unwrap() = timing;
         // The listener task takes ownership; the test keeps a handle on the
         // same shared state.
         let shared_for_test = shared.clone();
@@ -1221,8 +1305,8 @@ mod tests {
             },
             |_| Box::pin(async { true }) as BoxFuture<'static, bool>,
         );
-        let gate = FakeGate::allow();
-        gate.reject_next("cannot be verified");
+        let gate = FakeGate::new();
+        gate.deny_acquires(1, "cannot be verified");
         let (addr, _shared, _handle) = start(
             trigger_config(format!("127.0.0.1:{port}")),
             node,
@@ -1235,6 +1319,74 @@ mod tests {
         .expect("utf8");
         assert_eq!(banner, "cannot be verified\r\n");
         assert_eq!(wake_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unavailable_gate_tells_the_client_to_try_again() {
+        // The one acquire hangs: the gate timeout turns it into
+        // `Unavailable`, whose banner hints at a retry (a `Denied` reason
+        // passes through verbatim instead).
+        let port = reserved_port();
+        let gate = FakeGate::new();
+        gate.hang_acquires(1);
+        let (addr, _shared, _handle) = start_with(
+            trigger_config(format!("127.0.0.1:{port}")),
+            slow_ready_node(Duration::from_secs(60)),
+            Arc::new(gate),
+            Timing {
+                gate_timeout: Duration::from_millis(100),
+                ..timing()
+            },
+        )
+        .await;
+        let banner = String::from_utf8(
+            read_all(&mut TcpStream::connect(addr).await.expect("connect")).await,
+        )
+        .expect("utf8");
+        assert_eq!(
+            banner,
+            "the gate acquire call timed out; please try again\r\n"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_watcher_reconciles_the_gate_with_the_live_session_count() {
+        let target = Target::new(echo).await;
+        let gate = Arc::new(FakeGate::new());
+        let (addr, _shared, handle) = start_with(
+            trigger_config(target.address()),
+            slow_ready_node(Duration::ZERO),
+            gate.clone(),
+            Timing {
+                reconcile_interval: Duration::from_millis(20),
+                ..timing()
+            },
+        )
+        .await;
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client.write_all(b"hello").await.expect("write");
+        client.flush().await.expect("flush");
+        let mut out = [0u8; 5];
+        client.read_exact(&mut out).await.expect("echo");
+        // Keep the session alive past a reconcile interval so the watcher
+        // observes the live count.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        wait_until(|| {
+            gate.reconciles()
+                .iter()
+                .any(|(node, live)| node == "desktop" && *live == 1)
+        })
+        .await;
+        drop(client);
+        // The session ended: the next reconcile reports zero live sessions.
+        wait_until(|| {
+            gate.reconciles()
+                .iter()
+                .any(|(node, live)| node == "desktop" && *live == 0)
+        })
+        .await;
+        handle.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1336,7 +1488,7 @@ mod tests {
                 });
             }
         });
-        let gate = Arc::new(FakeGate::allow());
+        let gate = Arc::new(FakeGate::new());
         let (listen, _shared, _handle) = start(
             trigger_config(addr.to_string()),
             slow_ready_node(Duration::ZERO),
@@ -1357,7 +1509,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn idle_session_releases_the_claim_and_reacquires_on_the_next_byte() {
         let target = Target::new(echo).await;
-        let gate = Arc::new(FakeGate::allow());
+        let gate = Arc::new(FakeGate::new());
         let (addr, _shared, _handle) = start(
             trigger_config(target.address()),
             slow_ready_node(Duration::ZERO),
@@ -1386,7 +1538,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn failed_reacquire_after_idle_closes_the_session() {
         let target = Target::new(echo).await;
-        let gate = Arc::new(FakeGate::allow());
+        let gate = Arc::new(FakeGate::new());
         let (addr, _shared, _handle) = start(
             trigger_config(target.address()),
             slow_ready_node(Duration::ZERO),
@@ -1400,9 +1552,9 @@ mod tests {
         let mut out = [0u8; 1];
         client.read_exact(&mut out).await.expect("echo a");
         wait_until(|| gate.releases() >= 1).await;
-        // The idle release freed the claim; a rejecting gate ends the
+        // The idle release freed the claim; a denying gate ends the
         // session on the next byte without forwarding it.
-        gate.reject_next("cannot be verified");
+        gate.deny_acquires(1, "cannot be verified");
         client.write_all(b"b").await.expect("write");
         client.flush().await.expect("flush");
         let out = read_all(&mut client).await;
@@ -1463,7 +1615,7 @@ mod tests {
     async fn client_abort_ends_the_session_and_closes_the_gauge() {
         metrics::init();
         let target = Target::new(echo).await;
-        let gate = Arc::new(FakeGate::allow());
+        let gate = Arc::new(FakeGate::new());
         let (addr, _shared, _handle) = start(
             trigger_config(target.address()),
             slow_ready_node(Duration::ZERO),
@@ -1489,7 +1641,7 @@ mod tests {
         // sessions, whose RAII guards release the claim exactly once.
         metrics::init();
         let target = Target::new(echo).await;
-        let gate = Arc::new(FakeGate::allow());
+        let gate = Arc::new(FakeGate::new());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1522,9 +1674,14 @@ mod tests {
         // The session is up; shut the listener down and let it drain.
         stop_tx.send(()).expect("signal");
         handle.await.expect("listener task").expect("clean outcome");
-        assert_eq!(gate.releases(), 1);
+        // The cancelled session cannot await its release: the keeper handed
+        // the claim to the retry queue, which releases it.
+        wait_until(|| gate.releases() >= 1).await;
         assert_eq!(gate.acquires(), 1);
         assert!(gauge_zero(&addr.to_string()));
+        // The listener reconciled the gate once at shutdown, with the final
+        // live count (zero: the session is gone).
+        assert!(gate.reconciles().contains(&(String::from("desktop"), 0)));
         // The cancelled session must not leave detached pumps behind: the
         // client sees the connection end (EOF or reset), and bytes it sends
         // afterwards can never re-acquire a claim (acquires stays 1).
