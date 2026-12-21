@@ -1045,7 +1045,7 @@ async fn serve_connection(shared: Shared, session: Arc<Session>, mut stream: Tcp
 /// shared by several listeners of one process.
 async fn run_listener(
     listener: tokio::net::TcpListener,
-    shared: Shared,
+    mut shared: Shared,
     drain: std::time::Duration,
     mut shutdown: impl std::future::Future<Output = ()> + Unpin,
 ) -> Result<(), String> {
@@ -1105,8 +1105,12 @@ async fn run_listener(
     for handle in remaining {
         let _ = handle.await;
     }
-    // One last reconcile at shutdown: the drained sessions are gone and the
-    // gate repairs its durable state to the final live count.
+    // Let the queued claim releases finish for up to the gate timeout (a
+    // timeout is not fatal: the workers keep running, bounded by the retry
+    // deadline), then reconcile the gate once with the final live count —
+    // the drained sessions are gone and the queue settled, so the count is
+    // stable when the gate hears it.
+    shared.release.shutdown(shared.timing().gate_timeout).await;
     reconcile_gate(&shared).await;
     outcome
 }
@@ -2399,6 +2403,76 @@ mod tests {
             gate.acquires(),
             1,
             "no pump may outlive the cancelled session and re-acquire"
+        );
+    }
+
+    /// The timing of the shutdown-queue tests: the gate timeout stays short
+    /// so a stuck release cannot wedge the listener shutdown for long; the
+    /// session never idles (the claim survives until the drain cancels it)
+    /// and the periodic reconcile never fires (only the final one runs).
+    fn shutdown_timing() -> Timing {
+        Timing {
+            idle_timeout: Duration::from_secs(3600),
+            gate_timeout: Duration::from_millis(300),
+            reconcile_interval: Duration::from_secs(3600),
+            ..timing()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_shutdown_waits_for_the_release_queue_but_not_forever() {
+        // The session is cancelled by the drain while its release hangs at
+        // the gate: the keeper hands the claim to the retry queue, whose
+        // worker cannot finish it. The listener's shutdown must bound its
+        // wait (the gate timeout), not drop the claim (the detached worker
+        // keeps it, reported by the depth gauge) and not hang forever.
+        metrics::init();
+        let target = Target::new(echo).await;
+        let gate = FakeGate::new();
+        // Every release attempt hangs: the worker cannot finish within the
+        // test (it is bounded by the retry deadline, not by the shutdown).
+        gate.hang_releases(1000);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let listen = addr.to_string();
+        let mut config = trigger_config(target.address());
+        config.listen = listen.clone();
+        let shared = Shared::new(
+            config,
+            slow_ready_node(Duration::ZERO),
+            Arc::new(InMemoryActivity::new()),
+            Arc::new(gate.clone()),
+        );
+        *shared.timing.lock().unwrap() = shutdown_timing();
+        let shared_for_test = shared.clone();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let shutdown = Box::pin(async move {
+            let _ = stop_rx.await;
+        });
+        let handle = tokio::spawn(async move {
+            run_listener(listener, shared, Duration::ZERO, shutdown).await
+        });
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client.write_all(b"stuck").await.expect("write");
+        client.flush().await.expect("flush");
+        let mut out = [0u8; 5];
+        client.read_exact(&mut out).await.expect("echo");
+        // The drain cancels the session: the keeper queues the claim and the
+        // worker's release hangs. The shutdown wait is bounded by the gate
+        // timeout (300 ms here) and then ends; the listener completes.
+        stop_tx.send(()).expect("signal");
+        handle.await.expect("listener task").expect("clean outcome");
+        // The claim was not dropped by the shutdown: the detached worker
+        // still holds it and the depth gauge reports the queue.
+        assert_eq!(shared_for_test.release.pending(), 1);
+        assert_eq!(
+            metrics::tcp_metric_line("wol_proxy_tcp_release_queue_depth", &listen),
+            Some(format!(
+                "wol_proxy_tcp_release_queue_depth{{listen=\"{listen}\"}} 1"
+            ))
         );
     }
 

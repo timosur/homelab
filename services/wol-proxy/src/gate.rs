@@ -12,10 +12,13 @@
 //!   (bounded by the gate timeout);
 //! - a failing release — or a release whose awaiting task was cancelled
 //!   (mid-release included) — falls back to [`ReleaseQueue`]: a
-//!   gate-owned mpsc channel whose worker retries the release with backoff
-//!   until it succeeds, so cancellation never loses a release.
+//!   gate-owned retry queue whose per-claim workers retry with backoff
+//!   until the release succeeds, the gate denies it (a policy decision: the
+//!   claim is dropped and the periodic reconcile heals the durable state) or
+//!   the retry deadline passes, so cancellation never loses a release and no
+//!   claim is retried forever.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -102,71 +105,239 @@ impl SessionGate for AlwaysAllowGate {
     }
 }
 
-/// Initial and maximum backoff between release retries of the
+/// Initial and maximum backoff between release retries of a
 /// [`ReleaseQueue`] worker.
 const RELEASE_RETRY_INITIAL: Duration = Duration::from_millis(50);
 const RELEASE_RETRY_MAX: Duration = Duration::from_secs(2);
+/// How long a queued claim release is retried before it is given up on: the
+/// claim is dropped (the next reconcile heals the gate's durable state) and
+/// the error is logged.
+pub const RELEASE_RETRY_DEADLINE: Duration = Duration::from_secs(300);
+/// How many queued claim releases run at the same time.
+const RELEASE_CONCURRENCY: usize = 8;
 
-/// Last-resort release path: claims handed to this queue are released by a
-/// worker task with retry and backoff, so a cancelled session task (whose
-/// `Drop` cannot await) never loses a release.
+/// Last-resort release path: claims handed to this queue are released by
+/// retry workers with backoff, so a cancelled session task (whose `Drop`
+/// cannot await) never loses a release.
+///
+/// A supervisor task receives the queued claims and spawns one bounded task
+/// per claim (at most [`RELEASE_CONCURRENCY`] at a time; the supervisor never
+/// blocks on a worker, so the queue keeps receiving). A worker retries until
+/// the release succeeds, the gate denies it (a policy decision — the claim is
+/// dropped, the periodic reconcile heals the durable state) or
+/// [`RELEASE_RETRY_DEADLINE`] passes (logged and dropped). Every attempt is
+/// bounded by the gate timeout.
+///
+/// At shutdown `drop_sender` stops the intake and `shutdown` lets the workers
+/// finish for up to the gate timeout; claims still queued or in flight are
+/// *not* dropped — their workers keep running (detached) until they succeed
+/// or give up, bounded by the retry deadline.
 #[derive(Clone)]
 pub struct ReleaseQueue {
-    tx: tokio::sync::mpsc::UnboundedSender<SessionClaim>,
+    /// The sender half of the intake channel; taken at shutdown (the
+    /// channel then closes once every `Shared` clone is gone — the listener
+    /// owns the last one at its shutdown tail — and the supervisor's intake
+    /// ends). `None` afterwards: `queue` logs and drops.
+    tx: Option<tokio::sync::mpsc::UnboundedSender<SessionClaim>>,
+    state: Arc<QueueState>,
 }
 
 impl ReleaseQueue {
-    /// Spawn the retry worker for `gate`. Every release attempt is bounded by
-    /// `gate_timeout`; a failed attempt is retried with exponential backoff
-    /// (counted by `metrics.release_retry`).
+    /// Spawn the supervisor and the per-claim release workers for `gate`.
     pub fn spawn(
         gate: Arc<dyn SessionGate>,
         gate_timeout: Duration,
         metrics: TcpMetricsHandle,
     ) -> ReleaseQueue {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionClaim>();
-        tokio::spawn(async move {
-            while let Some(claim) = rx.recv().await {
-                let mut backoff = RELEASE_RETRY_INITIAL;
-                loop {
-                    match tokio::time::timeout(gate_timeout, gate.release(claim.clone())).await {
-                        Ok(Ok(())) => break,
-                        Ok(Err(err)) => {
-                            metrics.release_retry();
-                            tracing::warn!(
-                                claim = %claim.id(),
-                                error = %err,
-                                "the queued claim release failed; retrying"
-                            );
-                        }
-                        Err(_) => {
-                            metrics.release_retry();
-                            tracing::warn!(
-                                claim = %claim.id(),
-                                timeout_seconds = gate_timeout.as_secs(),
-                                "the queued claim release timed out; retrying"
-                            );
-                        }
-                    }
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(RELEASE_RETRY_MAX);
-                }
-            }
+        let state = Arc::new(QueueState {
+            pending: StdMutex::new(0),
+            drained: tokio::sync::Notify::new(),
+            metrics: metrics.clone(),
         });
-        ReleaseQueue { tx }
+        let state_supervisor = Arc::clone(&state);
+        tokio::spawn(async move {
+            let semaphore = Arc::new(tokio::sync::Semaphore::new(RELEASE_CONCURRENCY));
+            while let Some(claim) = rx.recv().await {
+                // The permit is acquired inside the worker task: the intake
+                // never blocks on a worker, so the queue keeps receiving.
+                let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
+                    break;
+                };
+                let state = Arc::clone(&state_supervisor);
+                let gate = Arc::clone(&gate);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    release_with_retry(gate, gate_timeout, state.metrics.clone(), claim).await;
+                    state.leave();
+                });
+            }
+            // The intake is closed: the workers finish detached, bounded by
+            // the retry deadline. Waiting for them here would couple the
+            // listener's shutdown to that deadline; `shutdown` waits.
+        });
+        ReleaseQueue {
+            tx: Some(tx),
+            state,
+        }
     }
 
-    /// Hand a claim to the retry worker. Callable from any thread and from
-    /// `Drop`; the queue is unbounded, so this only fails once the worker is
-    /// gone (process shutdown).
+    /// Hand a claim to the retry workers. Callable from any thread and from
+    /// `Drop`; the queue is unbounded, so this only fails once the queue is
+    /// closed at shutdown (claims queued before the close are still served).
+    /// A claim counts towards the queue depth (and the gauge) from this
+    /// moment on.
     pub fn queue(&self, claim: SessionClaim) {
+        // Counted before the send: a concurrent shutdown must see the claim
+        // as pending even if its send races the close.
+        self.state.enter();
         // Clone: the error path still logs the claim id after the move.
-        if self.tx.send(claim.clone()).is_err() {
+        let closed = self
+            .tx
+            .as_ref()
+            .is_none_or(|tx| tx.send(claim.clone()).is_err());
+        if closed {
+            self.state.leave();
             tracing::error!(
                 claim = %claim.id(),
                 "the claim release queue is closed; the release is lost"
             );
         }
+    }
+
+    /// Shutdown: stop the intake (the sender is dropped — the channel closes
+    /// with the last `Shared` clone, which the listener holds at its
+    /// shutdown tail) and wait — bounded by `timeout` — for the queued
+    /// claims to leave the queue (released or given up). A timeout is not
+    /// fatal: the remaining workers keep running detached, bounded by
+    /// [`RELEASE_RETRY_DEADLINE`]; aborting them would lose the releases.
+    /// An empty queue returns at once.
+    pub async fn shutdown(&mut self, timeout: Duration) {
+        self.tx = None;
+        if self.state.is_empty() {
+            return;
+        }
+        let drained = tokio::time::timeout(timeout, self.state.drained.notified());
+        if drained.await.is_err() {
+            tracing::warn!(
+                wait_seconds = timeout.as_secs(),
+                "the claim release queue did not drain in time; the remaining releases continue in the background"
+            );
+        }
+    }
+
+    /// The number of claims waiting for a release retry (the gauge depth).
+    #[cfg(test)]
+    pub fn pending(&self) -> usize {
+        self.state.pending()
+    }
+}
+
+/// The shared bookkeeping of one [`ReleaseQueue`]: the number of claims
+/// waiting for a release retry (queued but not yet released or given up),
+/// the drained signal and the metrics handle. The gauge is reported after
+/// every change.
+struct QueueState {
+    /// The queued claims: incremented when a claim is queued (channel
+    /// buffer included), decremented when its worker ends (released or
+    /// given up).
+    pending: StdMutex<usize>,
+    /// Notified when the last claim leaves the queue.
+    drained: tokio::sync::Notify,
+    metrics: TcpMetricsHandle,
+}
+
+impl QueueState {
+    fn enter(&self) {
+        let pending = {
+            let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
+            *pending += 1;
+            *pending
+        };
+        self.metrics.set_release_queue_depth(pending);
+    }
+
+    fn leave(&self) {
+        let pending = {
+            let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
+            *pending -= 1;
+            if *pending == 0 {
+                // The last claim left the queue. Notified under the lock:
+                // the `is_empty` check of `shutdown` and this notification
+                // cannot interleave, so a waiter never misses the wake-up.
+                self.drained.notify_one();
+            }
+            *pending
+        };
+        self.metrics.set_release_queue_depth(pending);
+    }
+
+    fn pending(&self) -> usize {
+        *self.pending.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pending() == 0
+    }
+}
+
+/// Retry one claim's release until it succeeds, the gate denies it (the
+/// claim is dropped; the periodic reconcile heals the durable state) or the
+/// retry deadline passes (logged and dropped). Every attempt is bounded by
+/// the gate timeout; failures and timeouts are counted by
+/// [`TcpMetricsHandle::release_retry`].
+async fn release_with_retry(
+    gate: Arc<dyn SessionGate>,
+    gate_timeout: Duration,
+    metrics: TcpMetricsHandle,
+    claim: SessionClaim,
+) {
+    let deadline = tokio::time::Instant::now() + RELEASE_RETRY_DEADLINE;
+    let mut backoff = RELEASE_RETRY_INITIAL;
+    loop {
+        match tokio::time::timeout(gate_timeout, gate.release(claim.clone())).await {
+            Ok(Ok(())) => {
+                tracing::debug!(claim = %claim.id(), "the queued claim release succeeded");
+                return;
+            }
+            Ok(Err(err @ GateError::Denied(_))) => {
+                // A policy decision: retrying would not change the outcome.
+                // The claim is dropped; the gate's next reconcile (periodic
+                // or at shutdown) heals its durable state.
+                tracing::warn!(
+                    claim = %claim.id(),
+                    error = %err,
+                    "the gate denied the queued claim release; dropping the claim (the reconcile heals the state)"
+                );
+                return;
+            }
+            Ok(Err(err)) => {
+                metrics.release_retry();
+                tracing::warn!(
+                    claim = %claim.id(),
+                    error = %err,
+                    "the queued claim release failed; retrying"
+                );
+            }
+            Err(_) => {
+                metrics.release_retry();
+                tracing::warn!(
+                    claim = %claim.id(),
+                    timeout_seconds = gate_timeout.as_secs(),
+                    "the queued claim release timed out; retrying"
+                );
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            tracing::error!(
+                claim = %claim.id(),
+                retry_seconds = RELEASE_RETRY_DEADLINE.as_secs(),
+                "the queued claim release outlived the retry deadline; dropping the claim (the reconcile heals the state)"
+            );
+            return;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(RELEASE_RETRY_MAX);
     }
 }
 
@@ -201,6 +372,9 @@ pub(crate) mod testutil {
         /// test waits for this to know the release is in flight before
         /// aborting the awaiting task).
         hung_releases: AtomicUsize,
+        /// The next N release attempts deny with `Unavailable` (the
+        /// give-up paths: the retry deadline and the `Denied` verdict).
+        deny_releases: StdMutex<usize>,
         /// Queued reasons for the next acquire calls to deny.
         deny_acquire: StdMutex<Vec<String>>,
         /// Recorded `(node, live)` pairs of every reconcile call.
@@ -254,6 +428,12 @@ pub(crate) mod testutil {
         /// How many release attempts consumed a queued hang and parked.
         pub fn hung_releases(&self) -> usize {
             self.state.hung_releases.load(Ordering::SeqCst)
+        }
+
+        /// Deny the next `count` release attempts with `Denied` (the
+        /// give-up path: the worker stops retrying).
+        pub fn deny_releases(&self, count: usize) {
+            *self.state.deny_releases.lock().unwrap() = count;
         }
 
         pub fn acquires(&self) -> usize {
@@ -337,6 +517,22 @@ pub(crate) mod testutil {
                     state.hung_releases.fetch_add(1, Ordering::SeqCst);
                     std::future::pending::<()>().await;
                     unreachable!("an abort of the awaiting task ends a hung release");
+                }
+                // Consume a queued denial (a policy decision): the worker
+                // must stop retrying.
+                let denied = {
+                    let mut pending = state.deny_releases.lock().unwrap();
+                    if *pending > 0 {
+                        *pending -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if denied {
+                    return Err(GateError::Denied(
+                        "the test gate denies this release".to_string(),
+                    ));
                 }
                 // Consume a queued failure when one is pending; after the
                 // queued failures the releases succeed (the retry tests).
@@ -425,6 +621,68 @@ mod tests {
             fake.release_attempts(),
             fake.releases()
         );
+    }
+
+    #[tokio::test]
+    async fn the_release_queue_gives_up_on_a_denied_release() {
+        // A `Denied` verdict is a policy decision: the worker stops at the
+        // first attempt (a retry would not change the outcome) and the claim
+        // is dropped — the next reconcile heals the gate's durable state.
+        let fake = FakeGate::new();
+        fake.deny_releases(1);
+        let gate: Arc<dyn SessionGate> = Arc::new(fake.clone());
+        let claim = gate.acquire("desktop").await.expect("acquire");
+        let mut queue = ReleaseQueue::spawn(
+            Arc::clone(&gate),
+            Duration::from_secs(5),
+            TcpMetricsHandle::new("test"),
+        );
+        queue.queue(claim);
+        // The single attempt settles and the queue drains.
+        queue.shutdown(Duration::from_secs(5)).await;
+        assert_eq!(
+            fake.release_attempts(),
+            1,
+            "a denied release must not be retried"
+        );
+        assert_eq!(queue.pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_release_queue_shutdown_waits_for_the_queued_release() {
+        // The first attempt fails; the retry succeeds after the backoff. The
+        // shutdown must not return while a claim is still queued.
+        let fake = FakeGate::new();
+        fake.fail_releases(1);
+        let gate: Arc<dyn SessionGate> = Arc::new(fake.clone());
+        let claim = gate.acquire("desktop").await.expect("acquire");
+        let mut queue = ReleaseQueue::spawn(
+            Arc::clone(&gate),
+            Duration::from_secs(5),
+            TcpMetricsHandle::new("test"),
+        );
+        queue.queue(claim);
+        queue.shutdown(Duration::from_secs(5)).await;
+        assert_eq!(fake.releases(), 1);
+        assert_eq!(fake.release_attempts(), 2);
+        assert_eq!(queue.pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_empty_release_queue_shuts_down_at_once() {
+        let fake = FakeGate::new();
+        let gate: Arc<dyn SessionGate> = Arc::new(fake.clone());
+        let mut queue = ReleaseQueue::spawn(
+            Arc::clone(&gate),
+            Duration::from_secs(5),
+            TcpMetricsHandle::new("test"),
+        );
+        // An empty queue has nothing to wait for: the shutdown returns
+        // immediately (a long timeout would otherwise hang the caller).
+        tokio::time::timeout(Duration::from_millis(100), queue.shutdown(Duration::from_secs(60)))
+            .await
+            .expect("the shutdown of an empty queue returns at once");
+        assert_eq!(queue.pending(), 0);
     }
 
     #[tokio::test]

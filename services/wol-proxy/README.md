@@ -174,7 +174,9 @@ expose it through an Ingress or `Service` of type `LoadBalancer`.
   `wol_proxy_tcp_bytes_forwarded_total` (counted only after a successful
   write), `wol_proxy_tcp_idle_releases_total`,
   `wol_proxy_tcp_reacquire_failures_total`,
-  `wol_proxy_tcp_release_retries_total` (labels: `listen`).
+  `wol_proxy_tcp_release_retries_total` (labels: `listen`),
+- `wol_proxy_tcp_release_queue_depth` (gauge: claims waiting for a release
+  retry, label `listen`).
 
 ## Host power guard
 

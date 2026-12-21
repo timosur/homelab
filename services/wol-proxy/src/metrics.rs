@@ -46,6 +46,7 @@ struct State {
     tcp_idle_releases: Family<TcpTrigger, Counter>,
     tcp_reacquire_failures: Family<TcpTrigger, Counter>,
     tcp_release_retries: Family<TcpTrigger, Counter>,
+    tcp_release_queue_depth: Family<TcpTrigger, Gauge>,
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
@@ -88,6 +89,7 @@ pub fn init() {
         let tcp_idle_releases = Family::<TcpTrigger, Counter>::default();
         let tcp_reacquire_failures = Family::<TcpTrigger, Counter>::default();
         let tcp_release_retries = Family::<TcpTrigger, Counter>::default();
+        let tcp_release_queue_depth = Family::<TcpTrigger, Gauge>::default();
         registry.register(
             "wol_proxy_tcp_active_sessions",
             "TCP trigger sessions currently open.",
@@ -128,6 +130,11 @@ pub fn init() {
             "TCP trigger claim releases retried after a failure or timeout.",
             tcp_release_retries.clone(),
         );
+        registry.register(
+            "wol_proxy_tcp_release_queue_depth",
+            "TCP trigger claims queued for a release retry.",
+            tcp_release_queue_depth.clone(),
+        );
         State {
             registry,
             attempts,
@@ -142,6 +149,7 @@ pub fn init() {
             tcp_idle_releases,
             tcp_reacquire_failures,
             tcp_release_retries,
+            tcp_release_queue_depth,
         }
     });
 }
@@ -278,6 +286,16 @@ impl TcpMetricsHandle {
             state.tcp_release_retries.get_or_create(&labels).inc();
         }
     }
+
+    /// The number of claims currently queued for a release retry.
+    pub fn set_release_queue_depth(&self, depth: usize) {
+        if let (Some(state), Some(labels)) = (state(), self.labels()) {
+            state
+                .tcp_release_queue_depth
+                .get_or_create(&labels)
+                .set(depth as i64);
+        }
+    }
 }
 
 /// Render all registered metrics in the Open Metrics text exposition format.
@@ -340,6 +358,7 @@ mod tests {
         handle.idle_release();
         handle.reacquire_failed();
         handle.release_retry();
+        handle.set_release_queue_depth(3);
         let body = render().unwrap();
         for name in [
             "wol_proxy_tcp_accepted_total",
@@ -354,6 +373,15 @@ mod tests {
         }
         // The active-session gauge keeps its bare name (no suffix).
         assert!(body.contains("wol_proxy_tcp_active_sessions{"));
+        // The release-queue depth gauge is exported with its bare name and
+        // the value just set.
+        assert!(body.contains("wol_proxy_tcp_release_queue_depth{"));
+        assert!(
+            body.lines()
+                .any(|line| line.starts_with("wol_proxy_tcp_release_queue_depth{")
+                    && line.ends_with(" 3")),
+            "{body}"
+        );
     }
 
     #[test]
