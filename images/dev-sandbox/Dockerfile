@@ -17,17 +17,21 @@ COPY --from=uv /uv /uvx /usr/local/bin/
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
+        aardvark-dns \
         ansible \
         build-essential \
         ca-certificates \
         curl \
+        e2fsprogs \
         file \
         git \
         gnupg \
         locales \
+        nftables \
         openssh-client \
         openssh-server \
         pinentry-curses \
+        podman \
         procps \
         python3 \
         python3-venv \
@@ -63,6 +67,20 @@ RUN apt-get update \
     && echo '0403a88ae20913d11b10a2467b50087721fea7581736da6b9d3992f5357fe54b  /tmp/helm.tar.gz' | sha256sum --check \
     && tar --extract --gzip --file /tmp/helm.tar.gz --strip-components=1 --directory /usr/local/bin linux-amd64/helm \
     && rm /tmp/helm.tar.gz \
+    && curl --fail --location --silent --show-error \
+        --output /usr/local/bin/kind \
+        https://github.com/kubernetes-sigs/kind/releases/download/v0.31.0/kind-linux-amd64 \
+    && echo 'eb244cbafcc157dff60cf68693c14c9a75c4e6e6fedaf9cd71c58117cb93e3fa  /usr/local/bin/kind' | sha256sum --check \
+    && chmod 0755 /usr/local/bin/kind \
+    # Point Podman, Docker clients (testcontainers) and kind at the rootful Podman
+    # socket the entrypoint starts in sandboxes with nested containers enabled.
+    && printf '%s\n' \
+        'if [ -S /run/podman/podman.sock ]; then' \
+        '    export CONTAINER_HOST=unix:///run/podman/podman.sock' \
+        '    export DOCKER_HOST=unix:///run/podman/podman.sock' \
+        '    export KIND_EXPERIMENTAL_PROVIDER=podman' \
+        'fi' \
+        >> /etc/zsh/zshenv \
     && groupadd --gid 1000 dev \
     && useradd --uid 1000 --gid 1000 --create-home --shell /usr/bin/zsh dev \
     && usermod --password '*' dev \

@@ -7,7 +7,7 @@ passwordless `sudo`) per connection. It deliberately contains no personal
 credentials, Kubernetes configuration, Git configuration, or SSH host keys.
 
 The image provides OpenSSH (public-key auth only, no passwords or root login),
-Git, GnuPG (pinentry-curses), zsh (the `dev` login shell), Homebrew build prerequisites, Python and uv, Node.js, kubectl, Kustomize, Helm, and Ansible. `/etc/dev-sandbox` marks the image for the personal dotfiles, and `/home/linuxbrew` is mounted from a persistent hostPath so Linuxbrew survives pod restarts. kubectl,
+Git, GnuPG (pinentry-curses), zsh (the `dev` login shell), Homebrew build prerequisites, Python and uv, Node.js, kubectl, Kustomize, Helm, Ansible, Podman, and kind. `/etc/dev-sandbox` marks the image for the personal dotfiles, and `/home/linuxbrew` is mounted from a persistent hostPath so Linuxbrew survives pod restarts. kubectl,
 Kustomize and Helm are pinned by checksum, so the image is amd64-only.
 
 SSH host keys are not baked in: the entrypoint (`entrypoint.sh`) generates an
@@ -22,3 +22,19 @@ validates the image on pull requests (tooling, key-only SSH config, no
 publishes amd64 images to `ghcr.io/timosur/homelab/dev-sandbox` on `main`. After
 a reviewed main-branch publish, copy the reported immutable digest into the
 sandbox manifests; never deploy the mutable `latest` tag.
+
+
+## Nested containers (Podman, kind)
+
+With `DEV_SANDBOX_CONTAINERS=1` and a privileged pod (Kata with containerd
+`privileged_without_host_devices`, so privilege stays inside the VM), the
+entrypoint creates `/dev/loop*` and `/dev/kmsg`, loop-mounts an ext4 image
+(`/var/lib/dev-sandbox/containers/storage.img`, sparse, size
+`DEV_SANDBOX_CONTAINERS_SIZE`, default 30G) as Podman storage (overlayfs refuses
+virtio-fs as an upper layer), delegates the cgroup v2 controllers, and starts a
+rootful Podman API socket at `/run/podman/podman.sock` (group `dev`). zsh exports
+`CONTAINER_HOST`, `DOCKER_HOST`, and `KIND_EXPERIMENTAL_PROVIDER=podman` when the
+socket exists, so `podman`, testcontainers, and `kind` work as `dev`.
+
+Delegating cgroups moves every process out of the container's root cgroup, which
+makes `kubectl exec` fail with `EUCLEAN`; use SSH.
