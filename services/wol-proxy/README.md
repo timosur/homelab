@@ -148,6 +148,21 @@ Restrict access at the network layer: a NetworkPolicy that only allows the
 monitoring namespace (or the kubelet node subnet) to the admin port, and never
 expose it through an Ingress or `Service` of type `LoadBalancer`.
 
+### Metrics
+
+`/metrics` exposes the Open Metrics registry (prometheus-client appends the
+`_total` suffix to counters, so the exported names are):
+
+- `wol_proxy_wake_attempts_total`, `wol_proxy_wake_failures_total`,
+  `wol_proxy_wake_success_total` (counters, labels `node`, `method`),
+- `wol_proxy_node_phase` (gauge: 0 sleeping, 1 waking, 2 ready),
+- `wol_proxy_tcp_active_sessions` (gauge, label `listen`),
+- `wol_proxy_tcp_accepted_total`, `wol_proxy_tcp_rejected_total`,
+  `wol_proxy_tcp_wake_timeouts_total`,
+  `wol_proxy_tcp_bytes_forwarded_total` (counted only after a successful
+  write), `wol_proxy_tcp_idle_releases_total`,
+  `wol_proxy_tcp_reacquire_failures_total` (labels: `listen`).
+
 ## Host power guard
 
 The host-side power guard (`host/power_guard.py`, `host/power_command.sh`) is

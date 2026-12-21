@@ -252,6 +252,7 @@ impl Session {
             return false;
         }
         self.release_claim();
+        self.shared.metrics.idle_release();
         tracing::info!(
             node = %self.shared.node.name(),
             peer = %self.peer,
@@ -544,11 +545,11 @@ async fn pump(
                 // Every byte, keepalives included, is activity: it touches
                 // the idle clock and the node's activity tracker.
                 session.touch();
-                session.shared.metrics.bytes(n as u64);
                 // After an idle release the next byte re-acquires the claim
                 // before it is forwarded; a failed re-acquire ends the
                 // session without forwarding.
                 if session.ensure_claim().await.is_err() {
+                    session.shared.metrics.reacquire_failed();
                     return false;
                 }
                 if writer.write_all(&buf[..n]).await.is_err() {
@@ -557,6 +558,9 @@ async fn pump(
                 if writer.flush().await.is_err() {
                     return false;
                 }
+                // Counted only after the write succeeded: a failed write
+                // forwarded nothing.
+                session.shared.metrics.bytes(n as u64);
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return false,

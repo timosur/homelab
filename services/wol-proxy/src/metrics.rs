@@ -43,6 +43,8 @@ struct State {
     tcp_rejected: Family<TcpTrigger, Counter>,
     tcp_wake_timeouts: Family<TcpTrigger, Counter>,
     tcp_bytes: Family<TcpTrigger, Counter>,
+    tcp_idle_releases: Family<TcpTrigger, Counter>,
+    tcp_reacquire_failures: Family<TcpTrigger, Counter>,
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
@@ -82,6 +84,8 @@ pub fn init() {
         let tcp_rejected = Family::<TcpTrigger, Counter>::default();
         let tcp_wake_timeouts = Family::<TcpTrigger, Counter>::default();
         let tcp_bytes = Family::<TcpTrigger, Counter>::default();
+        let tcp_idle_releases = Family::<TcpTrigger, Counter>::default();
+        let tcp_reacquire_failures = Family::<TcpTrigger, Counter>::default();
         registry.register(
             "wol_proxy_tcp_active_sessions",
             "TCP trigger sessions currently open.",
@@ -104,8 +108,18 @@ pub fn init() {
         );
         registry.register(
             "wol_proxy_tcp_bytes_forwarded",
-            "TCP trigger bytes forwarded in both directions.",
+            "TCP trigger bytes forwarded in both directions (counted after a successful write).",
             tcp_bytes.clone(),
+        );
+        registry.register(
+            "wol_proxy_tcp_idle_releases",
+            "TCP trigger claims released because the session went idle.",
+            tcp_idle_releases.clone(),
+        );
+        registry.register(
+            "wol_proxy_tcp_reacquire_failures",
+            "TCP trigger bytes not forwarded because the claim re-acquire failed.",
+            tcp_reacquire_failures.clone(),
         );
         State {
             registry,
@@ -118,6 +132,8 @@ pub fn init() {
             tcp_rejected,
             tcp_wake_timeouts,
             tcp_bytes,
+            tcp_idle_releases,
+            tcp_reacquire_failures,
         }
     });
 }
@@ -225,10 +241,26 @@ impl TcpMetricsHandle {
         }
     }
 
-    /// Bytes forwarded in either direction.
+    /// Bytes forwarded in either direction, counted only after the write
+    /// succeeded (a failed write forwards nothing).
     pub fn bytes(&self, count: u64) {
         if let (Some(state), Some(labels)) = (state(), self.labels()) {
             state.tcp_bytes.get_or_create(&labels).inc_by(count);
+        }
+    }
+
+    /// A session's claim was released because it went idle.
+    pub fn idle_release(&self) {
+        if let (Some(state), Some(labels)) = (state(), self.labels()) {
+            state.tcp_idle_releases.get_or_create(&labels).inc();
+        }
+    }
+
+    /// A forwarded byte could not re-acquire the claim (after an idle
+    /// release); the session ends without forwarding it.
+    pub fn reacquire_failed(&self) {
+        if let (Some(state), Some(labels)) = (state(), self.labels()) {
+            state.tcp_reacquire_failures.get_or_create(&labels).inc();
         }
     }
 }
@@ -277,6 +309,34 @@ mod tests {
         assert!(body.contains("wol_proxy_wake_success_total"), "{body}");
         assert!(body.contains("wol_proxy_node_phase"), "{body}");
         assert!(body.contains(r#"node="desktop""#), "{body}");
+    }
+
+    #[test]
+    fn tcp_counters_export_with_the_total_suffix() {
+        // prometheus-client appends `_total` to counter families (Open
+        // Metrics convention); the README lists the exported names.
+        init();
+        let handle = TcpMetricsHandle::new("127.0.0.1:2222");
+        handle.session_open();
+        handle.accepted();
+        handle.rejected();
+        handle.wake_timeout();
+        handle.bytes(10);
+        handle.idle_release();
+        handle.reacquire_failed();
+        let body = render().unwrap();
+        for name in [
+            "wol_proxy_tcp_accepted_total",
+            "wol_proxy_tcp_rejected_total",
+            "wol_proxy_tcp_wake_timeouts_total",
+            "wol_proxy_tcp_bytes_forwarded_total",
+            "wol_proxy_tcp_idle_releases_total",
+            "wol_proxy_tcp_reacquire_failures_total",
+        ] {
+            assert!(body.contains(name), "{name} missing from: {body}");
+        }
+        // The active-session gauge keeps its bare name (no suffix).
+        assert!(body.contains("wol_proxy_tcp_active_sessions{"));
     }
 
     #[test]
