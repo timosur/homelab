@@ -206,11 +206,7 @@ impl ReleaseQueue {
         gate_mutex: Arc<tokio::sync::Mutex<()>>,
     ) -> ReleaseQueue {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionClaim>();
-        let state = Arc::new(QueueState {
-            pending: StdMutex::new(0),
-            drained: tokio::sync::Notify::new(),
-            metrics: metrics.clone(),
-        });
+        let state = Arc::new(QueueState::new(metrics.clone()));
         let state_supervisor = Arc::clone(&state);
         // Shared with every worker: each reads the live gate timeout per attempt.
         let gate_timeout: Arc<dyn Fn() -> Duration + Send + Sync> = Arc::new(gate_timeout);
@@ -284,8 +280,28 @@ impl ReleaseQueue {
         if self.state.is_empty() {
             return;
         }
-        let drained = tokio::time::timeout(timeout, self.state.drained.notified());
-        if drained.await.is_err() {
+        // Wait on the *current* queue depth, not a one-shot event: a claim
+        // that leaves the queue (crossing to zero) before this point still
+        // unblocks the wait, because the `watch` channel always holds the
+        // latest depth. `changed()` resolves at once when the current value
+        // is already zero; otherwise it resolves when the depth next changes
+        // (every `leave` publishes), and the loop re-checks the value rather
+        // than trusting a single wake-up.
+        let mut rx = self.state.drained.subscribe();
+        let drained = tokio::time::timeout(timeout, async {
+            loop {
+                if *rx.borrow_and_update() == 0 {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    // The sender is gone: the queue is closed and no further
+                    // depth change can arrive.
+                    return;
+                }
+            }
+        })
+        .await;
+        if drained.is_err() {
             tracing::warn!(
                 wait_seconds = timeout.as_secs(),
                 "the claim release queue did not drain in time; the remaining releases continue in the background"
@@ -309,12 +325,25 @@ struct QueueState {
     /// buffer included), decremented when its worker ends (released or
     /// given up).
     pending: StdMutex<usize>,
-    /// Notified when the last claim leaves the queue.
-    drained: tokio::sync::Notify,
+    /// The live queue depth, published on every change. A `watch` channel
+    /// (not a one-shot `Notify`): `shutdown` waits on the *current* value, so
+    /// a claim that leaves the queue before `shutdown` starts waiting still
+    /// unblocks it — a `Notify` permit raised before the waiter registered
+    /// would be missed and the shutdown would stall until its timeout.
+    drained: tokio::sync::watch::Sender<usize>,
     metrics: TcpMetricsHandle,
 }
 
 impl QueueState {
+    fn new(metrics: TcpMetricsHandle) -> QueueState {
+        let (drained, _) = tokio::sync::watch::channel(0usize);
+        QueueState {
+            pending: StdMutex::new(0),
+            drained,
+            metrics,
+        }
+    }
+
     fn enter(&self) {
         let pending = {
             let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
@@ -322,21 +351,23 @@ impl QueueState {
             *pending
         };
         self.metrics.set_release_queue_depth(pending);
+        // Published under the same lock as the count: a reader sees a depth
+        // consistent with the counter, and the last `leave` always publishes
+        // the zero the shutdown waits for. `send_replace` (not `send`): the
+        // value must update even when no receiver is subscribed yet (the
+        // shutdown subscribes after the queue was filled), which `send`
+        // refuses when the receiver count is zero.
+        self.drained.send_replace(pending);
     }
 
     fn leave(&self) {
         let pending = {
             let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
             *pending -= 1;
-            if *pending == 0 {
-                // The last claim left the queue. Notified under the lock:
-                // the `is_empty` check of `shutdown` and this notification
-                // cannot interleave, so a waiter never misses the wake-up.
-                self.drained.notify_one();
-            }
             *pending
         };
         self.metrics.set_release_queue_depth(pending);
+        self.drained.send_replace(pending);
     }
 
     fn pending(&self) -> usize {
@@ -870,6 +901,64 @@ mod tests {
         .await
         .expect("the shutdown of an empty queue returns at once");
         assert_eq!(queue.pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_shutdown_waits_for_a_claim_queued_after_an_earlier_zero_crossing() {
+        // The stale-permit regression: a claim drains to zero (an "earlier
+        // zero-crossing") and only then is another claim queued. The shutdown
+        // must still wait for the second claim — a one-shot "drained" signal
+        // raised by the first crossing must not let the shutdown skip the
+        // wait (with a `Notify`, the permit stored by the first crossing would
+        // be consumed by the shutdown's first `notified()` and it would return
+        // at once with the second claim still queued). The second claim's
+        // release hangs, so the shutdown can only finish by waiting out its
+        // timeout: that it does prove the wait was not skipped.
+        let fake = FakeGate::new();
+        let gate: Arc<dyn SessionGate> = Arc::new(fake.clone());
+        let claim_a = gate.acquire("desktop").await.expect("acquire A");
+        let mut queue = ReleaseQueue::spawn(
+            Arc::clone(&gate),
+            || Duration::from_secs(5),
+            TcpMetricsHandle::new("test"),
+            Arc::new(tokio::sync::Mutex::new(())),
+        );
+        // The first claim drains to zero: the earlier zero-crossing.
+        queue.queue(claim_a);
+        for _ in 0..200 {
+            if queue.pending() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            queue.pending(),
+            0,
+            "the first claim must drain before the test proceeds"
+        );
+
+        // A second claim whose release never completes: the queue stays at
+        // depth one for the whole shutdown.
+        fake.hang_releases(1);
+        let claim_b = gate.acquire("desktop").await.expect("acquire B");
+        queue.queue(claim_b);
+        assert_eq!(queue.pending(), 1);
+
+        // The shutdown must wait out its timeout (the second claim is still
+        // pending), not return at once on the earlier crossing's signal.
+        let timeout = Duration::from_millis(600);
+        let start = std::time::Instant::now();
+        queue.shutdown(timeout).await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "the shutdown skipped the wait for the pending claim (returned after {elapsed:?})"
+        );
+        assert_eq!(
+            queue.pending(),
+            1,
+            "the hung claim is still queued after the shutdown"
+        );
     }
 
     #[tokio::test]

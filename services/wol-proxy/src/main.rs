@@ -30,8 +30,23 @@ use config::Config;
 use node::Node;
 
 /// After the configured drain timeout, a TCP trigger that still runs is
-/// force-stopped; the grace period covers its cleanup.
-const HARD_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+/// force-stopped; the grace period covers its cleanup. The grace must cover
+/// the listener's shutdown tail — the bounded wait for the release queue,
+/// which is one gate timeout — plus a margin, so a trigger is never cut off
+/// mid-cleanup. Derived from the config (the largest gate timeout of any TCP
+/// trigger, doubled for the overall gate-call budget, plus one second)
+/// instead of a fixed value: a gate timeout larger than the old fixed grace
+/// would otherwise make the tail outlast it and lose queued releases.
+fn hard_stop_grace(config: &Config) -> std::time::Duration {
+    let max_gate_timeout = config
+        .triggers
+        .iter()
+        .filter_map(|trigger| trigger.tcp.as_ref())
+        .map(|tcp| tcp.gate_timeout_seconds)
+        .max()
+        .unwrap_or(config::default_gate_timeout());
+    std::time::Duration::from_secs(max_gate_timeout * 2 + 1)
+}
 
 #[derive(Parser)]
 #[command(name = "wol-proxy", version, about = "Wake-on-LAN proxy")]
@@ -149,6 +164,11 @@ async fn serve(path: &Path) -> Result<(), String> {
                 shutdown.drain_timeout_seconds
             }),
     );
+    // The force-stop grace covers each listener's shutdown tail (the bounded
+    // wait for its release queue, one gate timeout) plus a margin; derived
+    // from the config so a large gate timeout is not cut off by a fixed
+    // grace.
+    let hard_stop_grace = hard_stop_grace(&config);
     for trigger in &config.triggers {
         if let Some(http_config) = trigger.http.as_ref() {
             let activity = activity.clone();
@@ -238,10 +258,11 @@ async fn serve(path: &Path) -> Result<(), String> {
             _ = shutdown_rx.recv() => {
                 // The listeners saw the signal too: the admin server stays up
                 // while the TCP sessions drain, then everything stops. A stuck
-                // session cannot outlive the drain by more than 5 seconds.
+                // session cannot outlive the drain by more than the grace,
+                // which covers the listener's shutdown tail.
                 http_triggers.abort_all();
                 while http_triggers.join_next().await.is_some() {}
-                let drain_done = tokio::time::timeout(drain + HARD_STOP_GRACE, async {
+                let drain_done = tokio::time::timeout(drain + hard_stop_grace, async {
                     while tcp_triggers.join_next().await.is_some() {}
                 })
                 .await;

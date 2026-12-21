@@ -228,7 +228,7 @@ fn default_flush_timeout() -> u64 {
     10
 }
 
-fn default_gate_timeout() -> u64 {
+pub fn default_gate_timeout() -> u64 {
     10
 }
 
