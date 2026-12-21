@@ -287,8 +287,7 @@ impl Session {
     /// buffering client bytes meanwhile. Bytes over `maxBufferBytes` stop
     /// being read so TCP applies backpressure instead of dropping data; the
     /// buffered bytes are flushed to the target in order before the pipe
-    /// starts. A client disconnect aborts the wait (the shared wake keeps
-    /// running for the other clients).
+    /// starts. A client disconnect ends the session and aborts the wait.
     async fn connect_watching_client(
         &self,
         stream: &mut TcpStream,
@@ -303,13 +302,15 @@ impl Session {
         let mut buffer: Vec<u8> = Vec::new();
         let mut scratch = [0u8; WAIT_READ_CHUNK];
 
-        // The wait runs in its own task: a client disconnect or a cancelled
-        // session task drops the join handle without aborting the shared
-        // wake, whose outcome the other clients still need. The boxed outer
-        // future adds the hard budget of the whole wait (it must not block
-        // on a slow `Node::wake` chain); the task's own deadline ends its
-        // reachability polling.
-        let wait = tokio::spawn(async move {
+        // The wait runs in its own task; the `AbortOnDrop` guard aborts it
+        // when this session ends (client disconnect, cancelled session,
+        // budget used up), so no wait task outlives its session. A wake a
+        // client gave up on is harmless: `Node` releases its joiners with
+        // `WakeError::Interrupted` and the next caller wakes the node
+        // again. The boxed outer future adds the hard budget of the whole
+        // wait (it must not block on a slow `Node::wake` chain); the task's
+        // own deadline ends its reachability polling.
+        let mut wait = AbortOnDrop(tokio::spawn(async move {
             let deadline = tokio::time::Instant::now() + wake_timeout;
             // Probe first; once the target refuses and the budget remains,
             // wake the node (single-flight) and poll until the deadline.
@@ -340,9 +341,11 @@ impl Session {
                 // client sees the same "not reachable" rejection.
                 Err(WakeError::Timeout(_) | WakeError::Interrupted) => Err(Wait::Timeout),
             }
-        });
+        }));
         // Boxed so the select below can re-poll it across loop iterations.
-        let mut wait: WaitFuture = Box::pin(tokio::time::timeout(wake_timeout, wait));
+        // Declared after the guard so it is dropped (and the borrow of the
+        // handle released) before the guard aborts it.
+        let mut wait: WaitFuture<'_> = Box::pin(tokio::time::timeout(wake_timeout, &mut wait.0));
         let metrics = self.shared.metrics.clone();
         let node_name = self.shared.node.name().to_string();
 
@@ -354,22 +357,13 @@ impl Session {
             let full = buffer.len() >= config.max_buffer_bytes;
             tokio::select! {
                 outcome = &mut wait => break match outcome {
-                    // The hard wake budget ran out.
-                    Err(_) => {
+                    // The hard wake budget ran out, or the wait task's own
+                    // deadline ended its polling: one rejection, one counter.
+                    Err(_) | Ok(Ok(Err(Wait::Timeout))) => {
                         metrics.wake_timeout();
-                        Err(ServeErr::Timeout(format!(
-                            "wol-proxy: {node_name} did not become reachable within {}s",
-                            config.wake_timeout_seconds
-                        )))
+                        Err(wake_timeout_reject(&config, &node_name))
                     }
                     Ok(Ok(Ok(stream))) => Ok((stream, std::mem::take(&mut buffer))),
-                    Ok(Ok(Err(Wait::Timeout))) => {
-                        metrics.wake_timeout();
-                        Err(ServeErr::Timeout(format!(
-                            "wol-proxy: {node_name} did not become reachable within {}s",
-                            config.wake_timeout_seconds
-                        )))
-                    }
                     Ok(Ok(Err(Wait::Failed(reason)))) => Err(ServeErr::Reject(format!(
                         "wol-proxy: failed to wake {node_name}: {reason}"
                     ))),
@@ -391,6 +385,26 @@ impl Session {
     }
 }
 
+/// The rejection the client sees when the node did not become reachable
+/// within the wake budget: the outer hard timeout and the wait task's own
+/// deadline produce the same message.
+fn wake_timeout_reject(config: &TcpTriggerConfig, node_name: &str) -> ServeErr {
+    ServeErr::Timeout(format!(
+        "wol-proxy: {node_name} did not become reachable within {}s",
+        config.wake_timeout_seconds
+    ))
+}
+
+/// Aborts the wrapped task when the guard drops: a background task must
+/// never outlive the session that spawned it.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Why the wake wait ended.
 enum Wait {
     Timeout,
@@ -399,15 +413,17 @@ enum Wait {
 
 /// The hard-budget wrapper of the wake wait: boxed because `Timeout` is
 /// `!Unpin` and has no `as_mut`, while `Pin<Box<dyn Future>>` is `Unpin` and
-/// can be re-polled across `select!` iterations.
-type WaitFuture = std::pin::Pin<
+/// can be re-polled across `select!` iterations. The `'a` lifetime lets the
+/// wrapper borrow the `AbortOnDrop` guard's join handle across iterations.
+type WaitFuture<'a> = std::pin::Pin<
     Box<
         dyn std::future::Future<
                 Output = Result<
                     Result<Result<TcpStream, Wait>, tokio::task::JoinError>,
                     tokio::time::error::Elapsed,
                 >,
-            > + Send,
+            > + Send
+            + 'a,
     >,
 >;
 
