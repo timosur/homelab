@@ -2,5 +2,8 @@
 
 [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.'kata']
   runtime_type = "io.containerd.kata.v2"
+  # Privileged pods (dev-sandbox nested containers) get privilege inside the VM only,
+  # not every host /dev device passed through.
+  privileged_without_host_devices = true
 [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.'kata'.options]
   ConfigPath = "/opt/kata/share/defaults/kata-containers/runtime-rs/configuration-qemu-runtime-rs.toml"

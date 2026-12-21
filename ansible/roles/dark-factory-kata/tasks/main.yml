@@ -87,8 +87,9 @@
     that:
       - >-
         not kata_containerd_template.stat.exists or
-        kata_containerd_template.stat.checksum ==
-        (lookup('file', role_path ~ '/files/config-v3.toml.tmpl', rstrip=False) | hash('sha1'))
+        kata_containerd_template.stat.checksum in
+        [lookup('file', role_path ~ '/files/config-v3.toml.tmpl', rstrip=False) | hash('sha1')]
+        + dark_factory_kata_previous_template_sha1s
     fail_msg: An existing containerd v3 template requires manual integration before Kata can be installed.
 
 - name: Check for an existing Kata shim

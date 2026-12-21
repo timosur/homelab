@@ -2,3 +2,7 @@
 dark_factory_kata_version: "4.3.1"
 dark_factory_kata_sha256: "1463a2b86845f4d3d8e87f2f764ec59856fc0fee3520967a79ade32762be2e97"
 dark_factory_kata_adopt_verified_installation: false
+# SHA-1s of earlier versions of files/config-v3.toml.tmpl this role installed, so it
+# may upgrade them in place (anything else still needs manual integration).
+dark_factory_kata_previous_template_sha1s:
+  - 306213cb36c45f9ba4a502e0cf9e589bb69535ae
