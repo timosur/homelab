@@ -139,6 +139,20 @@ pub const RELEASE_RETRY_DEADLINE: Duration = Duration::from_secs(300);
 /// How many queued claim releases run at the same time.
 const RELEASE_CONCURRENCY: usize = 8;
 
+/// The retry backoff with ±20% jitter. Workers that failed at the same
+/// moment would otherwise wake on the same interval and hammer the gate in
+/// lockstep; the spread desynchronises them. The entropy is the nanosecond
+/// part of the wall clock — no randomness dependency for a sleep duration,
+/// and the bounds hold whatever the clock returns.
+fn jittered_backoff(backoff: Duration) -> Duration {
+    // `subsec_nanos` is 0..1e9; map it onto the ±20% window.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_nanos());
+    let fraction = (nanos % 400_000_000) as f64 / 1_000_000_000.0;
+    backoff.mul_f64(0.8 + fraction)
+}
+
 /// Last-resort release path: claims handed to this queue are released by
 /// retry workers with backoff, so a cancelled session task (whose `Drop`
 /// cannot await) never loses a release.
@@ -388,7 +402,7 @@ async fn release_with_retry(
             );
             return;
         }
-        tokio::time::sleep(backoff).await;
+        tokio::time::sleep(jittered_backoff(backoff)).await;
         backoff = (backoff * 2).min(RELEASE_RETRY_MAX);
     }
 }
@@ -647,6 +661,28 @@ mod tests {
         assert_ne!(first.serial(), second.serial());
         let third = first.clone();
         assert_eq!(third.serial(), first.serial());
+    }
+
+    #[test]
+    fn the_jittered_backoff_stays_within_its_bounds_and_varies() {
+        // ±20%: every jittered backoff stays inside [0.8x, 1.2x] (the retry
+        // storm stays bounded) and the samples actually vary (a constant
+        // would synchronise the workers' retries).
+        let base = Duration::from_millis(50);
+        let samples: Vec<Duration> = (0..1000).map(|_| jittered_backoff(base)).collect();
+        for sample in &samples {
+            assert!(
+                *sample >= Duration::from_millis(40) && *sample <= Duration::from_millis(60),
+                "the jittered backoff left its ±20% bounds: {sample:?}"
+            );
+        }
+        let mut distinct = samples.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert!(
+            distinct.len() > 1,
+            "the jitter never varied across 1000 samples"
+        );
     }
 
     #[test]
