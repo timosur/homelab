@@ -98,6 +98,24 @@ tracked and the node may suspend under it. Use the entry ports 2201/2202. A
 direct LAN connection to `<node-ip>:2222` arrives as `world` and is denied
 (verified on rollout).
 
+## Egress
+
+`egress.yaml` limits both sandboxes (and the Podman/kind containers inside them,
+which are NATed to the pod IP) to:
+
+- cluster DNS,
+- the Kubernetes API on 6443 (kubectl from `dev-desktop`),
+- the intranet gateway on 10443 (`vault`, `atuin`, `atuin-ai.home.timosur.com`),
+- agentgateway on 443 (`inference.ai`, `mcp.ai.home.timosur.com`),
+- the internet on any port, excluding 10/8, 100.64/10 (Tailscale), 169.254/16,
+  172.16/12 and 192.168/16.
+
+Everything else is denied: the router and other LAN devices, the nodes' SSH and
+kubelet, and other cluster services. A new home service the sandbox needs gets
+its own `toEndpoints` rule (`*.home.timosur.com` resolves to a LoadBalancer IP,
+which Cilium translates to the backend pods, so a CIDR rule would not match).
+Ansible from inside the sandbox cannot reach the nodes.
+
 ## Port map
 
 | Port | Where | Purpose |

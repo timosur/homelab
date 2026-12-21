@@ -5,6 +5,7 @@ resources:
   - namespace.yaml
   - authorized-keys.yaml
   - allow-ingress-from-wol-proxy.yaml
+  - egress.yaml
   - rbac-desktop.yaml
   - sandbox-desktop.yaml
   - sandbox-gpu.yaml
