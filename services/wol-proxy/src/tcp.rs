@@ -64,6 +64,9 @@ pub struct Timing {
     pub wake_poll: std::time::Duration,
     /// How long the remaining direction may run after a half-close.
     pub half_close_drain: std::time::Duration,
+    /// How long the flush of the bytes buffered during the wake may take
+    /// before the session ends.
+    pub flush_timeout: std::time::Duration,
     /// How long one gate call (acquire, release, reconcile) may take before
     /// it counts as `Unavailable`.
     pub gate_timeout: std::time::Duration,
@@ -78,6 +81,7 @@ impl Timing {
             idle_check: IDLE_CHECK,
             wake_poll: WAKE_POLL,
             half_close_drain: HALF_CLOSE_DRAIN,
+            flush_timeout: std::time::Duration::from_secs(config.flush_timeout_seconds),
             gate_timeout: std::time::Duration::from_secs(config.gate_timeout_seconds),
             reconcile_interval: std::time::Duration::from_secs(config.reconcile_interval_seconds),
         }
@@ -568,6 +572,91 @@ impl From<std::io::Error> for ServeErr {
 /// the select loop below re-polls it across iterations (like `WaitFuture`).
 type PumpFuture = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
 
+/// A flush future as [`flush_early`] drives it: boxed and pinned so the
+/// select loop re-polls it across iterations while the flush stays in
+/// progress — dropping it mid-write loses the offset accounting. The
+/// lifetime ties it to the writer and buffer borrows of the call.
+type FlushFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>>;
+
+/// Flush the bytes buffered during the wake, watching the client and
+/// bounded by `flush_timeout`. `Ok(())`: the bytes went out (or there were
+/// none). `Err`: end the session — the client reset, the write failed or
+/// the budget ran out.
+///
+/// The write future is created once and re-polled, so its offset survives
+/// every select iteration. A client half-close (EOF) stops the watching —
+/// the client is done sending, but the flush and the reply path continue;
+/// a reset ends the session. Bytes the client sends during the flush go
+/// into `prepend`; the pump writes them before its own reads, after the
+/// early bytes, so the stream order is kept.
+async fn flush_early(
+    session: &Session,
+    writer: &mut OwnedWriteHalf,
+    client_read: &mut OwnedReadHalf,
+    early: &[u8],
+    prepend: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    // The deadline is absolute: bytes during the flush must not slide it.
+    let deadline = tokio::time::Instant::now() + session.shared.timing().flush_timeout;
+    let mut write: FlushFuture<'_> = Box::pin(async move {
+        if early.is_empty() {
+            return Ok(());
+        }
+        writer.write_all(early).await?;
+        writer.flush().await
+    });
+    let mut scratch = [0u8; CHUNK_SIZE];
+    let mut client_done = false;
+    loop {
+        tokio::select! {
+            read = client_read.read(&mut scratch), if !client_done => match read {
+                // Half-close: the client is done sending; the flush (and
+                // the reply path) continues.
+                Ok(0) => client_done = true,
+                // A reset ends the session: no further byte would have
+                // anywhere to go.
+                Err(_) => {
+                    return Err(std::io::Error::other(
+                        "the client disconnected during the early-byte flush",
+                    ));
+                }
+                Ok(n) => {
+                    // Bytes during the flush must not be lost: they join
+                    // the stream after the early bytes.
+                    session.touch();
+                    prepend.extend_from_slice(&scratch[..n]);
+                }
+            },
+            flushed = &mut write => {
+                if let Err(err) = flushed.as_ref() {
+                    tracing::warn!(
+                        node = %session.shared.node.name(),
+                        peer = %session.peer,
+                        error = %err,
+                        "flushing the bytes buffered during the wake failed; ending the session"
+                    );
+                }
+                return flushed;
+            }
+            // The flush budget is spent: end the session rather than stall
+            // on a wedged target.
+            _ = tokio::time::sleep_until(deadline) => {
+                tracing::warn!(
+                    node = %session.shared.node.name(),
+                    peer = %session.peer,
+                    timeout_seconds = session.shared.timing().flush_timeout.as_secs(),
+                    "the early-byte flush stalled; ending the session"
+                );
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the early-byte flush stalled",
+                ));
+            }
+        }
+    }
+}
+
 /// Flush the bytes buffered during the wake, then pump both directions with
 /// half-close. Ends when either direction breaks, both end cleanly, or a
 /// half-closed session stays silent for `half_close_drain`. The client and
@@ -581,36 +670,61 @@ type PumpFuture = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Sen
 async fn pipe(session: Arc<Session>, client: TcpStream, endpoint: TcpStream, early: Vec<u8>) {
     // Split into owned halves; each pump owns one read and one write half,
     // so an EOF shuts down only the write side of the other direction.
-    let (client_read, client_write) = client.into_split();
+    let (mut client_read, client_write) = client.into_split();
     let (target_read, mut target_write) = endpoint.into_split();
 
     // The bytes the client sent while the node woke arrive first, in order
-    // (SSH clients speak first, so they must arrive first). The session
-    // left its connecting phase, so the claim may have gone in between:
-    // re-acquire before flushing.
-    if !early.is_empty() {
-        if session.ensure_claim().await.is_err() {
-            session.shared.metrics.reacquire_failed();
-            return;
-        }
-        if target_write.write_all(&early).await.is_err() {
-            return;
-        }
-        if target_write.flush().await.is_err() {
-            return;
-        }
+    // (SSH clients speak first, so they must arrive first). The flush
+    // watches the client (a reset ends the session) and is bounded by the
+    // flush timeout; bytes the client sends during the flush are kept and
+    // forwarded after the early bytes, in order.
+    let mut prepend = Vec::new();
+    if session.ensure_claim().await.is_err() {
+        session.shared.metrics.reacquire_failed();
+        return;
+    }
+    if flush_early(
+        &session,
+        &mut target_write,
+        &mut client_read,
+        &early,
+        &mut prepend,
+    )
+    .await
+    .is_err()
+    {
+        return;
     }
 
-    let mut client_to_target: PumpFuture =
-        Box::pin(pump(Arc::clone(&session), client_read, target_write));
-    let mut target_to_client: PumpFuture =
+    // The client→target pump reads the client and writes the target: it
+    // writes the bytes kept from the flush phase first, in order.
+    let client_to_target: PumpFuture = Box::pin(pump_with_head(
+        Arc::clone(&session),
+        client_read,
+        target_write,
+        prepend,
+    ));
+    let target_to_client: PumpFuture =
         Box::pin(pump(Arc::clone(&session), target_read, client_write));
+    wait_pumps(&session, client_to_target, target_to_client).await;
+    // Returning (or being cancelled) drops whichever pump is still running,
+    // ending it together with the sockets it holds.
+}
 
-    // Wait for both pumps. When one ends cleanly (half-close) the other
-    // keeps running while it stays active; a drain window of silence ends
-    // the session (`_pipe` in `wol_proxy/ssh.py`). The window is armed at
-    // the start of every iteration: when it elapses, activity during the
-    // window slides it (a fresh window next iteration), silence ends it.
+/// Wait for both pumps. When one ends cleanly (half-close) the other keeps
+/// running while it stays active; a drain window of silence ends the session
+/// (`_pipe` in `wol_proxy/ssh.py`). The window is armed at the start of
+/// every iteration: when it elapses, activity during the window slides it (a
+/// fresh window next iteration), silence ends it.
+///
+/// The pumps are taken by value: the select below re-polls them across
+/// iterations, and a `&mut PumpFuture` parameter would be moved out on the
+/// first one. They drop when this function returns — the session is over.
+async fn wait_pumps(
+    session: &Session,
+    mut client_to_target: PumpFuture,
+    mut target_to_client: PumpFuture,
+) {
     let mut done: [Option<bool>; 2] = [None, None];
     loop {
         if done.iter().all(Option::is_some) {
@@ -645,19 +759,38 @@ async fn pipe(session: Arc<Session>, client: TcpStream, endpoint: TcpStream, ear
             break;
         }
     }
-    // Returning (or being cancelled) drops whichever pump is still running,
-    // ending it together with the sockets it holds.
 }
 
 /// One pump direction: `true` for a clean EOF, `false` when the session must
 /// end (write error or reset).
-async fn pump(
+async fn pump(session: Arc<Session>, reader: OwnedReadHalf, writer: OwnedWriteHalf) -> bool {
+    pump_with_head(session, reader, writer, Vec::new()).await
+}
+
+/// One pump direction with a head: `head` (the bytes the client sent during
+/// the early flush) is written out first, in order, before the pump reads.
+async fn pump_with_head(
     session: Arc<Session>,
     mut reader: OwnedReadHalf,
     mut writer: OwnedWriteHalf,
+    mut head: Vec<u8>,
 ) -> bool {
     let mut buf = vec![0u8; CHUNK_SIZE];
     loop {
+        // The head bytes (the client's bytes kept from the early flush) go
+        // out first, under a claim like every forwarded byte; a failed
+        // re-acquire ends the session without forwarding them.
+        if !head.is_empty() {
+            if session.ensure_claim().await.is_err() {
+                session.shared.metrics.reacquire_failed();
+                return false;
+            }
+            if writer.write_all(&head).await.is_err() || writer.flush().await.is_err() {
+                return false;
+            }
+            session.shared.metrics.bytes(head.len() as u64);
+            head = Vec::new();
+        }
         match reader.read(&mut buf).await {
             Ok(0) => {
                 // Clean EOF: shut down the write side of the other direction
@@ -951,6 +1084,7 @@ mod tests {
             idle_check: Duration::from_millis(10),
             wake_poll: Duration::from_millis(10),
             half_close_drain: Duration::from_millis(30),
+            flush_timeout: Duration::from_secs(5),
             gate_timeout: Duration::from_secs(5),
             reconcile_interval: Duration::from_secs(3600),
         }
@@ -965,6 +1099,7 @@ mod tests {
             wake_timeout_seconds: 2,
             idle_timeout_minutes: 30,
             max_buffer_bytes: 65536,
+            flush_timeout_seconds: 10,
             gate_timeout_seconds: 10,
             reconcile_interval_seconds: 60,
             reject_banner: None,
@@ -1141,6 +1276,15 @@ mod tests {
         })
     }
 
+    /// The active-session gauge of `listen` reads exactly one: one session
+    /// is live (asserted only when metrics were initialised).
+    fn gauge_one(listen: &str) -> bool {
+        metrics::tcp_metric_line("wol_proxy_tcp_active_sessions", listen).is_none_or(|line| {
+            line.rsplit_once(' ')
+                .is_some_and(|(_, value)| value.trim() == "1")
+        })
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn target_up_pipes_both_directions() {
         let target = Target::new(echo).await;
@@ -1205,6 +1349,228 @@ mod tests {
             .expect("buffered bytes delivered")
             .expect("read");
         assert_eq!(out, payload.as_bytes());
+    }
+
+    /// The bytes of the stalled-flush tests: bigger than the kernel send and
+    /// receive buffers (a few MiB at most), so a target that never reads
+    /// stalls the early flush. The tests build the config struct directly, so
+    /// the parse-time `maxBufferBytes` cap does not apply.
+    const FLUSH_FLOOD: usize = 8 * 1024 * 1024;
+
+    /// A node that comes up after `delay` and then accepts but never reads:
+    /// the early flush of the buffered bytes stalls against it. Returns the
+    /// node and the address the target listens on.
+    fn holding_node(delay: Duration) -> (Node, String) {
+        let port = reserved_port();
+        let node = Node::with_fns(
+            node_config(),
+            move |_| {
+                Box::pin(async move {
+                    tokio::time::sleep(delay).await;
+                    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                        .await
+                        .expect("target comes up");
+                    // Accept and hold: the target never reads, so the flush
+                    // stalls once the kernel buffers fill.
+                    tokio::spawn(async move {
+                        let mut held = Vec::new();
+                        while let Ok((stream, _peer)) = listener.accept().await {
+                            held.push(stream);
+                        }
+                    });
+                    Ok(())
+                }) as BoxFuture<'static, Result<(), String>>
+            },
+            |_| Box::pin(async { true }) as BoxFuture<'static, bool>,
+        );
+        (node, format!("127.0.0.1:{port}"))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stalled_early_flush_ends_the_session_after_the_flush_timeout() {
+        // The target accepts but never reads: the early flush fills the
+        // kernel buffers and stalls. The flush timeout ends the session
+        // instead of hanging on the write forever.
+        metrics::init();
+        let (node, target) = holding_node(Duration::from_millis(200));
+        let mut config = trigger_config(target);
+        config.max_buffer_bytes = FLUSH_FLOOD * 2;
+        config.wake_timeout_seconds = 10;
+        let (addr, _shared, _handle) = start_with(
+            config,
+            node,
+            Arc::new(AlwaysAllowGate),
+            Timing {
+                flush_timeout: Duration::from_millis(500),
+                ..timing()
+            },
+        )
+        .await;
+        let listen = addr.to_string();
+
+        let (mut reader, mut writer) = TcpStream::connect(addr)
+            .await
+            .expect("connect")
+            .into_split();
+        // Flood the connection while the node wakes: the bytes buffer up and
+        // the flush then writes them to the target that never reads.
+        let flood = vec![0xABu8; FLUSH_FLOOD];
+        tokio::spawn(async move {
+            let _ = writer.write_all(&flood).await;
+            let _ = writer.flush().await;
+        });
+        // The session ends when the flush budget runs out; the client sees
+        // the connection close. Without the flush timeout it would hang on
+        // the wedged write forever.
+        let mut rest = Vec::new();
+        match tokio::time::timeout(Duration::from_secs(10), reader.read_to_end(&mut rest)).await {
+            Ok(_) => {} // EOF or reset: the stalled flush ended the session.
+            Err(_) => panic!("the stalled early flush must end the session"),
+        }
+        // The session is gone: the gauge is back to zero.
+        wait_until(|| gauge_zero(&listen)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_client_reset_during_the_early_flush_ends_the_session() {
+        // The target never reads, so the flush stalls; the flush timeout is
+        // generous, so only the client reset can end the session quickly.
+        metrics::init();
+        let (node, target) = holding_node(Duration::from_millis(200));
+        let mut config = trigger_config(target);
+        config.max_buffer_bytes = FLUSH_FLOOD * 2;
+        config.wake_timeout_seconds = 10;
+        let (addr, _shared, _handle) = start_with(
+            config,
+            node,
+            Arc::new(AlwaysAllowGate),
+            Timing {
+                flush_timeout: Duration::from_secs(30),
+                ..timing()
+            },
+        )
+        .await;
+        let listen = addr.to_string();
+
+        // The client floods the connection and then aborts it (SO_LINGER 0):
+        // the reset ends the flush. The flood and the abort run off the
+        // runtime thread (a blocking socket); the session must be live before
+        // the reset lands.
+        let flood = vec![0xCDu8; FLUSH_FLOOD];
+        let client_task = tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let mut client = std::net::TcpStream::connect(addr).expect("connect");
+            client.set_nodelay(true).ok();
+            client.write_all(&flood).expect("flood");
+            // Past the wake: the flush has started and stalled on the target
+            // that never reads. The reset now ends it.
+            std::thread::sleep(Duration::from_millis(1500));
+            let socket = socket2::Socket::from(client);
+            socket.set_linger(Some(Duration::ZERO)).expect("linger");
+            drop(socket);
+        });
+        // The session opened: the gauge reads one before the reset lands.
+        wait_until(|| gauge_one(&listen)).await;
+        client_task.await.expect("client task");
+        // The reset ended the stalled flush — long before the 30 s budget.
+        wait_until(|| gauge_zero(&listen)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bytes_sent_during_the_early_flush_are_forwarded_in_order() {
+        // The target holds the connection (reads nothing) until signalled, so
+        // the early flush stalls. The client's bytes sent during the flush
+        // must not be lost: they reach the target after the early bytes, in
+        // order, ahead of the bytes the pump forwards.
+        let port = reserved_port();
+        let early = vec![0x11u8; FLUSH_FLOOD];
+        let prepend = b"sent-during-the-flush".to_vec();
+        let tail = b"after-the-flush".to_vec();
+        let expected: Vec<u8> = early
+            .iter()
+            .copied()
+            .chain(prepend.iter().copied())
+            .chain(tail.iter().copied())
+            .collect();
+        let expected_len = expected.len();
+        let (start_tx, start_rx) = oneshot::channel::<()>();
+        let received: Arc<StdMutex<Vec<u8>>> = Arc::new(StdMutex::new(Vec::new()));
+        // The wake fn is `Fn` (it may run more than once), so it cannot move
+        // the channel receiver: share an option that the one call takes.
+        let start_rx = Arc::new(StdMutex::new(Some(start_rx)));
+        let node = Node::with_fns(
+            node_config(),
+            {
+                let start_rx = Arc::clone(&start_rx);
+                let received = Arc::clone(&received);
+                move |_| {
+                    let start_rx = start_rx.lock().unwrap().take().expect("the wake runs once");
+                    let received = Arc::clone(&received);
+                    Box::pin(async move {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                            .await
+                            .expect("target comes up");
+                        tokio::spawn(async move {
+                            let (stream, _peer) = listener.accept().await.expect("accept");
+                            // Hold the connection until the test signs the
+                            // read: until then the early flush stalls against
+                            // it.
+                            let _ = start_rx.await;
+                            let mut stream = stream;
+                            let mut buf = vec![0u8; expected_len];
+                            stream.read_exact(&mut buf).await.expect("read all");
+                            *received.lock().unwrap() = buf;
+                        });
+                        Ok(())
+                    }) as BoxFuture<'static, Result<(), String>>
+                }
+            },
+            |_| Box::pin(async { true }) as BoxFuture<'static, bool>,
+        );
+        let mut config = trigger_config(format!("127.0.0.1:{port}"));
+        config.max_buffer_bytes = FLUSH_FLOOD * 2;
+        config.wake_timeout_seconds = 10;
+        let (addr, _shared, _handle) = start_with(
+            config,
+            node,
+            Arc::new(AlwaysAllowGate),
+            Timing {
+                flush_timeout: Duration::from_secs(30),
+                ..timing()
+            },
+        )
+        .await;
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        // The early bytes buffer while the node wakes (the flush starts once
+        // the target is up and stalls against it).
+        client.write_all(&early).await.expect("early");
+        client.flush().await.expect("flush early");
+        // Past the wake: the flush has started and stalled. The bytes sent
+        // now are read during the flush and kept for the pump.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        client.write_all(&prepend).await.expect("prepend");
+        client.flush().await.expect("flush prepend");
+        // Let the flush read the prepend bytes, then let the target read: the
+        // early bytes go out first, the kept bytes after them, in order.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        start_tx.send(()).expect("signal the target");
+        // The pump forwards these after the kept bytes.
+        client.write_all(&tail).await.expect("tail");
+        client.flush().await.expect("flush tail");
+
+        let received_for_wait = Arc::clone(&received);
+        tokio::time::timeout(Duration::from_secs(10), async move {
+            wait_until(move || received_for_wait.lock().unwrap().len() == expected_len).await;
+        })
+        .await
+        .expect("the target must receive every byte");
+        assert_eq!(
+            *received.lock().unwrap(),
+            expected,
+            "the early bytes, the bytes kept from the flush and the pump bytes must arrive in order"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

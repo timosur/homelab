@@ -102,8 +102,11 @@ the intended use is SSH). Every accepted connection:
    `maxBufferBytes` — beyond that TCP backpressure applies, no data is
    dropped;
 2. waits until the target accepts connections (up to `wakeTimeoutSeconds`),
-   then flushes the buffered bytes first and pipes both ways with correct
-   half-close (an EOF in one direction keeps the other direction open);
+   then flushes the buffered bytes first — bounded by `flushTimeoutSeconds`
+   and watching the client (a reset ends the session; bytes the client sends
+   during the flush are kept and forwarded after the early bytes) — and pipes
+   both ways with correct half-close (an EOF in one direction keeps the other
+   direction open);
 3. counts every byte in either direction as node activity. A session silent
    for `idleTimeoutMinutes` releases its power-coordinator claim but stays
    connected — a session still connecting (probing or waking) is exempt; the
@@ -124,6 +127,7 @@ triggers:
       wakeTimeoutSeconds: 300   # wait budget before rejection (default 300)
       idleTimeoutMinutes: 30    # claim release after byte silence (default 30)
       maxBufferBytes: 65536     # client bytes buffered while waking (default 65536)
+      flushTimeoutSeconds: 10   # budget for the early-byte flush (default 10)
       gateTimeoutSeconds: 10    # timeout of one gate call (default 10)
       reconcileIntervalSeconds: 60  # gate reconcile interval (default 60)
       # rejectBanner: "..."     # replaces the default rejection message
