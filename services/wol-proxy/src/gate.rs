@@ -30,15 +30,31 @@ use crate::metrics::TcpMetricsHandle;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionClaim {
     id: String,
+    /// Process-unique serial: no two claim instances ever share it, even
+    /// when their ids match — a retried release is always recognisable as
+    /// the same claim, so the gate can treat releases idempotently per
+    /// claim.
+    serial: u64,
 }
+
+/// Source of the claim serials: process-wide and monotonic.
+static CLAIM_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl SessionClaim {
     pub fn new(id: impl Into<String>) -> SessionClaim {
-        SessionClaim { id: id.into() }
+        SessionClaim {
+            id: id.into(),
+            serial: CLAIM_SERIAL.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+        }
     }
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// The process-unique serial of this claim instance.
+    pub fn serial(&self) -> u64 {
+        self.serial
     }
 }
 
@@ -76,12 +92,19 @@ pub trait SessionGate: Send + Sync + 'static {
     /// connection (banner + close); [`GateError::Unavailable`] tells the
     /// client to try again.
     fn acquire(&self, node: &str) -> BoxFuture<'static, Result<SessionClaim, GateError>>;
-    /// Drop a claim exactly once: the session ended or went idle. The claim
-    /// is moved in so a failed release can be retried with the same token.
+    /// Release a claim: the session ended or went idle. The claim is moved
+    /// in so a failed release can be retried with the same token. The call
+    /// may repeat for the same claim (the retry queue re-offers it after a
+    /// failure or a timeout), so implementations must be idempotent per
+    /// claim: releasing an already-released claim must succeed, not fail.
+    /// Every claim carries a process-unique serial ([`SessionClaim::serial`])
+    /// so a repeated call is always recognisable as the same claim.
     fn release(&self, claim: SessionClaim) -> BoxFuture<'static, Result<(), GateError>>;
     /// Called periodically (the idle watcher) and once at shutdown with the
-    /// number of live sessions; the gate repairs its durable state (stage 4
-    /// sets the interlock counter to the live count).
+    /// number of live claims — the sessions that hold one plus the claims
+    /// still queued for release (the gate holds them until a worker
+    /// releases them); the gate repairs its durable state (stage 4 sets the
+    /// interlock counter to the live count).
     fn reconcile(&self, node: &str, live: usize) -> BoxFuture<'static, Result<(), GateError>>;
 }
 
@@ -144,10 +167,16 @@ pub struct ReleaseQueue {
 
 impl ReleaseQueue {
     /// Spawn the supervisor and the per-claim release workers for `gate`.
+    /// `gate_timeout` reads the current gate timeout per attempt (the
+    /// injectable timing knobs apply to the workers like to every other
+    /// gate path). `gate_mutex` serialises the gate calls of the whole
+    /// listener (one at a time): each release attempt holds it only around
+    /// the call, never across a backoff sleep.
     pub fn spawn(
         gate: Arc<dyn SessionGate>,
-        gate_timeout: Duration,
+        gate_timeout: impl Fn() -> Duration + Send + Sync + 'static,
         metrics: TcpMetricsHandle,
+        gate_mutex: Arc<tokio::sync::Mutex<()>>,
     ) -> ReleaseQueue {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionClaim>();
         let state = Arc::new(QueueState {
@@ -156,6 +185,8 @@ impl ReleaseQueue {
             metrics: metrics.clone(),
         });
         let state_supervisor = Arc::clone(&state);
+        // Shared with every worker: each reads the live gate timeout per attempt.
+        let gate_timeout: Arc<dyn Fn() -> Duration + Send + Sync> = Arc::new(gate_timeout);
         tokio::spawn(async move {
             let semaphore = Arc::new(tokio::sync::Semaphore::new(RELEASE_CONCURRENCY));
             while let Some(claim) = rx.recv().await {
@@ -166,9 +197,18 @@ impl ReleaseQueue {
                 };
                 let state = Arc::clone(&state_supervisor);
                 let gate = Arc::clone(&gate);
+                let gate_mutex = Arc::clone(&gate_mutex);
+                let gate_timeout = Arc::clone(&gate_timeout);
                 tokio::spawn(async move {
                     let _permit = permit;
-                    release_with_retry(gate, gate_timeout, state.metrics.clone(), claim).await;
+                    release_with_retry(
+                        gate,
+                        gate_timeout,
+                        state.metrics.clone(),
+                        gate_mutex,
+                        claim,
+                    )
+                    .await;
                     state.leave();
                 });
             }
@@ -226,8 +266,8 @@ impl ReleaseQueue {
         }
     }
 
-    /// The number of claims waiting for a release retry (the gauge depth).
-    #[cfg(test)]
+    /// The number of claims waiting for a release retry (the gauge depth):
+    /// the gate still holds them, so the reconcile counts them as live.
     pub fn pending(&self) -> usize {
         self.state.pending()
     }
@@ -284,18 +324,30 @@ impl QueueState {
 /// Retry one claim's release until it succeeds, the gate denies it (the
 /// claim is dropped; the periodic reconcile heals the durable state) or the
 /// retry deadline passes (logged and dropped). Every attempt is bounded by
-/// the gate timeout; failures and timeouts are counted by
+/// the gate timeout and serialised against the listener's other gate calls
+/// by `gate_mutex` — held only around the call, never across a backoff
+/// sleep. Failures and timeouts are counted by
 /// [`TcpMetricsHandle::release_retry`].
 async fn release_with_retry(
     gate: Arc<dyn SessionGate>,
-    gate_timeout: Duration,
+    gate_timeout: Arc<dyn Fn() -> Duration + Send + Sync>,
     metrics: TcpMetricsHandle,
+    gate_mutex: Arc<tokio::sync::Mutex<()>>,
     claim: SessionClaim,
 ) {
     let deadline = tokio::time::Instant::now() + RELEASE_RETRY_DEADLINE;
     let mut backoff = RELEASE_RETRY_INITIAL;
     loop {
-        match tokio::time::timeout(gate_timeout, gate.release(claim.clone())).await {
+        // The mutex wait is unbounded (another session's gate call must not
+        // eat this attempt's budget); the gate timeout starts fresh once the
+        // mutex is held.
+        let timeout = gate_timeout();
+        let result = async {
+            let _gate = gate_mutex.lock().await;
+            tokio::time::timeout(timeout, gate.release(claim.clone())).await
+        }
+        .await;
+        match result {
             Ok(Ok(())) => {
                 tracing::debug!(claim = %claim.id(), "the queued claim release succeeded");
                 return;
@@ -323,7 +375,7 @@ async fn release_with_retry(
                 metrics.release_retry();
                 tracing::warn!(
                     claim = %claim.id(),
-                    timeout_seconds = gate_timeout.as_secs(),
+                    timeout_seconds = timeout.as_secs(),
                     "the queued claim release timed out; retrying"
                 );
             }
@@ -585,6 +637,19 @@ mod tests {
     }
 
     #[test]
+    fn every_claim_instance_carries_a_unique_serial() {
+        // The trait contract: a release may repeat for the same claim, so a
+        // repeated call must always be recognisable as the same claim — no
+        // two claim instances ever share a serial, even with equal ids.
+        let first = SessionClaim::new("same-id".to_string());
+        let second = SessionClaim::new("same-id".to_string());
+        assert_eq!(first.id(), second.id());
+        assert_ne!(first.serial(), second.serial());
+        let third = first.clone();
+        assert_eq!(third.serial(), first.serial());
+    }
+
+    #[test]
     fn the_error_variants_display_with_their_reason() {
         assert_eq!(
             GateError::Denied("at the limit".to_string()).to_string(),
@@ -606,8 +671,9 @@ mod tests {
         fake.fail_releases(2);
         let queue = ReleaseQueue::spawn(
             Arc::clone(&gate),
-            Duration::from_secs(5),
+            || Duration::from_secs(5),
             TcpMetricsHandle::new("test"),
+            Arc::new(tokio::sync::Mutex::new(())),
         );
         queue.queue(claim);
         for _ in 0..200 {
@@ -634,8 +700,9 @@ mod tests {
         let claim = gate.acquire("desktop").await.expect("acquire");
         let mut queue = ReleaseQueue::spawn(
             Arc::clone(&gate),
-            Duration::from_secs(5),
+            || Duration::from_secs(5),
             TcpMetricsHandle::new("test"),
+            Arc::new(tokio::sync::Mutex::new(())),
         );
         queue.queue(claim);
         // The single attempt settles and the queue drains.
@@ -658,8 +725,9 @@ mod tests {
         let claim = gate.acquire("desktop").await.expect("acquire");
         let mut queue = ReleaseQueue::spawn(
             Arc::clone(&gate),
-            Duration::from_secs(5),
+            || Duration::from_secs(5),
             TcpMetricsHandle::new("test"),
+            Arc::new(tokio::sync::Mutex::new(())),
         );
         queue.queue(claim);
         queue.shutdown(Duration::from_secs(5)).await;
@@ -674,14 +742,18 @@ mod tests {
         let gate: Arc<dyn SessionGate> = Arc::new(fake.clone());
         let mut queue = ReleaseQueue::spawn(
             Arc::clone(&gate),
-            Duration::from_secs(5),
+            || Duration::from_secs(5),
             TcpMetricsHandle::new("test"),
+            Arc::new(tokio::sync::Mutex::new(())),
         );
         // An empty queue has nothing to wait for: the shutdown returns
         // immediately (a long timeout would otherwise hang the caller).
-        tokio::time::timeout(Duration::from_millis(100), queue.shutdown(Duration::from_secs(60)))
-            .await
-            .expect("the shutdown of an empty queue returns at once");
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            queue.shutdown(Duration::from_secs(60)),
+        )
+        .await
+        .expect("the shutdown of an empty queue returns at once");
         assert_eq!(queue.pending(), 0);
     }
 

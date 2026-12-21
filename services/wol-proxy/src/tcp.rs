@@ -136,6 +136,13 @@ struct Shared {
     slots: Arc<tokio::sync::Semaphore>,
     /// Last-resort release path for cancelled sessions and failed releases.
     release: ReleaseQueue,
+    /// Serialises every gate call of this listener (acquire, release,
+    /// reconcile, queue workers): the gate sees one call at a time, so a
+    /// reconcile can never race a session's claim bookkeeping. Held only
+    /// around the individual gate call — never across a backoff sleep — and
+    /// always innermost (a session's `op` lock is taken first), so the lock
+    /// order is fixed and deadlock-free.
+    gate_mutex: Arc<tokio::sync::Mutex<()>>,
     /// Injectable timing knobs (tests); the lock is never held across an
     /// await.
     timing: Arc<StdMutex<Timing>>,
@@ -151,8 +158,26 @@ impl Shared {
         gate: Arc<dyn SessionGate>,
     ) -> Shared {
         let metrics = TcpMetricsHandle::new(&config.listen);
-        let timing = Timing::from_config(&config);
-        let release = ReleaseQueue::spawn(Arc::clone(&gate), timing.gate_timeout, metrics.clone());
+        let timing = Arc::new(StdMutex::new(Timing::from_config(&config)));
+        let gate_mutex = Arc::new(tokio::sync::Mutex::new(()));
+        // The retry workers read the live timing knobs per attempt, like
+        // every other gate path (the tests inject their own timing after
+        // construction).
+        let gate_timeout = {
+            let timing = Arc::clone(&timing);
+            move || {
+                timing
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .gate_timeout
+            }
+        };
+        let release = ReleaseQueue::spawn(
+            Arc::clone(&gate),
+            gate_timeout,
+            metrics.clone(),
+            Arc::clone(&gate_mutex),
+        );
         let slots = Arc::new(tokio::sync::Semaphore::new(config.max_sessions));
         Shared {
             config,
@@ -161,7 +186,8 @@ impl Shared {
             gate,
             slots,
             release,
-            timing: Arc::new(StdMutex::new(timing)),
+            gate_mutex,
+            timing,
             table: Arc::new(SessionTable::default()),
             metrics,
         }
@@ -291,12 +317,19 @@ impl Session {
         }
         let gate_timeout = self.shared.timing().gate_timeout;
         // The outer `Result` carries the gate timeout (`Unavailable`), the
-        // inner one the gate's own verdict.
-        let claim = with_gate_timeout(
-            gate_timeout,
-            self.shared.gate.acquire(self.shared.node.name()),
-            "acquire",
-        )
+        // inner one the gate's own verdict. The gate mutex is taken before
+        // the timeout starts and held only around the call: waiting for the
+        // mutex (another session's gate call is in flight) does not eat into
+        // this call's budget.
+        let claim = async {
+            let _gate = self.shared.gate_mutex.lock().await;
+            with_gate_timeout(
+                gate_timeout,
+                self.shared.gate.acquire(self.shared.node.name()),
+                "acquire",
+            )
+            .await
+        }
         .await??;
         *self.claim.lock().unwrap_or_else(|err| err.into_inner()) = Some(claim);
         self.shared
@@ -346,13 +379,19 @@ impl Session {
         );
         let mut pending = PendingRelease::new(claim, &self.shared);
         let gate_timeout = self.shared.timing().gate_timeout;
-        match with_gate_timeout(
-            gate_timeout,
-            self.shared.gate.release(pending.claim().clone()),
-            "release",
-        )
-        .await
-        {
+        // The gate mutex wraps the timed call (as in `ensure_claim`): the
+        // mutex wait does not consume the release's budget.
+        let result = async {
+            let _gate = self.shared.gate_mutex.lock().await;
+            with_gate_timeout(
+                gate_timeout,
+                self.shared.gate.release(pending.claim().clone()),
+                "release",
+            )
+            .await
+        }
+        .await;
+        match result {
             Ok(Ok(())) => pending.disarm(),
             // The normal-close and idle-release paths await the release; a
             // failure (or a timeout) falls back to the retry queue — the
@@ -559,9 +598,12 @@ impl Drop for PendingRelease<'_> {
     fn drop(&mut self) {
         if let Some(claim) = self.claim.take() {
             self.shared.metrics.release_retry();
+            // The serial disambiguates this instance from a repeated release
+            // of the same claim id (the retry queue re-offers it).
             tracing::warn!(
                 node = %self.shared.node.name(),
                 claim = %claim.id(),
+                serial = claim.serial(),
                 "the claim release did not complete; the retry queue takes over"
             );
             self.shared.release.queue(claim);
@@ -1131,16 +1173,32 @@ async fn idle_watcher(shared: Shared) {
     }
 }
 
-/// Tell the gate the number of live sessions so it repairs its durable
-/// state (stage 4 sets the interlock counter to it). A failed reconcile is
-/// logged; the next one (or the shutdown one) retries.
+/// Tell the gate the number of live claims so it repairs its durable state
+/// (stage 4 sets the interlock counter to it): the sessions that hold one,
+/// plus the claims still queued for release — the gate holds those until a
+/// retry worker releases them. A failed reconcile is logged; the next one
+/// (or the shutdown one) retries.
 async fn reconcile_gate(shared: &Shared) {
-    let live = shared.table.snapshot().len();
-    let result = with_gate_timeout(
-        shared.timing().gate_timeout,
-        shared.gate.reconcile(shared.node.name(), live),
-        "reconcile",
-    )
+    // The live count is computed outside the gate mutex: the snapshot and
+    // the queue depth only change when the mutex is not held by the gate
+    // path being serialised against, and holding the mutex across the
+    // snapshot would serialise bookkeeping behind a hung gate call.
+    let live = shared
+        .table
+        .snapshot()
+        .iter()
+        .filter(|session| session.held())
+        .count()
+        + shared.release.pending();
+    let result = async {
+        let _gate = shared.gate_mutex.lock().await;
+        with_gate_timeout(
+            shared.timing().gate_timeout,
+            shared.gate.reconcile(shared.node.name(), live),
+            "reconcile",
+        )
+        .await
+    }
     .await;
     match result {
         Ok(Ok(())) => {}
@@ -1911,7 +1969,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_watcher_reconciles_the_gate_with_the_live_session_count() {
+    async fn the_watcher_reconciles_the_gate_with_the_live_claim_count() {
         let target = Target::new(echo).await;
         let gate = Arc::new(FakeGate::new());
         let (addr, _shared, handle) = start_with(
@@ -1931,7 +1989,7 @@ mod tests {
         let mut out = [0u8; 5];
         client.read_exact(&mut out).await.expect("echo");
         // Keep the session alive past a reconcile interval so the watcher
-        // observes the live count.
+        // observes the live claim count (the session holds its claim).
         tokio::time::sleep(Duration::from_millis(60)).await;
         wait_until(|| {
             gate.reconciles()
@@ -1940,11 +1998,110 @@ mod tests {
         })
         .await;
         drop(client);
-        // The session ended: the next reconcile reports zero live sessions.
+        // The session ended and its claim was released: the next reconcile
+        // reports zero live claims.
         wait_until(|| {
             gate.reconciles()
                 .iter()
                 .any(|(node, live)| node == "desktop" && *live == 0)
+        })
+        .await;
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_reconcile_does_not_count_an_idle_released_session() {
+        // The session idle-releases its claim but stays connected: the gate
+        // holds nothing for it any more, so the reconcile must report zero —
+        // a session count would keep reporting one for the open connection.
+        let target = Target::new(echo).await;
+        let gate = Arc::new(FakeGate::new());
+        let (addr, _shared, handle) = start_with(
+            trigger_config(target.address()),
+            slow_ready_node(Duration::ZERO),
+            gate.clone(),
+            Timing {
+                reconcile_interval: Duration::from_millis(20),
+                ..timing()
+            },
+        )
+        .await;
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client.write_all(b"hello").await.expect("write");
+        client.flush().await.expect("flush");
+        let mut out = [0u8; 5];
+        client.read_exact(&mut out).await.expect("echo");
+        // The session holds its claim: the reconcile must see one before the
+        // idle release (otherwise a zero below could be a vacuous early one).
+        wait_until(|| {
+            gate.reconciles()
+                .iter()
+                .any(|(node, live)| node == "desktop" && *live == 1)
+        })
+        .await;
+        // The watcher idle-releases the claim; the connection stays open.
+        wait_until(|| gate.releases() >= 1).await;
+        // The next reconcile must report zero live claims — the session is
+        // still connected but holds nothing.
+        wait_until(|| {
+            gate.reconciles()
+                .iter()
+                .any(|(node, live)| node == "desktop" && *live == 0)
+        })
+        .await;
+        drop(client);
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_reconcile_counts_a_claim_still_queued_for_release() {
+        // The client disconnects while the gate's release hangs: the timed-out
+        // release falls to the retry queue and the session leaves the table.
+        // The gate still holds the claim (the queued worker has not released
+        // it), so the reconcile must count one — a session count would report
+        // zero and let the gate drop the interlock entry.
+        let target = Target::new(echo).await;
+        let gate = Arc::new(FakeGate::new());
+        // Every release attempt hangs: the queued worker never finishes it
+        // within the test, so the claim stays queued.
+        gate.hang_releases(1000);
+        let (addr, shared, handle) = start_with(
+            trigger_config(target.address()),
+            slow_ready_node(Duration::ZERO),
+            gate.clone(),
+            Timing {
+                // The release attempt dies at the gate timeout (200 ms) and
+                // the retry worker keeps re-offering the claim; the session
+                // never idle-releases (only the disconnect releases it).
+                idle_timeout: Duration::from_secs(3600),
+                gate_timeout: Duration::from_millis(200),
+                reconcile_interval: Duration::from_millis(20),
+                ..timing()
+            },
+        )
+        .await;
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client.write_all(b"queued").await.expect("write");
+        client.flush().await.expect("flush");
+        let mut out = [0u8; 6];
+        client.read_exact(&mut out).await.expect("echo");
+        // The disconnect ends the session: the normal-close release hangs at
+        // the gate, times out and the `PendingRelease` guard queues the
+        // claim. Wait for the settled state — the session is out of the table
+        // but the claim is still queued — before counting the records: the
+        // connected session already recorded a one, and during the hang the
+        // session is still (unheld) in the table.
+        drop(client);
+        wait_until(|| shared.release.pending() == 1 && shared.table.snapshot().is_empty()).await;
+        let before = gate.reconciles().len();
+        // From here on the session is gone and only the queued claim keeps
+        // the gate busy: the reconcile must count it.
+        wait_until(|| {
+            gate.reconciles()[before..]
+                .iter()
+                .any(|(node, live)| node == "desktop" && *live == 1)
         })
         .await;
         handle.abort();
@@ -2451,9 +2608,10 @@ mod tests {
         let shutdown = Box::pin(async move {
             let _ = stop_rx.await;
         });
-        let handle = tokio::spawn(async move {
-            run_listener(listener, shared, Duration::ZERO, shutdown).await
-        });
+        let handle =
+            tokio::spawn(
+                async move { run_listener(listener, shared, Duration::ZERO, shutdown).await },
+            );
 
         let mut client = TcpStream::connect(addr).await.expect("connect");
         client.write_all(b"stuck").await.expect("write");
