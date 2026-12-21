@@ -1,0 +1,24 @@
+# Kata pods run their containers inside a VM, so cAdvisor on the host sees only the pod-level
+# cgroup (no `container`/`image` label). Freelens and the dashboards filter on
+# `container!="",image!=""`, so these pods showed no CPU/memory. Re-record the pod-level series
+# with container/image="kata-vm" for the namespaces that run only Kata pods.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: kata-pod-metrics
+  namespace: monitoring
+  labels:
+    release: monitoring
+spec:
+  groups:
+    - name: kata-pod-metrics
+      interval: 30s
+      rules:
+        - record: container_cpu_usage_seconds_total
+          expr: label_replace(label_replace(container_cpu_usage_seconds_total{job="kubelet", metrics_path="/metrics/cadvisor", namespace=~"dev-sandbox|dark-factory-sandboxes", pod!="", container="", image=""}, "container", "kata-vm", "", ""), "image", "kata-vm", "", "")
+        - record: container_memory_working_set_bytes
+          expr: label_replace(label_replace(container_memory_working_set_bytes{job="kubelet", metrics_path="/metrics/cadvisor", namespace=~"dev-sandbox|dark-factory-sandboxes", pod!="", container="", image=""}, "container", "kata-vm", "", ""), "image", "kata-vm", "", "")
+        - record: container_fs_reads_bytes_total
+          expr: label_replace(label_replace(container_fs_reads_bytes_total{job="kubelet", metrics_path="/metrics/cadvisor", namespace=~"dev-sandbox|dark-factory-sandboxes", pod!="", container="", image=""}, "container", "kata-vm", "", ""), "image", "kata-vm", "", "")
+        - record: container_fs_writes_bytes_total
+          expr: label_replace(label_replace(container_fs_writes_bytes_total{job="kubelet", metrics_path="/metrics/cadvisor", namespace=~"dev-sandbox|dark-factory-sandboxes", pod!="", container="", image=""}, "container", "kata-vm", "", ""), "image", "kata-vm", "", "")
