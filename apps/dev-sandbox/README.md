@@ -28,6 +28,16 @@ the whole SSH path are **UNVERIFIED** while both worker nodes are unreachable
   250m CPU / 1Gi and is limited to 4 CPU / 8Gi (node sizes are not recorded in
   the repo; tune after the spike).
 
+## Nested containers (desktop only)
+
+`dev-desktop` runs privileged with `DEV_SANDBOX_CONTAINERS=1`, so Podman,
+testcontainers, and kind work inside it (see `images/dev-sandbox/README.md`).
+Privilege stays inside the Kata VM only because the node's containerd runs kata
+with `privileged_without_host_devices = true`
+(`ansible/roles/dark-factory-kata`); never set `privileged` on a node without it.
+Container storage is `/srv/dev-sandbox/desktop-containers/storage.img` on the
+node. `kubectl exec` into the sandbox does not work; use SSH.
+
 ## Storage
 
 - **desktop**: `/home` is the node's dedicated data disk, so the sandbox home

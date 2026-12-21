@@ -54,6 +54,13 @@ spec:
       containers:
         - name: sshd
           image: ghcr.io/timosur/homelab/dev-sandbox:sha-d29531ccb6acee35b02dcb703182eba49c022b12@sha256:602b51ec38f18c2e9bd4373b5df0d0e53c980ff96fd68877697b8e619e097c8c
+          # Podman and kind inside the sandbox (entrypoint). Privileged reaches the
+          # Kata VM only: containerd runs kata with privileged_without_host_devices.
+          securityContext:
+            privileged: true
+          env:
+            - name: DEV_SANDBOX_CONTAINERS
+              value: "1"
           ports:
             - name: ssh
               containerPort: 22
@@ -63,11 +70,11 @@ spec:
             requests:
               cpu: 250m
               memory: 1Gi
-            # Node sizes are not recorded in the repo; these mirror the Dark Factory
-            # sandbox ceiling scaled for interactive dev work. Tune after the spike.
+            # homelab-amd-desktop: 12 cores, 23 GiB. Sized for a Rust/Bazel build
+            # next to Postgres and a kind cluster (kind alone ~3.7 GiB).
             limits:
-              cpu: "4"
-              memory: 8Gi
+              cpu: "8"
+              memory: 16Gi
           volumeMounts:
             - name: home
               mountPath: /home/dev
@@ -79,6 +86,8 @@ spec:
               mountPath: /etc/ssh/authorized_keys
             - name: host-keys
               mountPath: /etc/ssh/host-keys
+            - name: containers
+              mountPath: /var/lib/dev-sandbox/containers
       volumes:
         # On the node's SSD (/srv, LV ubuntu-vg/lv-0). The dedicated /home data
         # disk (sda, an old HDD) fails writes with ATA ABRT / ext4 I/O errors
@@ -102,4 +111,10 @@ spec:
         - name: host-keys
           hostPath:
             path: /var/lib/dev-sandbox/ssh-host-keys
+            type: DirectoryOrCreate
+        # Holds storage.img, the ext4 image (sparse, 30G) the entrypoint loop-mounts
+        # as Podman storage. Shares /srv with the home directory.
+        - name: containers
+          hostPath:
+            path: /srv/dev-sandbox/desktop-containers
             type: DirectoryOrCreate
