@@ -2389,6 +2389,48 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_target_push_after_the_idle_release_reacquires_before_delivery() {
+        // The target-initiated direction (the client stays silent): the
+        // session idles past the timeout and the claim is released, then the
+        // target pushes a byte on its own. The target->client pump must
+        // re-acquire a claim before it delivers the byte — a forwarded byte
+        // without a claim would let the coordinator suspend a node mid
+        // session. The re-acquire shares the pump's forward path with the
+        // client-initiated direction (the byte is forwarded under a claim,
+        // or the session ends without forwarding it).
+        let target = Target::new(|mut stream: TcpStream| {
+            Box::pin(async move {
+                // Push only after the idle release (50 ms timeout plus the
+                // check interval): the session holds no claim any more.
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let _ = stream.write_all(b"push").await;
+                let _ = stream.flush().await;
+                echo(stream).await;
+            }) as BoxFuture<'static, ()>
+        })
+        .await;
+        let gate = Arc::new(FakeGate::new());
+        let (addr, _shared, _handle) = start(
+            trigger_config(target.address()),
+            slow_ready_node(Duration::ZERO),
+            gate.clone(),
+        )
+        .await;
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        // The session acquires its claim and stays silent: the watcher
+        // releases the claim while the client sends nothing.
+        wait_until(|| gate.releases() >= 1).await;
+        assert_eq!(gate.acquires(), 1);
+        // The target's push arrives after the release: the pump re-acquires
+        // before delivering it.
+        let mut out = [0u8; 4];
+        client.read_exact(&mut out).await.expect("the pushed bytes");
+        assert_eq!(&out, b"push");
+        assert_eq!(gate.acquires(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn buffer_limit_applies_backpressure_without_dropping_data() {
         // The target is down and the client sends far more than
         // maxBufferBytes: the read stops at the limit (TCP backpressure,
