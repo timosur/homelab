@@ -90,15 +90,16 @@ impl Timing {
 
 /// Bind and serve one TCP trigger listener until it is shut down.
 ///
-/// The listener stops accepting when the `shutdown` future completes (the
-/// process signal) and lets the existing sessions run for up to `drain`,
-/// then ends them and returns.
+/// The listener stops accepting when `shutdown` fires (one broadcast per
+/// process; the receiver is owned by this listener) and lets the existing
+/// sessions run for up to `drain`, then ends them and returns.
 pub async fn serve(
     config: TcpTriggerConfig,
     node: Node,
     activity: Arc<InMemoryActivity>,
     gate: Arc<dyn SessionGate>,
     drain: std::time::Duration,
+    shutdown: tokio::sync::broadcast::Receiver<()>,
 ) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
@@ -108,10 +109,18 @@ pub async fn serve(
         .map_err(|err| format!("tcp trigger {}: {err}", config.listen))?;
     tracing::info!(addr = %addr, node = %node.name(), "tcp trigger listening");
     let shared = Shared::new(config, node, activity, gate);
-    // Boxed: `shutdown_signal` is `!Unpin` and `run_listener` needs to
-    // re-poll it across loop iterations.
-    let shutdown = Box::pin(crate::admin::shutdown_signal());
-    run_listener(listener, shared, drain, shutdown).await
+    run_listener(listener, shared, drain, wait_shutdown(shutdown)).await
+}
+
+/// The shutdown future of one listener: the broadcast receiver mapped to
+/// `()` and boxed so `run_listener` can re-poll it across loop iterations
+/// (`Pin<Box<...>>` is `Unpin`, the plain async block is not).
+fn wait_shutdown(
+    mut shutdown: tokio::sync::broadcast::Receiver<()>,
+) -> impl std::future::Future<Output = ()> + Unpin {
+    Box::pin(async move {
+        let _ = shutdown.recv().await;
+    })
 }
 
 /// Everything the session tasks and the idle watcher share.
@@ -2297,6 +2306,25 @@ mod tests {
             1,
             "no pump may outlive the cancelled session and re-acquire"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn wait_shutdown_completes_once_the_broadcast_fires() {
+        // The shutdown adapter is a plain `()` future that finishes with the
+        // broadcast: it must not complete before the send and must complete
+        // right after it.
+        let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+        let mut wait = wait_shutdown(rx);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut wait)
+                .await
+                .is_err(),
+            "the future must not complete before the signal"
+        );
+        tx.send(()).expect("send");
+        tokio::time::timeout(Duration::from_secs(5), &mut wait)
+            .await
+            .expect("the signal completes the future");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

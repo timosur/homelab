@@ -138,7 +138,10 @@ triggers:
 
 On `SIGTERM`/`SIGINT` the listeners stop accepting. TCP trigger sessions keep
 running for up to `shutdown.drainTimeoutSeconds` (default 30) and are then
-ended; their claims and metrics are released exactly once.
+ended; their claims and metrics are released exactly once. The admin
+endpoints (`/healthz`, `/readyz`, `/metrics`) stay up until the drain ends,
+so a scrape or probe during the drain still works; a trigger that somehow
+outlives the drain is force-stopped 5 seconds after it.
 
 ### Validation
 
