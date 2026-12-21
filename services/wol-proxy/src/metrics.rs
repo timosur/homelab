@@ -377,9 +377,10 @@ mod tests {
         // the value just set.
         assert!(body.contains("wol_proxy_tcp_release_queue_depth{"));
         assert!(
-            body.lines()
-                .any(|line| line.starts_with("wol_proxy_tcp_release_queue_depth{")
-                    && line.ends_with(" 3")),
+            body.lines().any(
+                |line| line.starts_with("wol_proxy_tcp_release_queue_depth{")
+                    && line.ends_with(" 3")
+            ),
             "{body}"
         );
     }
