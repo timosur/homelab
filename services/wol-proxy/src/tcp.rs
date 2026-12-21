@@ -11,7 +11,8 @@
 //! Every byte in either direction (SSH keepalives too) touches the
 //! per-session idle clock and the node's `ActivityTracker`, so an open TCP
 //! session counts as activity for the coordinator. A session silent for
-//! `idleTimeoutMinutes` releases its claim but stays connected; the next byte
+//! `idleTimeoutMinutes` releases its claim but stays connected — a session
+//! still connecting (probing or waking) is exempt; the next byte
 //! re-acquires the claim before it is forwarded, and the connection is closed
 //! when that fails. Claims, activity accounting and the in-flight session
 //! gauge are released exactly once through RAII guards, on errors and on task
@@ -194,6 +195,10 @@ struct Session {
     op: tokio::sync::Mutex<()>,
     /// Time of the last byte in either direction (the idle clock).
     last_activity: StdMutex<std::time::Instant>,
+    /// Set once the endpoint is reachable and the session is pipe-bound:
+    /// a session still connecting (probe/wake) is exempt from the idle
+    /// release, however long the wake takes.
+    serving: AtomicBool,
     /// Set when the session task ends (keeper drop, cancellation included):
     /// no further claim is acquired for this session, so a pump that was
     /// already scheduled cannot re-acquire after the release.
@@ -208,6 +213,7 @@ impl Session {
             claim: StdMutex::new(None),
             op: tokio::sync::Mutex::new(()),
             last_activity: StdMutex::new(std::time::Instant::now()),
+            serving: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         }
     }
@@ -238,6 +244,17 @@ impl Session {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .is_some()
+    }
+
+    /// The connecting phase ends when the endpoint is reachable: from here
+    /// on the session is pipe-bound and may idle-release.
+    fn begin_serving(&self) {
+        self.serving.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the session left the connecting phase and may idle-release.
+    fn serving(&self) -> bool {
+        self.serving.load(Ordering::SeqCst)
     }
 
     /// Acquire the claim when this session does not hold one (a no-op while
@@ -277,7 +294,9 @@ impl Session {
         let Ok(_op) = self.op.try_lock() else {
             return false;
         };
-        if !self.held() || self.age() < self.shared.timing().idle_timeout {
+        // A session still connecting (probe/wake) keeps its claim however
+        // long the wake takes; the idle release starts once it serves.
+        if !self.serving() || !self.held() || self.age() < self.shared.timing().idle_timeout {
             return false;
         }
         tracing::info!(
@@ -438,7 +457,12 @@ impl Session {
                 },
                 read = stream.read(&mut scratch), if !full => match read {
                     Ok(0) => break Err(ServeErr::ClientGone),
-                    Ok(n) => buffer.extend_from_slice(&scratch[..n]),
+                    Ok(n) => {
+                        buffer.extend_from_slice(&scratch[..n]);
+                        // Buffered bytes are activity too: they keep the
+                        // idle clock fresh while the node wakes.
+                        self.touch();
+                    }
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => break Err(ServeErr::ClientGone),
                 },
@@ -561,8 +585,14 @@ async fn pipe(session: Arc<Session>, client: TcpStream, endpoint: TcpStream, ear
     let (target_read, mut target_write) = endpoint.into_split();
 
     // The bytes the client sent while the node woke arrive first, in order
-    // (SSH clients speak first, so they must arrive first).
+    // (SSH clients speak first, so they must arrive first). The session
+    // left its connecting phase, so the claim may have gone in between:
+    // re-acquire before flushing.
     if !early.is_empty() {
+        if session.ensure_claim().await.is_err() {
+            session.shared.metrics.reacquire_failed();
+            return;
+        }
         if target_write.write_all(&early).await.is_err() {
             return;
         }
@@ -733,6 +763,9 @@ async fn serve_connection(shared: Shared, session: Arc<Session>, stream: TcpStre
             match connected {
                 Err(err) => Err(err),
                 Ok((endpoint, early)) => {
+                    // The connecting phase ends here: the session is
+                    // pipe-bound and the idle release applies again.
+                    session.begin_serving();
                     // Pipe both ways with half-close; the pipe owns the
                     // sockets from here on.
                     let client = stream.take().expect("the client stream is open");
@@ -1436,6 +1469,69 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), wait_until(|| gate.releases() >= 3))
             .await
             .expect("B's idle release must not wait for A's hung acquire");
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_waking_session_is_exempt_from_the_idle_release() {
+        // The target is down for 3 s — three times the 1 s idle timeout.
+        // The session is still connecting, so the watcher must not release
+        // its claim; the buffered bytes are then forwarded with the held
+        // claim (no re-acquire, no release).
+        let port = reserved_port();
+        let node = Node::with_fns(
+            node_config(),
+            move |_| {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                        .await
+                        .expect("target comes up");
+                    tokio::spawn(async move {
+                        while let Ok((stream, _peer)) = listener.accept().await {
+                            tokio::spawn(echo(stream));
+                        }
+                    });
+                    Ok(())
+                }) as BoxFuture<'static, Result<(), String>>
+            },
+            |_| Box::pin(async { true }) as BoxFuture<'static, bool>,
+        );
+        let gate = Arc::new(FakeGate::new());
+        let mut config = trigger_config(format!("127.0.0.1:{port}"));
+        config.wake_timeout_seconds = 10;
+        let (addr, _shared, handle) = start_with(
+            config,
+            node,
+            gate.clone(),
+            Timing {
+                idle_timeout: Duration::from_secs(1),
+                ..timing()
+            },
+        )
+        .await;
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client.write_all(b"wake me").await.expect("write");
+        client.flush().await.expect("flush");
+        // Past the idle timeout while the wake is still running: the claim
+        // must still be held.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            gate.releases(),
+            0,
+            "the connecting session must not idle-release"
+        );
+        let mut out = vec![0u8; 7];
+        tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut out))
+            .await
+            .expect("buffered bytes delivered after the wake")
+            .expect("read");
+        assert_eq!(&out, b"wake me");
+        // The bytes were forwarded with the held claim: no re-acquire and
+        // no release happened.
+        assert_eq!(gate.acquires(), 1);
+        assert_eq!(gate.releases(), 0);
         handle.abort();
     }
 

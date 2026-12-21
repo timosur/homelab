@@ -106,8 +106,9 @@ the intended use is SSH). Every accepted connection:
    half-close (an EOF in one direction keeps the other direction open);
 3. counts every byte in either direction as node activity. A session silent
    for `idleTimeoutMinutes` releases its power-coordinator claim but stays
-   connected; the next byte re-acquires the claim before it is forwarded,
-   and the connection closes when that fails.
+   connected — a session still connecting (probing or waking) is exempt; the
+   next byte re-acquires the claim before it is forwarded, and the connection
+   closes when that fails.
 
 Rejected connections (gate denial, gate unavailability or wake timeout) get
 `rejectBanner` (or a default message) and a close; the default message for an
