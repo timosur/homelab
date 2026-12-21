@@ -936,6 +936,15 @@ async fn serve_connection(shared: Shared, session: Arc<Session>, mut stream: Tcp
             match connected {
                 Err(err) => Err(err),
                 Ok((endpoint, early)) => {
+                    // Delivering the wake-buffered bytes is activity: the
+                    // idle clock restarts before the connecting exemption
+                    // ends, so a wake longer than the idle timeout cannot
+                    // make the claim look stale the instant the session
+                    // starts serving (and get it released before the first
+                    // buffered byte goes out).
+                    if !early.is_empty() {
+                        session.touch();
+                    }
                     // The connecting phase ends here: the session is
                     // pipe-bound and the idle release applies again.
                     session.begin_serving();
