@@ -30,6 +30,9 @@ use crate::workspace::ReleaseError;
 const TICK: Duration = Duration::from_secs(5);
 /// The shortest pause between two wakes of one node.
 const WAKE_INTERVAL: Duration = Duration::from_secs(15);
+/// How long Kubernetes may call a node ready after its suspend: a guard that
+/// does not answer is expected until then.
+const SUSPEND_SETTLE: Duration = Duration::from_secs(60);
 
 /// The scheduling gate of the pods that run on the admission group.
 /// Implementations bound every call.
@@ -132,6 +135,7 @@ impl Coordinator {
                 fenced: None,
                 lease: None,
                 last_wake: None,
+                suspended: None,
                 needs_retire: true,
                 release_settled: false,
                 pod_rejected: None,
@@ -162,6 +166,8 @@ struct Worker<'a> {
     /// The node Lease as of the fence.
     lease: Option<String>,
     last_wake: Option<Instant>,
+    /// When the guard last confirmed a suspend, until the next fence.
+    suspended: Option<Instant>,
     /// The epoch of a `suspending` phase may have authorized a suspend request:
     /// retire it before anything else. True at first, because an earlier
     /// leadership may have been cut off in the middle.
@@ -245,8 +251,16 @@ impl<'a> Worker<'a> {
                 if wanted {
                     self.wake(false);
                 }
+                if self
+                    .suspended
+                    .is_some_and(|at| at.elapsed() < SUSPEND_SETTLE)
+                {
+                    tracing::debug!(node = %name, error = %err, "the suspended node does not answer");
+                    return Ok(());
+                }
                 return Err(err);
             }
+            self.suspended = None;
             self.lease = Some(self.lease_revision().await?);
             self.fenced = Some(state.epoch);
             return Ok(());
@@ -340,7 +354,10 @@ impl<'a> Worker<'a> {
         // The triggers must send a wake packet again.
         self.node.node.mark_asleep();
         match result {
-            Ok(()) => metrics::record_suspend(name),
+            Ok(()) => {
+                self.suspended = Some(Instant::now());
+                metrics::record_suspend(name);
+            }
             Err(err) => tracing::warn!(
                 node = %name,
                 error = %err,
@@ -1184,6 +1201,49 @@ mod tests {
         process.activity.request_started("desktop");
         ticks(1).await;
         assert_eq!(desktop.wakes(), 1);
+    }
+
+    thread_local! {
+        /// What this test logged: each test runs on its own thread.
+        static LOG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    struct ThreadLog;
+
+    impl std::io::Write for ThreadLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            LOG.with_borrow_mut(|log| log.write(bytes))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_guard_is_reported_only_after_a_suspend_has_settled() {
+        // Global: a logger of one thread misses lines that the threads of
+        // other tests reached first.
+        tracing_subscriber::fmt().with_writer(|| ThreadLog).init();
+        let warned = || {
+            let log = LOG.with_borrow(|log| String::from_utf8(log.clone()).unwrap());
+            log.contains("cannot coordinate the node")
+        };
+        let (api, desktop) = setup();
+        let machine = Arc::downgrade(&desktop);
+        desktop.on_suspend(move || {
+            // Asleep, but Kubernetes still calls it ready.
+            let machine = machine.upgrade().unwrap();
+            machine.on_fence(|| Err(PowerGuardError::TimedOut));
+            Ok(())
+        });
+        let _process = Process::start(&api, &[Arc::clone(&desktop)], Duration::ZERO, None);
+        ticks(10).await;
+        assert_eq!(desktop.suspends(), 1);
+        assert!(desktop.guard_calls().len() > 3);
+        assert!(!warned());
+        ticks(5).await;
+        assert!(warned());
     }
 
     #[tokio::test(start_paused = true)]
