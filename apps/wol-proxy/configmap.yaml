@@ -1,3 +1,5 @@
+# Rust wol-proxy (services/wol-proxy/README.md). This file and the image pin in deployment.yaml must
+# change in ONE commit: the Python image cannot read this format. See docs/wol-proxy-rust-rollout.md.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -5,92 +7,142 @@ metadata:
   namespace: wol-proxy
 data:
   config.yaml: |
-    backends:
-      - name: ollama
-        listenPort: 11434
-        targetHost: 192.168.2.47
-        targetPort: 11434
-        wolMac: "2c:f0:5d:05:9d:80"
-        wolHost: "192.168.2.100"
-        wolBroadcast: "192.168.2.255"
-        idleTimeoutMinutes: 5
-        wakeTimeoutSeconds: 120
-        sshUser: timosur
-        sshKeyPath: /secrets/ssh-key
-        cachedPaths:
-          - /api/tags
-          - /api/ps
-          - /api/version
-        cachedPathDefaults:
-          /api/tags: '{"models":[{"name":"bge-m3:latest","model":"bge-m3:latest","modified_at":"2026-03-28T11:30:40.526736601Z","size":1157672605,"digest":"7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab","details":{"parent_model":"","format":"gguf","family":"bert","families":["bert"],"parameter_size":"566.70M","quantization_level":"F16"}},{"name":"nemotron-3-nano:4b","model":"nemotron-3-nano:4b","modified_at":"2026-03-22T18:47:59.235599268Z","size":2837597147,"digest":"6cc467f054393a55e98a74098abde0c762ffb6d1d8cd64becf30458f38886197","details":{"parent_model":"","format":"gguf","family":"nemotron_h","families":["nemotron_h"],"parameter_size":"4.0B","quantization_level":"Q4_K_M"}},{"name":"mistral:7b","model":"mistral:7b","modified_at":"2026-03-20T09:24:58.08436782Z","size":4372824384,"digest":"6577803aa9a036369e481d648a2baebb381ebc6e897f2bb9a766a2aa7bfbc1cf","details":{"parent_model":"","format":"gguf","family":"llama","families":["llama"],"parameter_size":"7.2B","quantization_level":"Q4_K_M"}},{"name":"devstral:latest","model":"devstral:latest","modified_at":"2026-03-20T09:09:07.081130169Z","size":14333928046,"digest":"9bd74193e93935e9d8564d88607b220a9d341c4a36b748cffcbd9ad4f47a9ca9","details":{"parent_model":"","format":"gguf","family":"llama","families":["llama"],"parameter_size":"23.6B","quantization_level":"Q4_K_M"}}]}'
-          /api/ps: '{"models":[]}'
-          /api/version: '{"version":"0.18.2"}'
+    apiVersion: wol-proxy.io/v1alpha1
 
-    nodeGroups:
+    admin:
+      listen: "0.0.0.0:9109"
+
+    nodes:
       - name: desktop
-        listenPort: 8080
-        # Admission is enabled before the power interlock. Quotas and worker labels remain disabled
-        # until the documented workspace and power acceptance tests pass.
-        sandboxNamespace: dark-factory-sandboxes
-        sandboxInstance: dark-factory
-        sandboxWorkspaceStorageClass: dark-factory-nfs
-        sandboxWorkspaceDeleteActor: system:serviceaccount:dark-factory:dark-factory-control-plane
         kubernetesNode: homelab-amd-desktop
-        sandboxAdmissionEnabled: true
-        sandboxPowerInterlockEnabled: true
-        # Pending/running Dark Factory image builds are pinned to this node: wake it, keep it awake.
-        buildNamespace: dark-factory-builds
-        # homelab-gpu is in the pool only so wol-proxy owns its power: the dev-gpu SSH target must be
-        # a worker of this group, and the pool coordinates the ollama backend's sleep. Dark Factory
-        # sandboxes still land on the desktop only (homelab-gpu has no sandbox-worker label). The
-        # shared gate needs every worker ready, so a dead GPU blocks Dark Factory (as on 2026-12-17).
-        sandboxPool:
-          backends: [ollama]
-          workers:
-            - node: homelab-amd-desktop
-              suspendHost: "192.168.2.241"
-              wolMac: "30:9c:23:8a:30:e3"
-              wolHost: "192.168.2.100"
-              wolBroadcast: "192.168.2.255"
-              powerKeyPath: /run/desktop-power-ssh/id
-              knownHostsPath: /run/desktop-ssh/known_hosts
-            - node: homelab-gpu
-              suspendHost: "192.168.2.47"
-              wolMac: "2c:f0:5d:05:9d:80"
-              wolHost: "192.168.2.100"
-              wolBroadcast: "192.168.2.255"
-              powerKeyPath: /run/gpu-power-ssh/id
-              knownHostsPath: /run/gpu-ssh/known_hosts
-        wolMac: "30:9c:23:8a:30:e3"
-        wolHost: "192.168.2.100"
-        wolBroadcast: "192.168.2.255"
-        suspendHost: "192.168.2.241"
-        sshUser: timosur
-        sshKeyPath: /secrets/ssh-key
-        idleTimeoutMinutes: 5
+        mac: "30:9c:23:8a:30:e3"
+        broadcast: "192.168.2.255"
+        wake:
+          - method: ssh-relay
+            host: "192.168.2.100"
+            user: timosur
+            keyPath: /secrets/ssh-key
+            knownHosts: /run/relay-ssh/known_hosts
+        ready:
+          # Kubernetes reports a sleeping node as Ready for a while; the host sshd does not lie.
+          tcp: "192.168.2.241:22"
+          kubernetesNodeReady: true
         wakeTimeoutSeconds: 120
-        backends:
-          - hostname: "docs.timosur.com"
-            target: "paperless.paperless.svc.cluster.local:8000"
-          - hostname: "vinyl.home.timosur.com"
-            target: "vinyl-frontend.vinyl-manager.svc.cluster.local:3000"
-            pathRoutes:
-              - prefix: "/api/"
-                target: "vinyl-backend.vinyl-manager.svc.cluster.local:8000"
+        sleep:
+          idleAfterMinutes: 5
+          host: "192.168.2.241"
+          user: dark-factory-power
+          keyPath: /run/desktop-power-ssh/id
+          knownHosts: /run/desktop-ssh/known_hosts
 
-    # SSH dev sandbox entry points, one listen port per target node. Each
-    # listener wakes its node on connect and proxies raw SSH bytes to
-    # <nodeIP>:2222, the sandbox hostPort (see apps/dev-sandbox). The shared
-    # power interlock counts active sessions in ssh_active.
-    sshTargets:
       - name: gpu
-        listenPort: 2201
-        targetHost: "192.168.2.47"
-        targetPort: 2222
-        wolMac: "2c:f0:5d:05:9d:80"
-        wolHost: "192.168.2.100"
-        wolBroadcast: "192.168.2.255"
+        kubernetesNode: homelab-gpu
+        mac: "2c:f0:5d:05:9d:80"
+        broadcast: "192.168.2.255"
+        wake:
+          - method: ssh-relay
+            host: "192.168.2.100"
+            user: timosur
+            keyPath: /secrets/ssh-key
+            knownHosts: /run/relay-ssh/known_hosts
+        ready:
+          # Not the Ollama port: the SSH trigger must work while Ollama is down.
+          tcp: "192.168.2.47:22"
+        # The SSH trigger cannot wait longer than this.
         wakeTimeoutSeconds: 300
-        idleTimeoutMinutes: 30
-        sshUser: timosur
-        sshKeyPath: /secrets/ssh-key
+        sleep:
+          # One value per node: the longer one of Ollama (5) and the SSH sandbox (30).
+          idleAfterMinutes: 30
+          host: "192.168.2.47"
+          user: dark-factory-power
+          keyPath: /run/gpu-power-ssh/id
+          knownHosts: /run/gpu-ssh/known_hosts
+
+    triggers:
+      - http:
+          listen: "0.0.0.0:11434"
+          node: gpu
+          wakeMode: blocking
+          # Any other Host header gets a 404: list every name a client uses.
+          hosts:
+            - hostname: ollama-service.wol-proxy.svc.cluster.local
+              target: "192.168.2.47:11434"
+            - hostname: ollama-service.wol-proxy.svc
+              target: "192.168.2.47:11434"
+            - hostname: ollama-service.wol-proxy
+              target: "192.168.2.47:11434"
+            - hostname: ollama-service
+              target: "192.168.2.47:11434"
+            # kubectl port-forward
+            - hostname: localhost
+              target: "192.168.2.47:11434"
+          cachedPaths:
+            - /api/tags
+            - /api/ps
+            - /api/version
+          cachedPathDefaults:
+            /api/tags: '{"models":[{"name":"bge-m3:latest","model":"bge-m3:latest","modified_at":"2026-03-28T11:30:40.526736601Z","size":1157672605,"digest":"7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab","details":{"parent_model":"","format":"gguf","family":"bert","families":["bert"],"parameter_size":"566.70M","quantization_level":"F16"}},{"name":"nemotron-3-nano:4b","model":"nemotron-3-nano:4b","modified_at":"2026-03-22T18:47:59.235599268Z","size":2837597147,"digest":"6cc467f054393a55e98a74098abde0c762ffb6d1d8cd64becf30458f38886197","details":{"parent_model":"","format":"gguf","family":"nemotron_h","families":["nemotron_h"],"parameter_size":"4.0B","quantization_level":"Q4_K_M"}},{"name":"mistral:7b","model":"mistral:7b","modified_at":"2026-03-20T09:24:58.08436782Z","size":4372824384,"digest":"6577803aa9a036369e481d648a2baebb381ebc6e897f2bb9a766a2aa7bfbc1cf","details":{"parent_model":"","format":"gguf","family":"llama","families":["llama"],"parameter_size":"7.2B","quantization_level":"Q4_K_M"}},{"name":"devstral:latest","model":"devstral:latest","modified_at":"2026-03-20T09:09:07.081130169Z","size":14333928046,"digest":"9bd74193e93935e9d8564d88607b220a9d341c4a36b748cffcbd9ad4f47a9ca9","details":{"parent_model":"","format":"gguf","family":"llama","families":["llama"],"parameter_size":"23.6B","quantization_level":"Q4_K_M"}}]}'
+            /api/ps: '{"models":[]}'
+            /api/version: '{"version":"0.18.2"}'
+
+      - http:
+          listen: "0.0.0.0:8080"
+          node: desktop
+          wakeMode: wakePage
+          hosts:
+            - hostname: docs.timosur.com
+              target: "paperless.paperless.svc.cluster.local:8000"
+            - hostname: vinyl.home.timosur.com
+              target: "vinyl-frontend.vinyl-manager.svc.cluster.local:3000"
+              pathRoutes:
+                - prefix: /api/
+                  target: "vinyl-backend.vinyl-manager.svc.cluster.local:8000"
+          # The binary reads this key in snake_case.
+          wake_page:
+            lang: de
+            title: "Desktop-Node wird hochgefahren…"
+            text: "WoL-Paket gesendet. Bitte warten."
+            readyTitle: "Bereit!"
+            readyText: "Weiterleitung…"
+            wakingText: "Node startet…"
+            sleepingText: "Warte auf Aufwach-Signal…"
+
+      # SSH dev sandbox (apps/dev-sandbox): raw bytes to the sandbox hostPort.
+      - tcp:
+          listen: "0.0.0.0:2201"
+          node: gpu
+          target: "192.168.2.47:2222"
+          wakeTimeoutSeconds: 300
+          idleTimeoutMinutes: 30
+
+      # A finished sandbox pod still holds its workspace until Kubernetes removes it.
+      - pods:
+          node: desktop
+          namespace: dark-factory-sandboxes
+          includeFinished: true
+      # Image builds are pinned to the desktop.
+      - pods:
+          node: desktop
+          namespace: dark-factory-builds
+
+    # The webhooks fail closed. The GPU is no worker of this group, so a dead GPU blocks nothing.
+    admission:
+      listen: "0.0.0.0:9443"
+      namespace: dark-factory-sandboxes
+      instance: dark-factory
+      storageClass: dark-factory-nfs
+      deleteActor: system:serviceaccount:dark-factory:dark-factory-control-plane
+      nodes: [desktop]
+      certPath: /run/dark-factory-admission/tls.crt
+      keyPath: /run/dark-factory-admission/tls.key
+
+    leaderElection:
+      leaseName: wol-proxy-coordinator
+
+    # The host power guards pin the UID and the epoch of this ConfigMap: never recreate or rename it.
+    interlock:
+      configmapName: dark-factory-interlock
+
+    # Short on purpose: with one replica the admission webhook is down until the old pod is gone.
+    shutdown:
+      drainTimeoutSeconds: 5

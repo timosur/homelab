@@ -16,6 +16,8 @@ spec:
         app: wol-proxy
     spec:
       serviceAccountName: wol-proxy
+      # Longer than the drain (5 s) plus the bounded cleanup of the TCP trigger (31 s).
+      terminationGracePeriodSeconds: 60
       securityContext:
         fsGroup: 1000
       # Run on control plane (always on)
@@ -76,7 +78,28 @@ spec:
       containers:
         - name: wol-proxy
           image: ghcr.io/timosur/homelab/wol-proxy:sha-9590bb1@sha256:90ef64f6f3c80a9d87009a5011d025b8341d67c5b8d74de516257151611ca594
+          args: ["serve", "--config", "/config/config.yaml"]
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
           ports:
+            - containerPort: 9109
+              name: admin
             - containerPort: 11434
               name: ollama
             - containerPort: 8080
@@ -85,8 +108,6 @@ spec:
               name: admission
             - containerPort: 2201
               name: ssh-gpu
-            - containerPort: 2202
-              name: ssh-desktop
           resources:
             requests:
               cpu: 10m
@@ -100,6 +121,9 @@ spec:
               readOnly: true
             - name: ssh-key
               mountPath: /secrets
+              readOnly: true
+            - name: relay-known-hosts
+              mountPath: /run/relay-ssh
               readOnly: true
             - name: admission-tls
               mountPath: /run/dark-factory-admission
@@ -116,16 +140,19 @@ spec:
             - name: gpu-power-key
               mountPath: /run/gpu-power-ssh
               readOnly: true
+          # Both endpoints only say that the process serves. Never gate readiness on nodes or the
+          # leadership: without a Ready pod the admission webhooks reject every sandbox pod.
           livenessProbe:
-            tcpSocket:
-              port: 11434
+            httpGet:
+              path: /healthz
+              port: admin
             initialDelaySeconds: 5
             periodSeconds: 30
           readinessProbe:
-            tcpSocket:
-              port: 11434
-            initialDelaySeconds: 5
-            periodSeconds: 10
+            httpGet:
+              path: /readyz
+              port: admin
+            periodSeconds: 5
       volumes:
         - name: config
           configMap:
@@ -135,6 +162,11 @@ spec:
             secretName: wol-proxy-ssh-key
         - name: ssh-key
           emptyDir: {}
+        - name: relay-known-hosts
+          secret:
+            secretName: wol-proxy-relay-known-hosts
+            optional: true
+            defaultMode: 288
         - name: admission-tls
           secret:
             secretName: dark-factory-admission-tls
