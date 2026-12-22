@@ -13,6 +13,7 @@ use serde::Deserialize;
 use crate::cluster::PodRule;
 use crate::power_guard::SshPowerGuard;
 use crate::wake_page::WakePage;
+use crate::workspace::AdmissionSettings;
 
 pub const API_VERSION: &str = "wol-proxy.io/v1alpha1";
 pub const DEFAULT_ADMIN_LISTEN: &str = "0.0.0.0:9109";
@@ -46,6 +47,10 @@ pub struct Config {
     /// the stage-3 in-memory `AlwaysAllowGate`.
     #[serde(default)]
     pub interlock: Option<InterlockConfig>,
+    /// The Dark Factory admission webhook (stage 5): its pods start once all
+    /// of its nodes are awake.
+    #[serde(default)]
+    pub admission: Option<AdmissionSettings>,
 }
 
 /// Lease-based leader election: one replica holds the coordination Lease and
@@ -611,6 +616,16 @@ impl Config {
         Ok(config)
     }
 
+    /// The Kubernetes names of the admission nodes, in their order.
+    pub fn admission_kubernetes_nodes(&self, admission: &AdmissionSettings) -> Vec<String> {
+        admission
+            .nodes
+            .iter()
+            .filter_map(|name| self.nodes.iter().find(|node| node.name == *name))
+            .filter_map(|node| node.kubernetes_node.clone())
+            .collect()
+    }
+
     /// Full validation; returns every problem found, not just the first.
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors: Vec<String> = Vec::new();
@@ -1026,6 +1041,78 @@ impl Config {
                     "interlock: twice heartbeatIntervalSeconds ({}) must be smaller than entryTtlSeconds ({})",
                     interlock.heartbeat_interval_seconds, interlock.entry_ttl_seconds
                 ));
+            }
+        }
+
+        if let Some(admission) = &self.admission {
+            match parse_target_addr(&admission.listen, "admission listen") {
+                Ok(addr) => listen_ports.push((addr.port, "admission listen".to_string())),
+                Err(err) => errors.push(err),
+            }
+            if self.admin.is_none() {
+                let addr = parse_listen_addr(DEFAULT_ADMIN_LISTEN, "admin listen");
+                listen_ports.extend(addr.map(|addr| (addr.port, "admin listen".to_string())));
+            }
+            for (field, value) in [
+                ("namespace", &admission.namespace),
+                ("instance", &admission.instance),
+                ("storageClass", &admission.storage_class),
+                ("certPath", &admission.cert_path),
+                ("keyPath", &admission.key_path),
+            ] {
+                if value.is_empty() || value.chars().any(char::is_whitespace) {
+                    errors.push(format!(
+                        "admission: {field} {value:?} must be a non-empty string without spaces"
+                    ));
+                }
+            }
+            if admission.nodes.is_empty() {
+                errors.push("admission: at least one node is required".to_string());
+            }
+            let mut seen_kubernetes_nodes = HashSet::new();
+            for name in self.admission_kubernetes_nodes(admission) {
+                if !seen_kubernetes_nodes.insert(name.clone()) {
+                    errors.push(format!("admission: duplicate kubernetesNode {name:?}"));
+                }
+            }
+            let mut seen_nodes: HashSet<&str> = HashSet::new();
+            for name in &admission.nodes {
+                if !seen_nodes.insert(name) {
+                    errors.push(format!("admission: duplicate node {name:?}"));
+                    continue;
+                }
+                let Some(node) = self.nodes.iter().find(|node| node.name == *name) else {
+                    errors.push(format!(
+                        "admission: node {name:?} is not one of the configured nodes"
+                    ));
+                    continue;
+                };
+                if node.sleep.is_none() {
+                    errors.push(format!("admission: node {name:?} needs a sleep section"));
+                }
+                if node.kubernetes_node.as_deref().unwrap_or("").is_empty() {
+                    errors.push(format!("admission: node {name:?} needs kubernetesNode"));
+                }
+                // Gated pods must wake the node, and a finished pod still
+                // holds its workspace there.
+                let covered = |rule: &PodRule| {
+                    rule.node == *name
+                        && rule.namespace == admission.namespace
+                        && rule.include_finished
+                        && rule.label_selector.is_none()
+                };
+                if !self
+                    .triggers
+                    .iter()
+                    .filter_map(|trigger| trigger.pods.as_ref())
+                    .any(covered)
+                {
+                    errors.push(format!(
+                        "admission: node {name:?} needs a pods trigger for namespace {:?} with \
+                         includeFinished: true and without a labelSelector",
+                        admission.namespace
+                    ));
+                }
             }
         }
 
@@ -2195,6 +2282,124 @@ triggers:
                 "{expected}: {errors:?}"
             );
         }
+    }
+
+    fn admission_yaml() -> String {
+        format!(
+            r#"{}
+  - pods:
+      node: gpu
+      namespace: sandboxes
+      includeFinished: true
+  - pods:
+      node: desktop
+      namespace: sandboxes
+      includeFinished: true
+admission:
+  listen: "0.0.0.0:8443"
+  namespace: sandboxes
+  instance: factory
+  storageClass: shared
+  deleteActor: system:serviceaccount:factory:control-plane
+  nodes: [gpu, desktop]
+  certPath: /tls/tls.crt
+  keyPath: /tls/tls.key
+"#,
+            sleep_yaml()
+                .replace("name: media", "name: gpu\n    kubernetesNode: k8s-gpu")
+                .replace(
+                    "triggers:",
+                    r#"    sleep:
+      idleAfterMinutes: 30
+      host: "192.0.2.21"
+      user: guard
+      keyPath: /keys/guard
+      knownHosts: /keys/known_hosts
+triggers:"#
+                )
+                .trim_end()
+        )
+    }
+
+    #[test]
+    fn admission_config_parses_and_maps_the_node_names() {
+        let config = parse(&admission_yaml()).expect("valid");
+        let admission = config.admission.as_ref().unwrap();
+        assert_eq!(admission.storage_class, "shared");
+        assert_eq!(admission.nodes, ["gpu", "desktop"]);
+        assert_eq!(
+            config.admission_kubernetes_nodes(admission),
+            ["k8s-gpu", "k8s-desktop"]
+        );
+    }
+
+    #[test]
+    fn invalid_admission_config_is_rejected() {
+        let nodes = "nodes: [gpu, desktop]";
+        let gpu_rule = "node: gpu\n      namespace: sandboxes\n      includeFinished: true";
+        let admin = "admin:\n  listen: \"0.0.0.0:8443\"\ninterlock: {}\n";
+        let http = "triggers:\n  - tcp:\n      listen: \"0.0.0.0:8443\"\n      \
+                    target: \"192.0.2.20:22\"\n      node: desktop\n";
+        for (from, to, expected) in [
+            (nodes, "nodes: []", "at least one node is required"),
+            (nodes, "nodes: [gpu, gpu]", "duplicate node"),
+            (nodes, "nodes: [gpu, other]", "not one of the configured"),
+            (
+                "kubernetesNode: k8s-gpu",
+                "",
+                "\"gpu\" needs kubernetesNode",
+            ),
+            ("k8s-gpu", "k8s-desktop", "duplicate kubernetesNode"),
+            (
+                gpu_rule,
+                "node: gpu\n      namespace: sandboxes",
+                "needs a pods trigger",
+            ),
+            (
+                gpu_rule,
+                "node: gpu\n      namespace: other\n      includeFinished: true",
+                "needs a pods trigger",
+            ),
+            (
+                gpu_rule,
+                "node: gpu\n      namespace: sandboxes\n      includeFinished: true\n      \
+                 labelSelector: a=b",
+                "needs a pods trigger",
+            ),
+            ("0.0.0.0:8443", ":8443", "admission listen"),
+            ("0.0.0.0:8443", "0.0.0.0:9109", "duplicate listen port 9109"),
+            ("interlock: {}\n", admin, "duplicate listen port 8443"),
+            ("triggers:\n", http, "duplicate listen port 8443"),
+            ("certPath: /tls/tls.crt", "certPath: \"\"", "certPath"),
+            (
+                "keyPath: /tls/tls.key",
+                "keyPath: \"\"",
+                "admission: keyPath",
+            ),
+            ("instance: factory", "instance: \"\"", "instance"),
+            ("storageClass: shared", "storageClass: \"\"", "storageClass"),
+            (
+                "instance: factory",
+                "instance: factory\n  bogus: 1",
+                "bogus",
+            ),
+        ] {
+            let text = admission_yaml();
+            assert!(text.contains(from), "{from}");
+            let errors = parse(&text.replace(from, to)).unwrap_err();
+            assert!(
+                errors.iter().any(|error| error.contains(expected)),
+                "{expected}: {errors:?}"
+            );
+        }
+        // A node that never sleeps cannot be fenced.
+        let mut config = parse(&admission_yaml()).unwrap();
+        config.nodes[1].sleep = None;
+        let errors = config.validate().unwrap_err();
+        assert!(
+            errors.contains(&"admission: node \"gpu\" needs a sleep section".to_string()),
+            "{errors:?}"
+        );
     }
 
     #[test]

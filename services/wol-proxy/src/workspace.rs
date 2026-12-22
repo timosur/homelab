@@ -31,7 +31,8 @@ const RECORDS_KEY: &str = "workspace_records";
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The `admission` section of the configuration.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AdmissionSettings {
     pub listen: String,
     pub namespace: String,
@@ -39,8 +40,8 @@ pub struct AdmissionSettings {
     pub storage_class: String,
     /// The only user that may delete a task claim; empty: nobody.
     pub delete_actor: String,
-    /// The worker nodes. The first one is the gate node: its interlock entry
-    /// carries the release phase.
+    /// The worker nodes by their name in this configuration. The first one is
+    /// the gate node: its interlock entry carries the release phase.
     pub nodes: Vec<String>,
     pub cert_path: String,
     pub key_path: String,
@@ -478,6 +479,9 @@ pub struct SandboxGate {
     kube: Arc<dyn KubeApi>,
     store: Arc<dyn ReservationStore>,
     settings: AdmissionSettings,
+    /// The Kubernetes names of `settings.nodes`: what bindings target and the
+    /// reservations record.
+    kubernetes_nodes: Vec<String>,
 }
 
 impl SandboxGate {
@@ -485,6 +489,7 @@ impl SandboxGate {
         kube: Arc<dyn KubeApi>,
         store: Arc<dyn ReservationStore>,
         settings: AdmissionSettings,
+        kubernetes_nodes: Vec<String>,
     ) -> Result<SandboxGate, String> {
         if [
             &settings.namespace,
@@ -496,18 +501,26 @@ impl SandboxGate {
         {
             return Err("workspace admission context is required".to_string());
         }
-        if !distinct_names(settings.nodes.iter().map(|node| Some(node.as_str()))) {
+        if ![&settings.nodes, &kubernetes_nodes]
+            .iter()
+            .all(|nodes| distinct_names(nodes.iter().map(|node| Some(node.as_str()))))
+        {
             return Err("sandbox worker nodes must be nonempty and distinct".to_string());
         }
         Ok(SandboxGate {
             kube,
             store,
             settings,
+            kubernetes_nodes,
         })
     }
 
     pub fn settings(&self) -> &AdmissionSettings {
         &self.settings
+    }
+
+    pub fn kubernetes_nodes(&self) -> &[String] {
+        &self.kubernetes_nodes
     }
 
     async fn get(&self, path: &str) -> Result<Value, String> {
@@ -811,7 +824,7 @@ impl SandboxGate {
             ("claim_uid".to_string(), json!(identity.claim_uid)),
             ("pod_name".to_string(), json!(identity.pod_name)),
             ("pod_uid".to_string(), json!(identity.pod_uid)),
-            ("possible_nodes".to_string(), json!(self.settings.nodes)),
+            ("possible_nodes".to_string(), json!(self.kubernetes_nodes)),
         ])
     }
 
@@ -1139,9 +1152,16 @@ pub(crate) mod testing {
         }
     }
 
+    /// Kubernetes calls the nodes differently than the configuration.
+    pub fn kubernetes_nodes(settings: &AdmissionSettings) -> Vec<String> {
+        let name = |node: &String| format!("k8s-{node}");
+        settings.nodes.iter().map(name).collect()
+    }
+
     pub fn harness_with(settings: AdmissionSettings) -> Harness {
         let (kube, store) = (Arc::new(FakeKube::default()), FakeStore::new());
-        let gate = SandboxGate::new(kube.clone(), store.clone(), settings).unwrap();
+        let kubernetes = kubernetes_nodes(&settings);
+        let gate = SandboxGate::new(kube.clone(), store.clone(), settings, kubernetes).unwrap();
         Harness {
             kube,
             store,
@@ -1379,7 +1399,7 @@ mod tests {
         let harness = harness();
         let (pod, mut claim) = fixtures();
         let record = json!({"claim_uid": "claim-uid", "pod_name": "run-df-1-1",
-                            "pod_uid": "pod-uid", "possible_nodes": ["desktop", "gpu"]});
+                            "pod_uid": "pod-uid", "possible_nodes": ["k8s-desktop", "k8s-gpu"]});
         harness
             .store
             .put(RECORDS_KEY, &json!({"task-df-1": record}).to_string());
@@ -1388,8 +1408,9 @@ mod tests {
             ("claim_uid", json!("other")),
             ("pod_name", json!("other")),
             ("pod_uid", json!("other")),
-            ("possible_nodes", json!(["desktop"])),
-            ("possible_nodes", json!(["gpu", "desktop"])),
+            ("possible_nodes", json!(["k8s-desktop"])),
+            ("possible_nodes", json!(["k8s-gpu", "k8s-desktop"])),
+            ("possible_nodes", json!(["desktop", "gpu"])),
         ] {
             let mut other = record.clone();
             other[key] = value;
@@ -1495,7 +1516,7 @@ mod tests {
             data[RECORDS_KEY],
             concat!(
                 r#"{"task-df-1":{"claim_uid":"claim-uid","pod_name":"run-df-1-1","#,
-                r#""pod_uid":"pod-uid","possible_nodes":["desktop","gpu"]},"#,
+                r#""pod_uid":"pod-uid","possible_nodes":["k8s-desktop","k8s-gpu"]},"#,
                 r#""task-zz-9":{"claim_uid":"c","pod_name":"p","pod_uid":"u","#,
                 r#""possible_nodes":["desktop"]}}"#
             )
@@ -1642,7 +1663,13 @@ mod tests {
             let fakes = harness();
             let api = Arc::new(FakeConfigMapApi::default());
             api.seed(fakes.store.data.lock().unwrap().clone());
-            let gate = SandboxGate::new(fakes.kube, api.clone(), settings()).unwrap();
+            let gate = SandboxGate::new(
+                fakes.kube,
+                api.clone(),
+                settings(),
+                kubernetes_nodes(&settings()),
+            )
+            .unwrap();
             let anchor = ConfigMapApi::get(&*api)
                 .await
                 .unwrap()
@@ -2135,7 +2162,12 @@ mod tests {
             },
         ] {
             let harness = harness();
-            assert!(SandboxGate::new(harness.kube, harness.store, bad).is_err());
+            let kubernetes = kubernetes_nodes(&settings());
+            assert!(SandboxGate::new(harness.kube, harness.store, bad, kubernetes).is_err());
+        }
+        for kubernetes in [vec![], vec!["same".to_string(); 2]] {
+            let harness = harness();
+            assert!(SandboxGate::new(harness.kube, harness.store, settings(), kubernetes).is_err());
         }
     }
 }

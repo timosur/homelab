@@ -269,6 +269,7 @@ fn review_workspace(request: &Value, settings: &AdmissionSettings, mutate: bool)
 fn review_binding<'a>(
     request: &'a Value,
     settings: &AdmissionSettings,
+    kubernetes_nodes: &[String],
 ) -> Result<(&'a str, &'a str), &'static str> {
     let binding = &request["object"];
     let legacy =
@@ -286,8 +287,7 @@ fn review_binding<'a>(
     let meta = optional_object(binding, "metadata").ok_or("invalid binding metadata")?;
     let target = &binding["target"];
     if !field_is(target, "kind", "Node")
-        || !settings
-            .nodes
+        || !kubernetes_nodes
             .iter()
             .any(|node| field_is(target, "name", node))
     {
@@ -343,7 +343,7 @@ async fn review(gate: &SandboxGate, body: &Value, mutate: bool) -> Result<Value,
         && (field_is(request, "subResource", "binding")
             || field_is(resource, "resource", "bindings"))
     {
-        match review_binding(request, settings) {
+        match review_binding(request, settings, gate.kubernetes_nodes()) {
             Err(message) => Err(message),
             Ok((name, uid)) if gate.can_bind(name, uid).await? => Ok(Vec::new()),
             Ok(_) => Err("desktop scheduling gate is still present"),
@@ -944,7 +944,7 @@ mod tests {
 
     fn binding(uid: &str) -> Value {
         let object = json!({"metadata": {"name": "run-df-1-1", "uid": uid},
-                            "target": {"kind": "Node", "name": "gpu"}});
+                            "target": {"kind": "Node", "name": "k8s-gpu"}});
         let mut body = pod_request("CREATE", object, Value::Null, "scheduler");
         body["request"]["subResource"] = json!("binding");
         body["request"]["name"] = json!("run-df-1-1");
@@ -958,6 +958,12 @@ mod tests {
             (
                 "/target/name",
                 json!("other"),
+                "binding must target a designated sandbox worker",
+            ),
+            // The name in our configuration is not the Kubernetes name.
+            (
+                "/target/name",
+                json!("gpu"),
                 "binding must target a designated sandbox worker",
             ),
             (
