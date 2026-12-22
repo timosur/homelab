@@ -13,16 +13,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::{from_fn, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use base64::prelude::{Engine as _, BASE64_STANDARD};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
 use hyper_util::service::TowerToHyperService;
 use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -40,6 +42,11 @@ const TLS_RELOAD: Duration = Duration::from_secs(300);
 /// Shorter than the `timeoutSeconds` of the webhook configurations (5).
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(3);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The body and the answer of one request.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// It also ends idle connections. Longer than the API server keeps them (90 s):
+/// closing one just as it is used again would fail that request.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(120);
 
 const UNDECIDED: &str = "the admission checks are unavailable; try again";
 
@@ -397,6 +404,11 @@ pub fn router(gate: Arc<SandboxGate>) -> Router {
         .route("/mutate", post(mutate))
         .route("/validate", post(validate))
         .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(from_fn(|request: Request, next: Next| async move {
+            tokio::time::timeout(REQUEST_TIMEOUT, next.run(request))
+                .await
+                .unwrap_or_else(|_| StatusCode::REQUEST_TIMEOUT.into_response())
+        }))
         .with_state(gate)
 }
 
@@ -462,13 +474,26 @@ async fn serve_on(
                 tracing::debug!("admission TLS handshake failed");
                 return;
             };
-            if let Err(err) = Builder::new(TokioExecutor::new())
-                .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
-                .await
-            {
-                tracing::debug!("admission connection ended: {err}");
-            }
+            serve_connection(stream, app).await;
         });
+    }
+}
+
+async fn serve_connection(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    app: Router,
+) {
+    // Detecting the protocol version would wait for the first bytes forever.
+    let mut builder = Builder::new(TokioExecutor::new()).http1_only();
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_TIMEOUT);
+    if let Err(err) = builder
+        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
+        .await
+    {
+        tracing::debug!("admission connection ended: {err}");
     }
 }
 
@@ -1098,6 +1123,31 @@ mod tests {
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_stops_sending_is_cut_off() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (sent, limit, answer) in [
+            ("", HEADER_TIMEOUT, ""),
+            ("POST /validate HTTP/1.1\r\nX: ", HEADER_TIMEOUT, ""),
+            (
+                "POST /validate HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\n{",
+                REQUEST_TIMEOUT,
+                "HTTP/1.1 408",
+            ),
+        ] {
+            let (mut client, server) = tokio::io::duplex(1024);
+            let connection = tokio::spawn(serve_connection(server, router(harness().gate)));
+            client.write_all(sent.as_bytes()).await.unwrap();
+            let start = tokio::time::Instant::now();
+            let mut received = String::new();
+            client.read_to_string(&mut received).await.unwrap();
+            connection.await.unwrap();
+            assert!(received.starts_with(answer), "{sent:?}: {received:?}");
+            // The timer wheel may be a few milliseconds late.
+            assert!(start.elapsed() >= limit && start.elapsed() < limit + Duration::from_secs(1));
+        }
     }
 
     #[tokio::test]
