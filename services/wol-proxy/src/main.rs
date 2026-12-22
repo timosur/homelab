@@ -15,6 +15,9 @@ use clap::{Parser, Subcommand};
 mod activity;
 mod admin;
 mod agent;
+// Not wired yet: the sleep coordinator uses it.
+#[allow(dead_code)]
+mod cluster;
 mod config;
 mod gate;
 mod http;
@@ -22,6 +25,9 @@ mod interlock;
 mod leader;
 mod metrics;
 mod node;
+// Not wired yet: the sleep coordinator uses it.
+#[allow(dead_code)]
+mod power_guard;
 mod readiness;
 mod tcp;
 mod wake;
