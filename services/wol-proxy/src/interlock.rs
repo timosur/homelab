@@ -483,9 +483,21 @@ impl Interlock {
         }
     }
 
-    /// Put this replica's live entry into `data`; returns the entry.
+    /// Put this replica's live entry into `data`; returns the entry. A
+    /// restarted container keeps the last activity its predecessor recorded.
     fn insert_entry(&self, data: &mut BTreeMap<String, String>) -> ActivityEntry {
-        let entry = self.entry();
+        let mut entry = self.entry();
+        let stored = data
+            .get(&self.key())
+            .and_then(|value| serde_json::from_str::<ActivityEntry>(value).ok());
+        for (node, last) in stored
+            .map(|stored| stored.last_activity)
+            .into_iter()
+            .flatten()
+        {
+            let newest = entry.last_activity.entry(node).or_default();
+            *newest = last.max(*newest);
+        }
         // The entry is a plain struct: serialization cannot fail.
         let json =
             serde_json::to_string(&entry).expect("the activity entry is always serializable");
@@ -1989,6 +2001,25 @@ pub mod tests {
             .begin_suspend("desktop", Duration::ZERO)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restarted_container_keeps_the_last_activity() {
+        let api = seeded(&[]);
+        let first = leader(&api, "pod-a");
+        first.activity.touch("desktop");
+        first.beat().await.unwrap();
+        let last = api.entry("pod-a").unwrap().last_activity;
+        assert!(last.contains_key("desktop"));
+
+        let restarted = leader(&api, "pod-a");
+        restarted.beat().await.unwrap();
+        assert_eq!(api.entry("pod-a").unwrap().last_activity, last);
+        // Newer activity replaces it.
+        std::thread::sleep(Duration::from_millis(2));
+        restarted.activity.touch("desktop");
+        restarted.beat().await.unwrap();
+        assert!(api.entry("pod-a").unwrap().last_activity["desktop"] > last["desktop"]);
     }
 
     #[tokio::test]
