@@ -27,6 +27,9 @@ mod tcp;
 mod wake;
 mod wake_page;
 mod wol;
+// Used by the admission webhook and the coordinator; not wired yet.
+#[allow(dead_code)]
+mod workspace;
 
 use config::Config;
 use node::Node;
