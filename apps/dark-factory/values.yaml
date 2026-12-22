@@ -4,14 +4,16 @@ publicUrl: https://factory.home.timosur.com
 
 image:
   controlPlane:
-    digest: sha256:0fc56c6dbdf9d0f95f7a879011251724012ccb1c53a85cac94706ff8ce314a99
+    digest: sha256:2d1af9a96497bfa29d128315acfe7b401028f6334028b851887ef5d00783f52c
   runtime:
-    digest: sha256:d053cbb460b37e6bd0fe749ec7153ca59bd65bc620e63f42f8a608122fe639d6
+    digest: sha256:ba1d08824adf2a2884f3968db76863af169227acda1be5066ab3b5430d8213fc
   harness:
     claudeCode:
-      digest: sha256:f24559074359f6b244da367b1d1b38d6b6adfd8688a566ad7fcdf10e9d07264a
+      digest: sha256:fdca9a62b467471dd34423ad3e7ea9874e472bb0ef57b8f53e044241b0660f9f
     opencode:
       digest: sha256:295ee6cb0ec6cd86eac8ecbf0d750c0881c6c0bbb00b4466cb89511bddd1cb23
+    mistralVibe:
+      digest: sha256:afde349c30b26f7a5ce69fdb3e3032ee9b4a279cef37b4e0bc3cba021720f1f5
 
 database:
   host: central-postgres-rw.postgres.svc.cluster.local
@@ -123,7 +125,7 @@ plugins:
   forgejo: null
   github:
     image:
-      digest: sha256:e42807c387691ecb4bbe4b22de5ddec0b7a38be36d4d51eab945be86b27987b4
+      digest: sha256:d9be72e93690504fb45972c21b8aecc941d12e8e9792c28fbca6a5a10690b003
 
 controlPlane:
   # Next to central-postgres: on the memory-starved homelab-arm-small it stalled seconds on page
