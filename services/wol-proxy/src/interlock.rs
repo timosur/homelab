@@ -311,7 +311,7 @@ fn legacy_epoch(data: &BTreeMap<String, String>) -> Result<u64, InterlockError> 
     Ok(epoch.max(0) as u64)
 }
 
-/// The state of a node without a `node.<name>` key.
+/// The state the Python version left behind.
 fn legacy_state(data: &BTreeMap<String, String>) -> Result<NodeState, InterlockError> {
     let phase = match data.get(LEGACY_PHASE_KEY).map(String::as_str) {
         None | Some("idle") => NodePhase::Idle,
@@ -616,16 +616,39 @@ impl Interlock {
                 // earlier takeover was lost.
                 let takeover = data.get(OWNER_KEY) != Some(&self.owner);
                 let legacy = legacy_state(data)?;
+                // Only the Python version raises `epoch` above all node epochs.
+                // Otherwise the legacy phase is old and says nothing anymore.
+                let highest = data
+                    .keys()
+                    .filter_map(|key| key.strip_prefix(NODE_PREFIX))
+                    .filter_map(|node| stored_state(data, node).ok()?)
+                    .map(|state| state.epoch)
+                    .max();
+                let python_ran = takeover && Some(legacy.epoch) > highest;
                 let mut states = BTreeMap::new();
                 for node in nodes {
                     let stored = stored_state(data, node)?;
-                    let mut state = stored.unwrap_or(legacy);
+                    let mut state = stored.unwrap_or(NodeState {
+                        epoch: legacy.epoch,
+                        phase: if python_ran {
+                            legacy.phase
+                        } else {
+                            NodePhase::Idle
+                        },
+                    });
+                    if python_ran {
+                        state.epoch = legacy.epoch;
+                        if legacy.phase == NodePhase::Releasing {
+                            state.phase = NodePhase::Releasing;
+                        }
+                    }
                     if state.phase == NodePhase::Releasing {
                         if previous.is_none() || stored.is_none() {
                             leadership.blocked.insert(node.clone());
                         }
                     } else if leadership.blocked.remove(node) || takeover || stored.is_none() {
-                        state.epoch += 1;
+                        // A guard may have seen any epoch up to the legacy one.
+                        state.epoch = state.epoch.max(legacy.epoch) + 1;
                     }
                     if stored != Some(state) {
                         store_state(data, node, state)?;
@@ -1805,7 +1828,7 @@ pub mod tests {
         let interlock = leader(&api, "pod-a");
         let nodes = names(&["a", "b", "new"]);
         let claimed = interlock.claim(&nodes).await.unwrap();
-        assert_eq!(claimed.nodes["a"], state(4, NodePhase::Idle));
+        assert_eq!(claimed.nodes["a"], state(10, NodePhase::Idle));
         assert_eq!(claimed.nodes["b"], state(10, NodePhase::Suspending));
         assert_eq!(claimed.nodes["new"], state(10, NodePhase::Idle));
         assert_eq!(api.data()["epoch"], "10");
@@ -1819,9 +1842,9 @@ pub mod tests {
         assert_eq!(interlock.retire_epoch("b").await.unwrap(), 11);
         assert_eq!(api.data()["epoch"], "11");
         assert_eq!(api.data()["node.b"], r#"{"epoch":11,"phase":"suspending"}"#);
-        // A node below the mark leaves it alone.
+        // A node that stays within the mark leaves it alone.
         interlock.begin_suspend("a", Duration::ZERO).await.unwrap();
-        assert_eq!(interlock.retire_epoch("a").await.unwrap(), 5);
+        assert_eq!(interlock.retire_epoch("a").await.unwrap(), 11);
         assert_eq!(api.data()["epoch"], "11");
         assert!(matches!(
             interlock.retire_epoch("new").await,
@@ -1874,8 +1897,51 @@ pub mod tests {
             );
         });
         let claimed = interlock.claim(&nodes).await.unwrap();
-        assert_eq!(claimed.nodes["a"], state(6, NodePhase::Idle));
+        assert_eq!(claimed.nodes["a"], state(7, NodePhase::Idle));
         interlock.begin_suspend("a", Duration::ZERO).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_release_python_left_behind_blocks_until_it_is_reset_once() {
+        let api = seeded(&[
+            ("epoch", "20"),
+            ("owner", "python"),
+            ("phase", "releasing"),
+            ("node.a", r#"{"epoch":5,"phase":"idle"}"#),
+        ]);
+        let nodes = names(&["a"]);
+        let first = leader(&api, "pod-a");
+        let claimed = first.claim(&nodes).await.unwrap();
+        assert_eq!(claimed.nodes["a"], state(20, NodePhase::Releasing));
+        assert!(matches!(
+            first.begin_suspend("a", Duration::ZERO).await,
+            Err(InterlockError::Busy(_))
+        ));
+        api.edit(|data| {
+            data.insert(
+                "node.a".to_string(),
+                r#"{"epoch":20,"phase":"idle"}"#.to_string(),
+            );
+        });
+        // The legacy phase is still there, but blocks no one again: neither
+        // the next leader nor a node added later.
+        let second = leader(&api, "pod-b");
+        let claimed = second.claim(&names(&["a", "new"])).await.unwrap();
+        assert_eq!(api.data()["phase"], "releasing");
+        assert_eq!(claimed.nodes["a"], state(21, NodePhase::Idle));
+        assert_eq!(claimed.nodes["new"], state(21, NodePhase::Idle));
+    }
+
+    #[tokio::test]
+    async fn a_release_of_ours_still_blocks_after_python_ran() {
+        let api = seeded(&[
+            ("epoch", "20"),
+            ("owner", "python"),
+            ("phase", "idle"),
+            ("node.a", r#"{"epoch":5,"phase":"releasing"}"#),
+        ]);
+        let claimed = leader(&api, "pod-a").claim(&names(&["a"])).await.unwrap();
+        assert_eq!(claimed.nodes["a"], state(20, NodePhase::Releasing));
     }
 
     #[tokio::test]

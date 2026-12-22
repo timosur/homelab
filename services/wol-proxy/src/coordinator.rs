@@ -1266,6 +1266,23 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_fence_is_newer_than_every_epoch_of_a_python_interlude() {
+        let (api, desktop) = setup();
+        api.seed(BTreeMap::from([
+            (
+                "node.desktop".to_string(),
+                r#"{"epoch":5,"phase":"idle"}"#.to_string(),
+            ),
+            ("epoch".to_string(), "20".to_string()),
+            ("owner".to_string(), OTHER_OWNER.to_string()),
+            ("phase".to_string(), "idle".to_string()),
+        ]));
+        let _process = Process::start(&api, &[Arc::clone(&desktop)], HOUR, None);
+        ticks(3).await;
+        assert_eq!(desktop.guard_calls(), [(Fence, 21)]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_coordinator_ends_with_the_election() {
         let (api, desktop) = setup();
         let process = Process::start(&api, &[desktop], HOUR, None);
