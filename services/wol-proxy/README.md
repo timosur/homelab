@@ -78,6 +78,8 @@ triggers:
       cachedPaths: [/api/health]
       cachedPathDefaults:
         /api/health: '{"status": "starting"}'
+      wakePage:                # optional; any of lang, title, text, readyTitle,
+        title: Starting up     # readyText, wakingText, sleepingText
 ```
 
 - `wakeMode: blocking` — the request waits until the node is ready (or the

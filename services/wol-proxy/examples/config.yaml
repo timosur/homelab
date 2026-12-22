@@ -96,6 +96,10 @@ triggers:
         - /api/health
       cachedPathDefaults:
         /api/health: '{"status": "starting"}'
+      # Strings of the wake-up page; every one is optional.
+      wakePage:
+        title: Starting up
+        text: Wake signal sent. Please wait.
 
 # Graceful shutdown: on SIGTERM the listeners stop accepting; TCP trigger
 # sessions keep running for up to drainTimeoutSeconds before they are ended.

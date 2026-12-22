@@ -259,7 +259,7 @@ pub struct HttpTriggerConfig {
     #[serde(rename = "cachedPathDefaults", default)]
     pub cached_path_defaults: BTreeMap<String, String>,
     /// Wake-page strings for `wakeMode: wakePage`.
-    #[serde(default)]
+    #[serde(rename = "wakePage", default)]
     pub wake_page: WakePage,
 }
 
@@ -1354,9 +1354,14 @@ triggers:
         - /api/health
       cachedPathDefaults:
         /api/health: '{{"status": "starting"}}'
+      wakePage:
+        readyTitle: Up
 "#
         );
-        assert!(parse(&text).is_ok());
+        let config = parse(&text).expect("valid");
+        let http = config.triggers[0].http.as_ref().expect("http trigger");
+        assert_eq!(http.wake_mode, WakeMode::WakePage);
+        assert_eq!(http.wake_page.ready_title, "Up");
     }
 
     #[test]
