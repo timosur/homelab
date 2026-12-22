@@ -161,10 +161,10 @@ pub trait ConfigMapApi: Send + Sync + 'static {
 
 /// How many times a conflicting write retries before it gives up (the bound:
 /// a ConfigMap that keeps changing must not stall the gate forever).
-const CAS_MAX_RETRIES: usize = 5;
+pub(crate) const CAS_MAX_RETRIES: usize = 5;
 /// The initial and maximum backoff between CAS retries (±20% jitter).
-const CAS_BASE_DELAY: Duration = Duration::from_millis(50);
-const CAS_MAX_DELAY: Duration = Duration::from_millis(400);
+pub(crate) const CAS_BASE_DELAY: Duration = Duration::from_millis(50);
+pub(crate) const CAS_MAX_DELAY: Duration = Duration::from_millis(400);
 
 /// Compare-and-swap write: read the ConfigMap, apply `update`, write it back
 /// on the observed `resourceVersion`. A conflict (or a create race) retries

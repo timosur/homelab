@@ -14,8 +14,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use k8s_openapi::api::core::v1::ConfigMap;
 use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, Visitor};
 use serde_json::{json, Value};
+
+use crate::gate::jittered_backoff;
+use crate::interlock::{
+    ConfigMapApi, ConfigMapApiError, CAS_BASE_DELAY, CAS_MAX_DELAY, CAS_MAX_RETRIES,
+};
 
 pub const GATE: &str = "dark-factory.home.timosur.com/desktop-awake";
 pub const RELEASE_TOKEN: &str = "dark-factory.home.timosur.com/release-token";
@@ -60,22 +66,37 @@ pub trait KubeApi: Send + Sync + 'static {
 }
 
 /// The interlock ConfigMap as the reservations see it.
-#[derive(Debug, Clone)]
-pub struct ReservationState {
-    pub data: BTreeMap<String, String>,
-    pub uid: String,
-    pub resource_version: String,
+pub trait ReservationStore: Send + Sync + 'static {
+    fn read(&self) -> BoxFuture<'static, Result<ConfigMap, ApiError>>;
+    /// Replace it with an edited copy of what `read` returned, if its
+    /// `resourceVersion` is still current; a conflict is
+    /// `ApiError::Status(409, _)`.
+    fn write(&self, configmap: ConfigMap) -> BoxFuture<'static, Result<(), ApiError>>;
 }
 
-pub trait ReservationStore: Send + Sync + 'static {
-    fn read(&self) -> BoxFuture<'static, Result<ReservationState, ApiError>>;
-    /// Replace the whole data map if `resource_version` is still current; a
-    /// conflict is `ApiError::Status(409, _)`.
-    fn replace_data(
-        &self,
-        resource_version: &str,
-        data: BTreeMap<String, String>,
-    ) -> BoxFuture<'static, Result<(), ApiError>>;
+impl From<ConfigMapApiError> for ApiError {
+    fn from(err: ConfigMapApiError) -> ApiError {
+        match err {
+            ConfigMapApiError::Conflict => ApiError::Status(409, err.to_string()),
+            ConfigMapApiError::Status(code, message) => ApiError::Status(code, message),
+            ConfigMapApiError::Unavailable(reason) => ApiError::Other(reason),
+        }
+    }
+}
+
+impl<T: ConfigMapApi> ReservationStore for T {
+    fn read(&self) -> BoxFuture<'static, Result<ConfigMap, ApiError>> {
+        let call = self.get();
+        Box::pin(async move {
+            call.await?
+                .ok_or_else(|| ApiError::Status(404, "the interlock does not exist".to_string()))
+        })
+    }
+
+    fn write(&self, configmap: ConfigMap) -> BoxFuture<'static, Result<(), ApiError>> {
+        let call = self.replace(configmap);
+        Box::pin(async move { Ok(call.await?) })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -428,9 +449,11 @@ fn valid_record(record: &Record) -> bool {
             .is_some_and(|nodes| distinct_names(nodes.iter().map(Value::as_str)))
 }
 
-fn parse_records(data: &BTreeMap<String, String>) -> Result<BTreeMap<String, Record>, String> {
-    let raw = data
-        .get(RECORDS_KEY)
+fn parse_records(state: &ConfigMap) -> Result<BTreeMap<String, Record>, String> {
+    let raw = state
+        .data
+        .as_ref()
+        .and_then(|data| data.get(RECORDS_KEY))
         .ok_or("workspace reservation state is missing")?;
     let records: UniqueMap<UniqueMap<Value>> = serde_json::from_str(raw)
         .map_err(|err| format!("workspace reservation state is invalid: {err}"))?;
@@ -738,12 +761,13 @@ impl SandboxGate {
         }
     }
 
-    async fn read_state(&self) -> Result<ReservationState, String> {
+    async fn read_state(&self) -> Result<ConfigMap, String> {
         let state = timed(self.store.read())
             .await
             .map_err(|err| err.to_string())?;
         // An empty resourceVersion would turn the replace into a blind write.
-        if state.uid.is_empty() || state.resource_version.is_empty() {
+        let missing = |field: &Option<String>| field.as_deref().unwrap_or_default().is_empty();
+        if missing(&state.metadata.uid) || missing(&state.metadata.resource_version) {
             return Err("interlock state is invalid".to_string());
         }
         Ok(state)
@@ -751,14 +775,13 @@ impl SandboxGate {
 
     /// The token of the release that is current in `state`; `None` when the
     /// gate node is not releasing.
-    fn release_token(&self, state: &ReservationState) -> Option<String> {
-        let owner = state.data.get("owner").filter(|owner| !owner.is_empty())?;
-        let node = state
-            .data
-            .get(&format!("node.{}", self.settings.nodes[0]))?;
+    fn release_token(&self, state: &ConfigMap) -> Option<String> {
+        let (data, uid) = (state.data.as_ref()?, state.metadata.uid.as_ref()?);
+        let owner = data.get("owner").filter(|owner| !owner.is_empty())?;
+        let node = data.get(&format!("node.{}", self.settings.nodes[0]))?;
         let UniqueMap::<Value>(node) = serde_json::from_str(node).ok()?;
         let epoch = node.get("epoch")?.as_u64()?;
-        (node.get("phase")? == "releasing").then(|| format!("{epoch}:{owner}:{}", state.uid))
+        (node.get("phase")? == "releasing").then(|| format!("{epoch}:{owner}:{uid}"))
     }
 
     /// The workspace of a sandbox pod; `None` for a pod without a claim.
@@ -797,15 +820,33 @@ impl SandboxGate {
         let Some(identity) = self.identity(pod).await? else {
             return Ok(true);
         };
-        let records = parse_records(&self.read_state().await?.data)?;
+        let records = parse_records(&self.read_state().await?)?;
         Ok(records.get(&identity.claim_name) == Some(&self.record(&identity)))
     }
 
-    /// Reserve the pod's workspace under the release `token`. The write is one
-    /// compare-and-swap on the state that proved the release to be current.
+    /// Reserve the pod's workspace under the release `token`. The heartbeats
+    /// write to the same ConfigMap: a conflict runs every check again.
     async fn reserve(&self, pod: &Value, token: &str) -> Result<(), ReleaseError> {
+        let mut delay = CAS_BASE_DELAY;
+        for attempt in 0..=CAS_MAX_RETRIES {
+            if attempt > 0 {
+                tokio::time::sleep(jittered_backoff(delay)).await;
+                delay = (delay * 2).min(CAS_MAX_DELAY);
+            }
+            if self.try_reserve(pod, token).await? {
+                return Ok(());
+            }
+        }
+        Err(ReleaseError::Rejected(
+            "the workspace reservation kept conflicting".to_string(),
+        ))
+    }
+
+    /// One attempt; false after a conflict. The write is one compare-and-swap
+    /// on the state that proved the release to be current.
+    async fn try_reserve(&self, pod: &Value, token: &str) -> Result<bool, ReleaseError> {
         let Some(identity) = self.identity(pod).await.map_err(ReleaseError::Rejected)? else {
-            return Ok(());
+            return Ok(true);
         };
         let mut state = self.read_state().await.map_err(ReleaseError::Rejected)?;
         if self.release_token(&state).as_deref() != Some(token) {
@@ -813,11 +854,11 @@ impl SandboxGate {
                 "workspace reservation requires the current release owner".to_string(),
             ));
         }
-        let mut records = parse_records(&state.data).map_err(ReleaseError::Rejected)?;
+        let mut records = parse_records(&state).map_err(ReleaseError::Rejected)?;
         let desired = self.record(&identity);
         if let Some(previous) = records.get(&identity.claim_name) {
             if *previous == desired {
-                return Ok(());
+                return Ok(true);
             }
             if previous.get("possible_nodes") != desired.get("possible_nodes") {
                 return Err(ReleaseError::Rejected(
@@ -836,10 +877,13 @@ impl SandboxGate {
         // Sorted keys and no spaces: the exact format of the Python proxy.
         state
             .data
+            .get_or_insert_default()
             .insert(RECORDS_KEY.to_string(), json!(records).to_string());
-        timed(self.store.replace_data(&state.resource_version, state.data))
-            .await
-            .map_err(ReleaseError::from_write)
+        match timed(self.store.write(state)).await {
+            Ok(()) => Ok(true),
+            Err(ApiError::Status(409, _)) => Ok(false),
+            Err(err) => Err(ReleaseError::from_write(err)),
+        }
     }
 
     /// Is the pod that holds a reservation deleted or replaced?
@@ -993,11 +1037,11 @@ pub(crate) mod testing {
         pub uid: Mutex<String>,
         pub revision: Mutex<u64>,
         pub writes: Mutex<usize>,
-        /// Somebody else writes just before the next replace.
-        pub race: Mutex<bool>,
+        /// Somebody else writes just before each of the next N writes.
+        pub races: Mutex<usize>,
         /// The replace is applied but its answer is lost.
         pub lose_response: Mutex<bool>,
-        /// Two readers wait for each other, so both see the same revision.
+        /// The next two readers wait for each other: both see the same revision.
         pub read_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
         this: std::sync::Weak<FakeStore>,
     }
@@ -1017,7 +1061,7 @@ pub(crate) mod testing {
                 uid: Mutex::new("anchor".to_string()),
                 revision: Mutex::new(7),
                 writes: Mutex::new(0),
-                race: Mutex::new(false),
+                races: Mutex::new(0),
                 lose_response: Mutex::new(false),
                 read_barrier: Mutex::new(None),
                 this: this.clone(),
@@ -1035,38 +1079,38 @@ pub(crate) mod testing {
     }
 
     impl ReservationStore for FakeStore {
-        fn read(&self) -> BoxFuture<'static, Result<ReservationState, ApiError>> {
-            let state = ReservationState {
-                data: self.data.lock().unwrap().clone(),
-                uid: self.uid.lock().unwrap().clone(),
-                resource_version: self.revision.lock().unwrap().to_string(),
+        fn read(&self) -> BoxFuture<'static, Result<ConfigMap, ApiError>> {
+            let mut state = ConfigMap {
+                data: Some(self.data.lock().unwrap().clone()),
+                ..Default::default()
             };
+            state.metadata.uid = Some(self.uid.lock().unwrap().clone());
+            state.metadata.resource_version = Some(self.revision.lock().unwrap().to_string());
             let barrier = self.read_barrier.lock().unwrap().clone();
+            let store = self.this.upgrade().unwrap();
             Box::pin(async move {
                 if let Some(barrier) = barrier {
                     barrier.wait().await;
+                    *store.read_barrier.lock().unwrap() = None;
                 }
                 Ok(state)
             })
         }
-        fn replace_data(
-            &self,
-            resource_version: &str,
-            data: BTreeMap<String, String>,
-        ) -> BoxFuture<'static, Result<(), ApiError>> {
+        fn write(&self, configmap: ConfigMap) -> BoxFuture<'static, Result<(), ApiError>> {
             let store = self.this.upgrade().unwrap();
-            let expected = resource_version.to_string();
             Box::pin(async move {
                 let mut revision = store.revision.lock().unwrap();
-                if *store.race.lock().unwrap() {
+                let mut races = store.races.lock().unwrap();
+                if *races > 0 {
+                    *races -= 1;
                     *revision += 1;
                 }
-                if revision.to_string() != expected {
+                if configmap.metadata.resource_version != Some(revision.to_string()) {
                     return Err(ApiError::Status(409, "conflict".to_string()));
                 }
                 *revision += 1;
                 *store.writes.lock().unwrap() += 1;
-                *store.data.lock().unwrap() = data;
+                *store.data.lock().unwrap() = configmap.data.unwrap();
                 if *store.lose_response.lock().unwrap() {
                     return Err(ApiError::Other("response lost".to_string()));
                 }
@@ -1559,31 +1603,99 @@ mod tests {
         let harness = harness();
         *harness.store.read_barrier.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
         let (first, second) = (fixtures().0, second_run());
+        harness
+            .kube
+            .set(&format!("{PODS}/run-df-1-2"), second.clone());
         let outcomes = tokio::join!(
             harness.gate.reserve(&first, TOKEN),
             harness.gate.reserve(&second, TOKEN)
         );
         let winner = match outcomes {
-            (Ok(()), Err(ReleaseError::Rejected(_))) => "pod-uid",
-            (Err(ReleaseError::Rejected(_)), Ok(())) => "pod-2",
+            // The loser checks again and finds the winner alive.
+            (Ok(()), Err(ReleaseError::Busy)) => "pod-uid",
+            (Err(ReleaseError::Busy), Ok(())) => "pod-2",
             other => panic!("not exactly one winner: {other:?}"),
         };
         assert_eq!(harness.store.records()["task-df-1"]["pod_uid"], winner);
     }
 
-    #[tokio::test]
-    async fn a_concurrent_write_prevents_reservation_and_release() {
+    #[tokio::test(start_paused = true)]
+    async fn a_reservation_survives_a_few_concurrent_writes() {
         let harness = harness();
-        *harness.store.race.lock().unwrap() = true;
+        *harness.store.races.lock().unwrap() = 2;
+        release(&harness).await.unwrap();
+        assert_eq!(harness.store.records()["task-df-1"]["pod_uid"], "pod-uid");
+        assert_eq!(patches(&harness), 1);
+        let claim_reads = harness.kube.gets.lock().unwrap().clone();
+        assert_eq!(claim_reads.iter().filter(|path| *path == CLAIM).count(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_reservation_attempt_checks_the_release_again() {
+        use crate::interlock::tests::FakeConfigMapApi;
+        for (key, value, reserved) in [
+            ("activity.pod-b", "{}", true),
+            ("owner", "other", false),
+            ("node.desktop", r#"{"epoch":4,"phase":"releasing"}"#, false),
+            ("node.desktop", r#"{"epoch":3,"phase":"idle"}"#, false),
+        ] {
+            let fakes = harness();
+            let api = Arc::new(FakeConfigMapApi::default());
+            api.seed(fakes.store.data.lock().unwrap().clone());
+            let gate = SandboxGate::new(fakes.kube, api.clone(), settings()).unwrap();
+            let anchor = ConfigMapApi::get(&*api)
+                .await
+                .unwrap()
+                .unwrap()
+                .metadata
+                .uid
+                .unwrap();
+            // It lands between the read and the write of the first attempt.
+            api.interleave(move |data| {
+                data.insert(key.to_string(), value.to_string());
+            });
+            let token = format!("3:coordinator:{anchor}");
+            let outcome = gate.reserve(&fixtures().0, &token).await;
+            assert_eq!(outcome.is_ok(), reserved, "{key}={value}: {outcome:?}");
+            assert_eq!(rejected(outcome), !reserved);
+            assert_eq!(api.data()[RECORDS_KEY] != "{}", reserved);
+            assert_eq!(api.data()[key], value);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_interlock_store_keeps_the_http_status() {
+        use crate::interlock::tests::FakeConfigMapApi;
+        let api = FakeConfigMapApi::default();
+        assert!(matches!(api.read().await, Err(ApiError::Status(404, _))));
+        api.seed(BTreeMap::new());
+        let stale = api.read().await.unwrap();
+        api.edit(|_| {});
+        assert!(matches!(
+            api.write(stale).await,
+            Err(ApiError::Status(409, _))
+        ));
+        assert!(matches!(
+            ApiError::from(ConfigMapApiError::Status(403, String::new())),
+            ApiError::Status(403, _)
+        ));
+        api.fail_gets(1);
+        assert!(matches!(api.read().await, Err(ApiError::Other(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_endless_conflict_prevents_reservation_and_release() {
+        let harness = harness();
+        *harness.store.races.lock().unwrap() = usize::MAX;
         assert!(rejected(release(&harness).await));
         assert_eq!(harness.store.records(), json!({}));
         assert_eq!(patches(&harness), 0);
         // The same holds for a handoff, after the previous pod was checked.
-        *harness.store.race.lock().unwrap() = false;
+        *harness.store.races.lock().unwrap() = 0;
         release(&harness).await.unwrap();
         harness.kube.remove(&format!("{PODS}/run-df-1-1"));
         harness.kube.set_pod(&second_run());
-        *harness.store.race.lock().unwrap() = true;
+        *harness.store.races.lock().unwrap() = usize::MAX;
         assert!(rejected(release(&harness).await));
         assert_eq!(harness.store.records()["task-df-1"]["pod_uid"], "pod-uid");
     }
