@@ -1,0 +1,6 @@
+---
+# The host scripts come from this commit of the wakeonlan-proxy repository. Change the commit and
+# both checksums together.
+power_guard_source: https://raw.githubusercontent.com/timosur/wakeonlan-proxy/ee22916ac7ec98abaa13c074791ea15db0c87a52/host
+power_guard_script_sha256: e8cbd957256e9b061ca2469a7e8bc2519f490879af899ca70b60c5a5d7a46c6b
+power_guard_command_sha256: 38cd11e6d6f95f54084eab19e437af507fdc4a4fe57294e436cb929572a1d433
