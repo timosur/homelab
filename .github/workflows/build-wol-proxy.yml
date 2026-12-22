@@ -5,21 +5,52 @@ on:
     branches: [main]
     paths:
       - "services/wol-proxy/**"
-      - "apps/dark-factory-wake/**"
-      - "apps/wol-proxy/configmap.yaml"
+      - ".github/workflows/build-wol-proxy.yml"
   pull_request:
     branches: [main]
     paths:
       - "services/wol-proxy/**"
-      - "apps/dark-factory-wake/**"
-      - "apps/wol-proxy/configmap.yaml"
+      - ".github/workflows/build-wol-proxy.yml"
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}/wol-proxy
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: services/wol-proxy
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # Same version as the Dark Factory agent image (.dark-factory/Containerfile).
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt
+          rustup default 1.100.1
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Validate the example config
+        run: cargo run --locked -- validate examples/config.yaml
+
+      - name: Test the host power guard
+        run: python3 -m unittest discover -s host/tests -v
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -28,17 +59,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.15'
-
-      - name: Test WoL proxy
-        working-directory: services/wol-proxy
-        run: |
-          python -m pip install uv
-          uv run --frozen --no-dev python -m unittest discover -s tests -v
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
