@@ -77,7 +77,7 @@ spec:
               mountPath: /power-key
       containers:
         - name: wol-proxy
-          image: ghcr.io/timosur/homelab/wol-proxy:sha-9590bb1@sha256:90ef64f6f3c80a9d87009a5011d025b8341d67c5b8d74de516257151611ca594
+          image: ghcr.io/timosur/homelab/wol-proxy:sha-12fffa8@sha256:b42d8c831448b5faea1caa2f2a8bf4d217416c474b7b18e863d51a338e9ea005
           args: ["serve", "--config", "/config/config.yaml"]
           env:
             - name: POD_NAME

@@ -2,8 +2,7 @@
 
 The image pin in `apps/wol-proxy/deployment.yaml` and the configuration in
 `apps/wol-proxy/configmap.yaml` must change in **one commit**: neither version can read the other's
-configuration. The pin in the branch is still the Python image, so do not merge the branch before
-step 2.
+configuration. Do not merge before the preconditions in step 1 are met.
 
 ## 1. Preconditions
 
@@ -50,8 +49,8 @@ the new `node.*` and `activity.*` keys survive a sync. Do not sync it with `Repl
 
 ## 2. Cutover commit
 
-1. In the commit with the new configuration, replace the image line with the tag and digest that the
-   `Build and Push WoL Proxy` workflow published.
+1. The image line is pinned to `sha-12fffa8`, built from `main`. To use a newer build, replace it with
+   the tag and digest that the `Build and Push WoL Proxy` workflow published.
 2. Validate with the binary of exactly that image:
 
    ```bash
