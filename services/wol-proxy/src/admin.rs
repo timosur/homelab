@@ -13,6 +13,10 @@ use crate::config::parse_listen_addr;
 /// whole job of this service is to wake nodes that are *not* up, so node
 /// state must not gate readiness; node phases are reported via `/metrics`).
 /// `/metrics` exposes the Prometheus registry.
+///
+/// The server runs until its task is cancelled: the process keeps the admin
+/// endpoints up while the TCP listeners drain their sessions, and the caller
+/// aborts the task once the drain ends.
 pub async fn serve(admin_listen: &str) -> Result<(), String> {
     let listen =
         parse_listen_addr(admin_listen, "admin listen").map_err(|err| format!("admin: {err}"))?;
@@ -29,7 +33,6 @@ pub async fn serve(admin_listen: &str) -> Result<(), String> {
     tracing::info!(addr = %addr, "admin server listening");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|err| format!("admin server error: {err}"))
 }
@@ -82,7 +85,7 @@ pub(crate) async fn shutdown_signal() {
         () = ctrl_c => {},
         () = terminate => {},
     }
-    tracing::info!("admin server shutting down");
+    tracing::info!("shutdown signal received");
 }
 
 #[cfg(test)]

@@ -29,6 +29,25 @@ mod wol;
 use config::Config;
 use node::Node;
 
+/// After the configured drain timeout, a TCP trigger that still runs is
+/// force-stopped; the grace period covers its cleanup. The grace must cover
+/// the listener's shutdown tail — the bounded wait for the release queue,
+/// which is one gate timeout — plus a margin, so a trigger is never cut off
+/// mid-cleanup. Derived from the config (the largest gate timeout of any TCP
+/// trigger, doubled for the overall gate-call budget, plus one second)
+/// instead of a fixed value: a gate timeout larger than the old fixed grace
+/// would otherwise make the tail outlast it and lose queued releases.
+fn hard_stop_grace(config: &Config) -> std::time::Duration {
+    let max_gate_timeout = config
+        .triggers
+        .iter()
+        .filter_map(|trigger| trigger.tcp.as_ref())
+        .map(|tcp| tcp.gate_timeout_seconds)
+        .max()
+        .unwrap_or(config::default_gate_timeout());
+    std::time::Duration::from_secs(max_gate_timeout * 2 + 1)
+}
+
 #[derive(Parser)]
 #[command(name = "wol-proxy", version, about = "Wake-on-LAN proxy")]
 struct Cli {
@@ -125,8 +144,9 @@ async fn serve(path: &Path) -> Result<(), String> {
             )
         })
         .collect();
-    // The shutdown signal fires once (SIGTERM/SIGINT); the TCP listeners use
-    // their own receiver of the same signal to stop accepting and drain.
+    // The shutdown signal fires once (SIGTERM/SIGINT) and is broadcast to
+    // the listeners: the TCP listeners stop accepting and drain, the HTTP
+    // triggers and the admin server are stopped by the process.
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::broadcast::channel(1);
     tokio::spawn(async move {
         admin::shutdown_signal().await;
@@ -144,6 +164,11 @@ async fn serve(path: &Path) -> Result<(), String> {
                 shutdown.drain_timeout_seconds
             }),
     );
+    // The force-stop grace covers each listener's shutdown tail (the bounded
+    // wait for its release queue, one gate timeout) plus a margin; derived
+    // from the config so a large gate timeout is not cut off by a fixed
+    // grace.
+    let hard_stop_grace = hard_stop_grace(&config);
     for trigger in &config.triggers {
         if let Some(http_config) = trigger.http.as_ref() {
             let activity = activity.clone();
@@ -159,6 +184,9 @@ async fn serve(path: &Path) -> Result<(), String> {
             let activity = activity.clone();
             let tcp_config = tcp_config.clone();
             let nodes = nodes.clone();
+            // One receiver per TCP listener: the broadcast keeps every
+            // listener's view of the signal alive.
+            let shutdown = shutdown_rx.resubscribe();
             tcp_triggers.spawn(async move {
                 let node = nodes.get(&tcp_config.node).cloned().ok_or_else(|| {
                     format!("trigger node {:?} is not configured", tcp_config.node)
@@ -169,6 +197,7 @@ async fn serve(path: &Path) -> Result<(), String> {
                     activity,
                     Arc::new(gate::AlwaysAllowGate),
                     drain,
+                    shutdown,
                 )
                 .await
             });
@@ -185,9 +214,9 @@ async fn serve(path: &Path) -> Result<(), String> {
 
     // Fail fast: if the admin server or any trigger listener dies, the
     // process exits with its error (a bind failure surfaces immediately).
-    // On the shutdown signal the HTTP triggers and the admin server stop at
-    // once while the TCP listeners drain their sessions, then the process
-    // exits cleanly.
+    // On the shutdown signal the HTTP triggers stop at once while the TCP
+    // listeners drain their sessions; the admin server stays up until the
+    // drain ends, then the process exits cleanly.
     let outcome = loop {
         // An empty JoinSet would resolve `join_next` immediately; park so
         // the select does not spin.
@@ -227,11 +256,27 @@ async fn serve(path: &Path) -> Result<(), String> {
                 _ => {}
             },
             _ = shutdown_rx.recv() => {
-                admin_task.abort();
+                // The listeners saw the signal too: the admin server stays up
+                // while the TCP sessions drain, then everything stops. A stuck
+                // session cannot outlive the drain by more than the grace,
+                // which covers the listener's shutdown tail.
                 http_triggers.abort_all();
                 while http_triggers.join_next().await.is_some() {}
-                // The TCP listeners saw the signal too; wait for their drain.
+                let drain_done = tokio::time::timeout(drain + hard_stop_grace, async {
+                    while tcp_triggers.join_next().await.is_some() {}
+                })
+                .await;
+                if drain_done.is_err() {
+                    tracing::warn!(
+                        "a tcp trigger did not finish draining within the grace period; \
+                         forcing its shutdown"
+                    );
+                    tcp_triggers.abort_all();
+                }
                 while tcp_triggers.join_next().await.is_some() {}
+                // The drain ended: the admin server comes down now.
+                admin_task.abort();
+                let _ = (&mut admin_task).await;
                 break Ok(());
             }
         }

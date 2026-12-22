@@ -102,15 +102,32 @@ the intended use is SSH). Every accepted connection:
    `maxBufferBytes` — beyond that TCP backpressure applies, no data is
    dropped;
 2. waits until the target accepts connections (up to `wakeTimeoutSeconds`),
-   then flushes the buffered bytes first and pipes both ways with correct
-   half-close (an EOF in one direction keeps the other direction open);
+   then flushes the buffered bytes first — bounded by `flushTimeoutSeconds`
+   and watching the client (a reset ends the session; bytes the client sends
+   during the flush are kept and forwarded after the early bytes) — and pipes
+   both ways with correct half-close (an EOF in one direction keeps the other
+   direction open);
 3. counts every byte in either direction as node activity. A session silent
    for `idleTimeoutMinutes` releases its power-coordinator claim but stays
-   connected; the next byte re-acquires the claim before it is forwarded,
-   and the connection closes when that fails.
+   connected — a session still connecting (probing or waking) is exempt; the
+   next byte re-acquires the claim before it is forwarded, and the connection
+   closes when that fails.
 
-Rejected connections (gate refusal or wake timeout) get `rejectBanner` (or a
-default message) and a close.
+Rejected connections (gate denial, gate unavailability, the session limit or
+wake timeout) get `rejectBanner` (or a default message) and a close; the
+default message for an unavailable gate hints at a retry.
+
+Every gate call of one listener (acquire, release, reconcile and the retry
+queue's workers) is serialised behind a single mutex, so the gate sees one
+call at a time and a reconcile can never race a session's claim
+bookkeeping. This is a deliberate throughput limit: a slow gate call delays
+the calls queued behind it. Every caller therefore bounds its whole
+lock+call by an overall budget of two `gateTimeoutSeconds` and treats an
+elapsed budget as gate unavailability (the client is told to try again)
+rather than stalling indefinitely; the retry-queue workers yield to foreground
+sessions (`try_lock` first, back off when the mutex is busy). A gate that is
+routinely slower than the budget turns into widespread "try again" verdicts,
+so keep gate calls fast.
 
 ```yaml
 triggers:
@@ -121,7 +138,11 @@ triggers:
       probeTimeoutSeconds: 2    # timeout of one probe attempt (default 2)
       wakeTimeoutSeconds: 300   # wait budget before rejection (default 300)
       idleTimeoutMinutes: 30    # claim release after byte silence (default 30)
-      maxBufferBytes: 65536     # client bytes buffered while waking (default 65536)
+      maxBufferBytes: 65536     # client bytes buffered while waking (default 65536, at most 1 MiB)
+      maxSessions: 256          # live sessions of the listener (default 256)
+      flushTimeoutSeconds: 10   # budget for the early-byte flush (default 10)
+      gateTimeoutSeconds: 10    # timeout of one gate call (default 10)
+      reconcileIntervalSeconds: 60  # gate reconcile interval (default 60)
       # rejectBanner: "..."     # replaces the default rejection message
 ```
 
@@ -129,7 +150,10 @@ triggers:
 
 On `SIGTERM`/`SIGINT` the listeners stop accepting. TCP trigger sessions keep
 running for up to `shutdown.drainTimeoutSeconds` (default 30) and are then
-ended; their claims and metrics are released exactly once.
+ended; their claims and metrics are released exactly once. The admin
+endpoints (`/healthz`, `/readyz`, `/metrics`) stay up until the drain ends,
+so a scrape or probe during the drain still works; a trigger that somehow
+outlives the drain is force-stopped 5 seconds after it.
 
 ### Validation
 
@@ -147,6 +171,24 @@ trigger that sets both or neither of `http`/`tcp`.
 Restrict access at the network layer: a NetworkPolicy that only allows the
 monitoring namespace (or the kubelet node subnet) to the admin port, and never
 expose it through an Ingress or `Service` of type `LoadBalancer`.
+
+### Metrics
+
+`/metrics` exposes the Open Metrics registry (prometheus-client appends the
+`_total` suffix to counters, so the exported names are):
+
+- `wol_proxy_wake_attempts_total`, `wol_proxy_wake_failures_total`,
+  `wol_proxy_wake_success_total` (counters, labels `node`, `method`),
+- `wol_proxy_node_phase` (gauge: 0 sleeping, 1 waking, 2 ready),
+- `wol_proxy_tcp_active_sessions` (gauge, label `listen`),
+- `wol_proxy_tcp_accepted_total`, `wol_proxy_tcp_rejected_total`,
+  `wol_proxy_tcp_wake_timeouts_total`,
+  `wol_proxy_tcp_bytes_forwarded_total` (counted only after a successful
+  write), `wol_proxy_tcp_idle_releases_total`,
+  `wol_proxy_tcp_reacquire_failures_total`,
+  `wol_proxy_tcp_release_retries_total` (labels: `listen`),
+- `wol_proxy_tcp_release_queue_depth` (gauge: claims waiting for a release
+  retry, label `listen`).
 
 ## Host power guard
 
