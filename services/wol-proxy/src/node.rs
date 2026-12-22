@@ -63,6 +63,10 @@ struct Inner {
 /// traffic cannot turn the readiness check into a per-request probe.
 const READY_RECHECK_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How often a wake sends its packets again while the node is not ready: one
+/// can get lost, or reach a machine that is still going down.
+const RESEND_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
 enum InnerState {
     Sleeping,
     /// A wake is in flight; joiners push a sender and await the outcome.
@@ -274,7 +278,8 @@ impl Node {
         )
     }
 
-    /// Send the wake packet(s), then wait for readiness. The whole run —
+    /// Send the wake packet(s), then wait for readiness, sending again every
+    /// [`RESEND_INTERVAL`]. The whole run —
     /// including every readiness check, which may block on network calls —
     /// is bounded by `wakeTimeoutSeconds`, so no single hung check can hold
     /// the node in `Waking` forever.
@@ -285,6 +290,7 @@ impl Node {
             (self.inner.wake)(config.clone())
                 .await
                 .map_err(WakeError::Failed)?;
+            let mut sent = tokio::time::Instant::now();
             let deadline = tokio::time::Instant::now()
                 + std::time::Duration::from_secs(config.wake_timeout_seconds);
             let poll = std::time::Duration::from_secs(config.ready_poll_seconds);
@@ -294,6 +300,13 @@ impl Node {
                 }
                 if tokio::time::Instant::now() >= deadline {
                     return Err(WakeError::Timeout(config.wake_timeout_seconds));
+                }
+                if sent.elapsed() >= RESEND_INTERVAL {
+                    sent = tokio::time::Instant::now();
+                    // An earlier packet may still do it: keep waiting.
+                    if let Err(err) = (self.inner.wake)(config.clone()).await {
+                        tracing::warn!(node = %self.name(), error = %err, "cannot resend the wake");
+                    }
                 }
                 tokio::time::sleep(poll).await;
             }
@@ -590,6 +603,35 @@ mod tests {
         let second = node.wake().await;
         assert!(second.is_ok());
         assert_eq!(node.phase(), Phase::Ready);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_wake_packet_is_sent_again_and_a_failed_resend_is_no_failure() {
+        let sends = Arc::new(AtomicUsize::new(0));
+        let (counter, seen) = (sends.clone(), sends.clone());
+        let mut config = node_config();
+        config.wake_timeout_seconds = 300;
+        let node = Node::with_fns(
+            config,
+            move |_| {
+                let send = counter.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    match send {
+                        1 => Err("no route".to_string()),
+                        _ => Ok(()),
+                    }
+                })
+            },
+            // Only the third packet arrives.
+            move |_| {
+                let awake = seen.load(Ordering::SeqCst) >= 3;
+                Box::pin(async move { awake })
+            },
+        );
+        let started = tokio::time::Instant::now();
+        node.wake().await.unwrap();
+        assert_eq!(sends.load(Ordering::SeqCst), 3);
+        assert_eq!(started.elapsed().as_secs(), 31);
     }
 
     #[tokio::test]
