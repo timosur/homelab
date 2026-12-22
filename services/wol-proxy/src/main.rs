@@ -14,6 +14,9 @@ use clap::{Parser, Subcommand};
 
 mod activity;
 mod admin;
+// The coordinator starts the admission webhook; not wired yet.
+#[allow(dead_code)]
+mod admission;
 mod agent;
 mod config;
 mod gate;
