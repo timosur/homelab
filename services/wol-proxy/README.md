@@ -155,6 +155,33 @@ endpoints (`/healthz`, `/readyz`, `/metrics`) stay up until the drain ends,
 so a scrape or probe during the drain still works; a trigger that somehow
 outlives the drain is force-stopped 5 seconds after it.
 
+### Leader election and interlock (stage 4)
+
+Both sections are optional; when they are absent the proxy behaves exactly as
+before (the in-memory session gate, no leader election).
+
+`leaderElection` runs a Lease-based election (`wol-proxy-coordinator` by
+default): exactly one replica holds the Lease — renewed every
+`renewIntervalSeconds` (default 5) with a 15-second `leaseDurationSeconds` —
+and runs the (later-stage) power coordinator; a non-leader retries the
+acquisition every `retryPeriodSeconds` (default 2) and takes over an expired
+Lease with a compare-and-swap on its `resourceVersion`. A failed renew past
+the lease deadline steps the replica down before any takeover attempt, so a
+replica never acts as leader once another may have taken the Lease.
+
+`interlock` is the durable session gate: every replica writes its own key
+`activity.<POD_NAME>` into the shared ConfigMap (`wol-proxy-interlock` by
+default) — the active session count per node plus a heartbeat timestamp
+refreshed every `heartbeatIntervalSeconds` (default 10). Every write is a
+compare-and-swap on the ConfigMap `resourceVersion` with bounded, jittered
+retries on conflict. Readers ignore entries older than `entryTtlSeconds`
+(default 45): a replica that died stops blocking the cluster. An unreachable
+API fails a gate call with `Unavailable` — the gate never silently succeeds.
+
+Both sections need the pod environment (`POD_NAME`, `POD_NAMESPACE`), the
+in-cluster service account and RBAC for Lease and ConfigMap
+`get`/`create`/`replace` in the namespace.
+
 ### Validation
 
 `validate` reports every problem at once: duplicate node names, duplicate MAC

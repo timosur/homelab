@@ -18,6 +18,8 @@ mod agent;
 mod config;
 mod gate;
 mod http;
+mod interlock;
+mod leader;
 mod metrics;
 mod node;
 mod readiness;
@@ -131,6 +133,21 @@ async fn serve(path: &Path) -> Result<(), String> {
     let agent_settings = agent_client_settings(&config)?;
     let activity = Arc::new(crate::activity::InMemoryActivity::new());
 
+    // The shutdown signal fires once (SIGTERM/SIGINT) and is broadcast to
+    // the listeners and the stage-4 background tasks.
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::broadcast::channel(1);
+    tokio::spawn(async move {
+        admin::shutdown_signal().await;
+        let _ = shutdown_tx.send(());
+    });
+
+    // The session gate and the leader election (stage 4): without the
+    // `interlock` / `leaderElection` sections the behavior stays exactly as
+    // before — the in-memory `AlwaysAllowGate` and no election. With them,
+    // the gate counts through the shared ConfigMap interlock and the
+    // election gates the (later-stage) coordinator on the Lease.
+    let (gate, _leader_state) = build_stage4(&config, shutdown_rx.resubscribe()).await?;
+
     // One task per configured trigger; every listener shares the same `Node`
     // state machines (single-flight per node). Bind failures surface as task
     // errors and fail the whole serve loop below. HTTP and TCP triggers are
@@ -146,14 +163,6 @@ async fn serve(path: &Path) -> Result<(), String> {
             )
         })
         .collect();
-    // The shutdown signal fires once (SIGTERM/SIGINT) and is broadcast to
-    // the listeners: the TCP listeners stop accepting and drain, the HTTP
-    // triggers and the admin server are stopped by the process.
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::broadcast::channel(1);
-    tokio::spawn(async move {
-        admin::shutdown_signal().await;
-        let _ = shutdown_tx.send(());
-    });
     let mut http_triggers: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
     let mut tcp_triggers: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
     // Owned per trigger so the spawned tasks are `'static` (the config out
@@ -185,6 +194,7 @@ async fn serve(path: &Path) -> Result<(), String> {
             let activity = activity.clone();
             let tcp_config = tcp_config.clone();
             let nodes = nodes.clone();
+            let gate = Arc::clone(&gate);
             // One receiver per TCP listener: the broadcast keeps every
             // listener's view of the signal alive.
             let shutdown = shutdown_rx.resubscribe();
@@ -192,15 +202,7 @@ async fn serve(path: &Path) -> Result<(), String> {
                 let node = nodes.get(&tcp_config.node).cloned().ok_or_else(|| {
                     format!("trigger node {:?} is not configured", tcp_config.node)
                 })?;
-                tcp::serve(
-                    tcp_config,
-                    node,
-                    activity,
-                    Arc::new(gate::AlwaysAllowGate),
-                    drain,
-                    shutdown,
-                )
-                .await
+                tcp::serve(tcp_config, node, activity, gate, drain, shutdown).await
             });
         }
     }
@@ -326,6 +328,105 @@ async fn wake_cmd(path: &Path, node_name: &str) -> Result<(), String> {
         }
         Err(err) => Err(format!("wake failed: {err}")),
     }
+}
+
+/// Build the stage-4 gate and leader election from the configuration.
+///
+/// Without the `interlock` section the session gate stays the stage-3
+/// in-memory `AlwaysAllowGate` (and without `leaderElection` no election
+/// task runs — every replica behaves as before). With them the kube client
+/// is built from the environment (`KUBERNETES_SERVICE_HOST`/`PORT`, the
+/// in-cluster service account) and the gate counts through the shared
+/// ConfigMap interlock while the election task publishes the "is leader"
+/// state on the returned watch receiver.
+async fn build_stage4(
+    config: &Config,
+    shutdown: tokio::sync::broadcast::Receiver<()>,
+) -> Result<
+    (
+        Arc<dyn crate::gate::SessionGate>,
+        Option<tokio::sync::watch::Receiver<bool>>,
+    ),
+    String,
+> {
+    use crate::gate::{AlwaysAllowGate, SessionGate};
+
+    // Without the interlock section the behavior stays exactly as before.
+    let Some(interlock_config) = config.interlock.as_ref() else {
+        if config.leader_election.is_some() {
+            return Err(
+                "leaderElection requires the interlock section (the Lease and \
+                 the ConfigMap live in the same namespace and use the same kube client)"
+                    .to_string(),
+            );
+        }
+        return Ok((Arc::new(AlwaysAllowGate), None));
+    };
+
+    let namespace = std::env::var("POD_NAMESPACE").map_err(|_| {
+        "POD_NAMESPACE must be set when the interlock section is configured".to_string()
+    })?;
+    let pod_name = std::env::var("POD_NAME")
+        .map_err(|_| "POD_NAME must be set when the interlock section is configured".to_string())?;
+
+    // The kube client: the in-cluster service account (the same rustls
+    // crypto provider as the rest of the binary — the kube dependency is
+    // built with `rustls-tls` only, sharing aws-lc-rs with reqwest).
+    let client = kube::Client::try_default()
+        .await
+        .map_err(|err| format!("cannot build the Kubernetes client: {err}"))?;
+
+    // The ConfigMap interlock: this replica's activity entry plus the
+    // heartbeat task that keeps it fresh.
+    let api = Arc::new(interlock::kube_api::KubeConfigMapApi::new(
+        client.clone(),
+        namespace.clone(),
+        interlock_config.configmap_name.clone(),
+    ));
+    let interlock = Arc::new(interlock::Interlock::new(
+        api,
+        pod_name.clone(),
+        interlock::InterlockSettings {
+            configmap_name: interlock_config.configmap_name.clone(),
+            heartbeat_interval: std::time::Duration::from_secs(
+                interlock_config.heartbeat_interval_seconds,
+            ),
+            entry_ttl: std::time::Duration::from_secs(interlock_config.entry_ttl_seconds),
+        },
+    ));
+    let heartbeat_shutdown = shutdown.resubscribe();
+    interlock::spawn_heartbeat(Arc::clone(&interlock), heartbeat_shutdown);
+    let gate: Arc<dyn SessionGate> =
+        Arc::new(interlock::InterlockGate::new(Arc::clone(&interlock)));
+
+    // The Lease leader election: the coordinator (a later stage) gates on
+    // the returned receiver; the task ends with the shutdown signal.
+    let leader_state = config.leader_election.as_ref().map(|leader| {
+        let api = Arc::new(leader::kube_api::KubeLeaseApi::new(
+            client,
+            namespace,
+            leader.lease_name.clone(),
+        ));
+        let election = leader::LeaderElection::new(
+            api,
+            pod_name,
+            leader::LeaderElectionSettings {
+                lease_name: leader.lease_name.clone(),
+                lease_duration: std::time::Duration::from_secs(leader.lease_duration_seconds),
+                renew_interval: std::time::Duration::from_secs(leader.renew_interval_seconds),
+                retry_period: std::time::Duration::from_secs(leader.retry_period_seconds),
+            },
+        );
+        leader::spawn(election, shutdown)
+    });
+
+    tracing::info!(
+        configmap = %interlock_config.configmap_name,
+        pod = %pod_name,
+        leader_election = config.leader_election.is_some(),
+        "the stage-4 interlock gate is active"
+    );
+    Ok((gate, leader_state))
 }
 
 /// Build the `wol-agent` client settings from the configuration. Token-file

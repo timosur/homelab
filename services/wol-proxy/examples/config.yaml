@@ -97,3 +97,32 @@ triggers:
 # sessions keep running for up to drainTimeoutSeconds before they are ended.
 shutdown:
   drainTimeoutSeconds: 30
+
+# Stage 4: the Kubernetes-backed session gate and leader election. Both
+# sections are optional; when they are absent the proxy behaves exactly as
+# before (in-memory gate, no leader election). When they are present the
+# proxy needs the pod environment (POD_NAME, POD_NAMESPACE, the in-cluster
+# service account) and RBAC for Lease and ConfigMap get/create/replace in
+# the namespace.
+leaderElection:
+  # The coordination Lease: exactly one replica holds it and runs the power
+  # coordinator (a later stage). The identity is POD_NAME, the namespace
+  # POD_NAMESPACE.
+  leaseName: wol-proxy-coordinator
+  # A Lease without a renew expires after leaseDurationSeconds; the leader
+  # renews every renewIntervalSeconds and a non-leader retries the
+  # acquisition every retryPeriodSeconds.
+  leaseDurationSeconds: 15
+  renewIntervalSeconds: 5
+  retryPeriodSeconds: 2
+
+interlock:
+  # The shared ConfigMap every replica writes its activity entry into
+  # (key `activity.<POD_NAME>`: the active session count per node and a
+  # heartbeat). The session gate counts through it cluster-wide.
+  configmapName: wol-proxy-interlock
+  # The heartbeat refreshes the entry every heartbeatIntervalSeconds;
+  # readers ignore entries older than entryTtlSeconds (a dead replica's
+  # entry stops blocking the cluster).
+  heartbeatIntervalSeconds: 10
+  entryTtlSeconds: 45
