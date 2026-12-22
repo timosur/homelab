@@ -1,0 +1,13 @@
+# A host that loses power while asleep never runs the post-sleep hook, so the guard would refuse
+# every later fence. No suspend request survives a reboot: complete it before SSH accepts new ones.
+[Unit]
+Description=Complete a Dark Factory suspend interrupted by a reboot
+RequiresMountsFor=/var/lib/dark-factory-power-guard
+Before=ssh.service ssh.socket
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dark-factory-power-guard complete
+
+[Install]
+WantedBy=multi-user.target
