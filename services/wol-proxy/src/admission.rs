@@ -4,24 +4,27 @@
 //! `/mutate` adds the scheduling gate to every new pod and the single-pod
 //! access mode to every task claim. `/validate` enforces both, lets only the
 //! wake controller remove the gate, and allows a binding only for an ungated
-//! pod with a reserved workspace. A review that cannot be decided is an HTTP
-//! error, which the API server treats as a denial (`failurePolicy: Fail`).
+//! pod with a reserved workspace. A review that cannot be decided in time is
+//! denied: a definite answer, unlike the HTTP error for an unreadable review or
+//! the API server's own timeout, which both fail the request with a 500.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::{from_fn, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use base64::prelude::{Engine as _, BASE64_STANDARD};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
 use hyper_util::service::TowerToHyperService;
 use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -36,7 +39,16 @@ use crate::workspace::{
 const CONTROLLER: &str = "system:serviceaccount:wol-proxy:wol-proxy";
 const MAX_BODY: usize = 1024 * 1024;
 const TLS_RELOAD: Duration = Duration::from_secs(300);
+/// Shorter than the `timeoutSeconds` of the webhook configurations (5).
+const REVIEW_TIMEOUT: Duration = Duration::from_secs(3);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The body and the answer of one request.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// It also ends idle connections. Longer than the API server keeps them (90 s):
+/// closing one just as it is used again would fail that request.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(120);
+
+const UNDECIDED: &str = "the admission checks are unavailable; try again";
 
 /// `Ok`: allowed, with the JSON patch operations (none: unchanged).
 /// `Err`: denied with this message.
@@ -365,17 +377,19 @@ async fn review(gate: &SandboxGate, body: &Value, mutate: bool) -> Result<Value,
 }
 
 async fn handle(gate: &SandboxGate, body: &[u8], mutate: bool) -> Response {
-    let outcome = match serde_json::from_slice(body) {
-        Ok(body) => review(gate, &body, mutate).await,
-        Err(err) => Err(err.to_string()),
+    let body: Value = serde_json::from_slice(body).unwrap_or_default();
+    let outcome = tokio::time::timeout(REVIEW_TIMEOUT, review(gate, &body, mutate))
+        .await
+        .unwrap_or_else(|_| Err("timed out".to_string()));
+    let err = match outcome {
+        Ok(review) => return Json(review).into_response(),
+        Err(err) => err,
     };
-    match outcome {
-        Ok(review) => Json(review).into_response(),
-        Err(err) => {
-            // HTTP failure is fail-closed.
-            tracing::warn!("cannot decide an admission review: {err}");
-            (StatusCode::BAD_REQUEST, "invalid admission review").into_response()
-        }
+    tracing::warn!("cannot decide an admission review: {err}");
+    match body["request"]["uid"].as_str() {
+        Some(uid) => Json(respond(uid, Err(UNDECIDED))).into_response(),
+        // HTTP failure is fail-closed too.
+        None => (StatusCode::BAD_REQUEST, "invalid admission review").into_response(),
     }
 }
 
@@ -390,6 +404,11 @@ pub fn router(gate: Arc<SandboxGate>) -> Router {
         .route("/mutate", post(mutate))
         .route("/validate", post(validate))
         .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(from_fn(|request: Request, next: Next| async move {
+            tokio::time::timeout(REQUEST_TIMEOUT, next.run(request))
+                .await
+                .unwrap_or_else(|_| StatusCode::REQUEST_TIMEOUT.into_response())
+        }))
         .with_state(gate)
 }
 
@@ -455,13 +474,26 @@ async fn serve_on(
                 tracing::debug!("admission TLS handshake failed");
                 return;
             };
-            if let Err(err) = Builder::new(TokioExecutor::new())
-                .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
-                .await
-            {
-                tracing::debug!("admission connection ended: {err}");
-            }
+            serve_connection(stream, app).await;
         });
+    }
+}
+
+async fn serve_connection(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    app: Router,
+) {
+    // Detecting the protocol version would wait for the first bytes forever.
+    let mut builder = Builder::new(TokioExecutor::new()).http1_only();
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_TIMEOUT);
+    if let Err(err) = builder
+        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app))
+        .await
+    {
+        tracing::debug!("admission connection ended: {err}");
     }
 }
 
@@ -928,8 +960,8 @@ mod tests {
         );
         harness.kube.fail(PODS, ApiError::Other("down".to_string()));
         assert_eq!(
-            post_review(&harness, &delete(claim.clone()), false).await,
-            Err(StatusCode::BAD_REQUEST)
+            message(&harness, &delete(claim.clone()), false).await,
+            UNDECIDED
         );
         // Without a configured actor nobody may delete, not even "".
         let harness = harness_with(AdmissionSettings {
@@ -1030,15 +1062,12 @@ mod tests {
         assert!(allowed(&harness, &binding("pod-uid"), false).await);
         assert_eq!(*harness.store.writes.lock().unwrap(), writes);
 
-        // The API is down: both reviews are HTTP errors.
+        // The API is down: both reviews are denied.
         harness
             .kube
             .fail(CLAIM, ApiError::Other("down".to_string()));
         for body in [release(CONTROLLER), binding("pod-uid")] {
-            assert_eq!(
-                post_review(&harness, &body, false).await,
-                Err(StatusCode::BAD_REQUEST)
-            );
+            assert_eq!(message(&harness, &body, false).await, UNDECIDED);
         }
         harness.kube.set(CLAIM, fixtures().1);
 
@@ -1050,6 +1079,36 @@ mod tests {
         harness.kube.set_pod(&released(&next));
         assert!(!allowed(&harness, &binding("pod-uid"), false).await);
         assert!(allowed(&harness, &binding("replacement-pod"), false).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_api_denies_before_the_webhook_times_out() {
+        let harness = harness();
+        let (pod, claim) = fixtures();
+        let gates = harness.gate.release_gates(3, "coordinator", "anchor");
+        gates.await.unwrap();
+        harness.kube.set_pod(&released(&pod));
+        // Every single call is fast enough, all of them together are not.
+        *harness.kube.get_delay.lock().unwrap() = Duration::from_secs(2);
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            message(&harness, &binding("pod-uid"), false).await,
+            UNDECIDED
+        );
+        assert_eq!(start.elapsed(), REVIEW_TIMEOUT);
+
+        *harness.kube.get_delay.lock().unwrap() = Duration::from_secs(4);
+        let release = pod_request("UPDATE", released(&pod), pod.clone(), CONTROLLER);
+        let delete = request(
+            "persistentvolumeclaims",
+            "DELETE",
+            Value::Null,
+            claim,
+            DELETE_ACTOR,
+        );
+        for body in [release, delete] {
+            assert_eq!(message(&harness, &body, false).await, UNDECIDED);
+        }
     }
 
     // --- HTTPS ---
@@ -1064,6 +1123,31 @@ mod tests {
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_stops_sending_is_cut_off() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (sent, limit, answer) in [
+            ("", HEADER_TIMEOUT, ""),
+            ("POST /validate HTTP/1.1\r\nX: ", HEADER_TIMEOUT, ""),
+            (
+                "POST /validate HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\n{",
+                REQUEST_TIMEOUT,
+                "HTTP/1.1 408",
+            ),
+        ] {
+            let (mut client, server) = tokio::io::duplex(1024);
+            let connection = tokio::spawn(serve_connection(server, router(harness().gate)));
+            client.write_all(sent.as_bytes()).await.unwrap();
+            let start = tokio::time::Instant::now();
+            let mut received = String::new();
+            client.read_to_string(&mut received).await.unwrap();
+            connection.await.unwrap();
+            assert!(received.starts_with(answer), "{sent:?}: {received:?}");
+            // The timer wheel may be a few milliseconds late.
+            assert!(start.elapsed() >= limit && start.elapsed() < limit + Duration::from_secs(1));
+        }
     }
 
     #[tokio::test]

@@ -164,7 +164,7 @@ interlock:
 # every replica. New pods in the namespace get a scheduling gate, which the
 # leader removes once all of these nodes are awake.
 admission:
-  listen: "0.0.0.0:8443"
+  listen: "0.0.0.0:9443"
   namespace: sandboxes
   instance: dark-factory
   storageClass: shared-nfs
