@@ -31,12 +31,14 @@ use node::Node;
 
 /// After the configured drain timeout, a TCP trigger that still runs is
 /// force-stopped; the grace period covers its cleanup. The grace must cover
-/// the listener's shutdown tail — the bounded wait for the release queue,
-/// which is one gate timeout — plus a margin, so a trigger is never cut off
-/// mid-cleanup. Derived from the config (the largest gate timeout of any TCP
-/// trigger, doubled for the overall gate-call budget, plus one second)
-/// instead of a fixed value: a gate timeout larger than the old fixed grace
-/// would otherwise make the tail outlast it and lose queued releases.
+/// the listener's whole shutdown tail, which in the worst case is
+/// `3 × gate_timeout` (call it T): the bounded wait for the release queue to
+/// drain is one T (`ReleaseQueue::shutdown`), and the final reconcile that
+/// follows is bounded by the overall gate-call budget of `2 × T` (the mutex
+/// wait plus the call itself, see `gate_call` in `tcp.rs`). The grace is
+/// therefore `3 × max(gate_timeout) + 1 s` — derived from the config instead
+/// of a fixed value, so a trigger is never cut off mid-cleanup and queued
+/// releases are never lost, whatever gate timeout is configured.
 fn hard_stop_grace(config: &Config) -> std::time::Duration {
     let max_gate_timeout = config
         .triggers
@@ -45,7 +47,7 @@ fn hard_stop_grace(config: &Config) -> std::time::Duration {
         .map(|tcp| tcp.gate_timeout_seconds)
         .max()
         .unwrap_or(config::default_gate_timeout());
-    std::time::Duration::from_secs(max_gate_timeout * 2 + 1)
+    std::time::Duration::from_secs(max_gate_timeout * 3 + 1)
 }
 
 #[derive(Parser)]
@@ -164,10 +166,9 @@ async fn serve(path: &Path) -> Result<(), String> {
                 shutdown.drain_timeout_seconds
             }),
     );
-    // The force-stop grace covers each listener's shutdown tail (the bounded
-    // wait for its release queue, one gate timeout) plus a margin; derived
-    // from the config so a large gate timeout is not cut off by a fixed
-    // grace.
+    // The force-stop grace covers each listener's whole shutdown tail (the
+    // bounded release-queue drain plus the final reconcile); derived from
+    // the config so a large gate timeout is not cut off by a fixed grace.
     let hard_stop_grace = hard_stop_grace(&config);
     for trigger in &config.triggers {
         if let Some(http_config) = trigger.http.as_ref() {
