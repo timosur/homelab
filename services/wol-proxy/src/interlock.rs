@@ -259,7 +259,6 @@ pub struct Claimed {
     pub owner: String,
     pub nodes: BTreeMap<String, NodeState>,
     /// The whole ConfigMap data as of the claim.
-    #[allow(dead_code)] // the workspace gate (the next stage) reads its records
     pub data: BTreeMap<String, String>,
 }
 
@@ -783,6 +782,22 @@ impl Interlock {
             tracing::debug!(%node, %reason, "the node is not idle");
         }
         Ok(reason.is_none())
+    }
+
+    /// Whether a live session or request on any replica needs `node`. Unlike
+    /// for a suspend, an entry that cannot be read does not count: it would
+    /// wake the node forever.
+    pub fn in_use(&self, claimed: &Claimed, node: &str) -> bool {
+        let now = SystemTime::now();
+        let mut data = claimed.data.clone();
+        self.insert_entry(&mut data);
+        data.iter()
+            .filter(|(key, _)| key.starts_with(ACTIVITY_PREFIX))
+            .filter_map(|(_, value)| serde_json::from_str::<ActivityEntry>(value).ok())
+            .any(|entry| {
+                entry.is_fresh(now, self.settings.entry_ttl)
+                    && entry.counts.get(node).is_some_and(|count| *count > 0)
+            })
     }
 
     fn lock_leadership(&self) -> std::sync::MutexGuard<'_, Option<Leadership>> {

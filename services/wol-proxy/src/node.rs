@@ -304,8 +304,14 @@ impl Node {
                 if sent.elapsed() >= RESEND_INTERVAL {
                     sent = tokio::time::Instant::now();
                     // An earlier packet may still do it: keep waiting.
-                    if let Err(err) = (self.inner.wake)(config.clone()).await {
-                        tracing::warn!(node = %self.name(), error = %err, "cannot resend the wake");
+                    let resend = (self.inner.wake)(config.clone());
+                    let error = match tokio::time::timeout(RESEND_INTERVAL, resend).await {
+                        Ok(Ok(())) => None,
+                        Ok(Err(err)) => Some(err),
+                        Err(_) => Some("timed out".to_string()),
+                    };
+                    if let Some(error) = error {
+                        tracing::warn!(node = %self.name(), %error, "cannot resend the wake");
                     }
                 }
                 tokio::time::sleep(poll).await;
