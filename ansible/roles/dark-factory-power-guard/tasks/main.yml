@@ -41,12 +41,14 @@
       dest: /etc/sudoers.d/dark-factory-power-guard
     - src: "{{ playbook_dir }}/../../services/wol-proxy/host/power_command.sh"
       dest: /usr/local/bin/dark-factory-power-command
+    - src: "{{ role_path }}/files/dark-factory-power-guard-boot.service"
+      dest: /etc/systemd/system/dark-factory-power-guard-boot.service
   register: power_guard_files
 
 - name: Refuse to overwrite an unmanaged power guard file
   ansible.builtin.assert:
     that:
-      # The account marker is created only after all four files are installed.
+      # The account marker is created only after all five files are installed.
       - >-
         not item.stat.exists or
         (power_guard_account_marker.stat.exists and power_guard_account_marker.stat.isreg and item.stat.isreg) or
@@ -100,6 +102,21 @@
       - /usr/local/sbin/dark-factory-power-guard
       - init
   changed_when: not power_guard_state.stat.exists
+
+- name: Install the boot-time completion unit
+  ansible.builtin.copy:
+    src: dark-factory-power-guard-boot.service
+    dest: /etc/systemd/system/dark-factory-power-guard-boot.service
+    owner: root
+    group: root
+    mode: '0644'
+
+# Enabled only, never started here: a running host may have a suspend in flight.
+- name: Enable the boot-time completion unit
+  ansible.builtin.systemd_service:
+    name: dark-factory-power-guard-boot.service
+    enabled: true
+    daemon_reload: true
 
 - name: Create the dedicated worker power account
   ansible.builtin.user:
