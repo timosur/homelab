@@ -14,6 +14,9 @@ use clap::{Parser, Subcommand};
 
 mod activity;
 mod admin;
+// The coordinator starts the admission webhook; not wired yet.
+#[allow(dead_code)]
+mod admission;
 mod agent;
 mod cluster;
 mod config;
@@ -30,6 +33,9 @@ mod tcp;
 mod wake;
 mod wake_page;
 mod wol;
+// Used by the admission webhook and the coordinator; not wired yet.
+#[allow(dead_code)]
+mod workspace;
 
 use config::Config;
 use node::Node;
