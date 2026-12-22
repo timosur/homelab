@@ -31,17 +31,17 @@
 - name: Check existing power guard files
   ansible.builtin.stat:
     path: "{{ item.dest }}"
-    checksum_algorithm: sha1
+    checksum_algorithm: sha256
   loop:
-    - src: "{{ playbook_dir }}/../../services/wol-proxy/host/power_guard.py"
+    - sha256: "{{ power_guard_script_sha256 }}"
       dest: /usr/local/sbin/dark-factory-power-guard
-    - src: "{{ role_path }}/files/dark-factory-power-guard-sleep"
+    - sha256: "{{ lookup('file', role_path + '/files/dark-factory-power-guard-sleep', rstrip=False) | hash('sha256') }}"
       dest: /usr/lib/systemd/system-sleep/dark-factory-power-guard
-    - src: "{{ role_path }}/files/dark-factory-power-sudoers"
+    - sha256: "{{ lookup('file', role_path + '/files/dark-factory-power-sudoers', rstrip=False) | hash('sha256') }}"
       dest: /etc/sudoers.d/dark-factory-power-guard
-    - src: "{{ playbook_dir }}/../../services/wol-proxy/host/power_command.sh"
+    - sha256: "{{ power_guard_command_sha256 }}"
       dest: /usr/local/bin/dark-factory-power-command
-    - src: "{{ role_path }}/files/dark-factory-power-guard-boot.service"
+    - sha256: "{{ lookup('file', role_path + '/files/dark-factory-power-guard-boot.service', rstrip=False) | hash('sha256') }}"
       dest: /etc/systemd/system/dark-factory-power-guard-boot.service
   register: power_guard_files
 
@@ -52,15 +52,16 @@
       - >-
         not item.stat.exists or
         (power_guard_account_marker.stat.exists and power_guard_account_marker.stat.isreg and item.stat.isreg) or
-        item.stat.checksum == (lookup('file', item.item.src, rstrip=False) | hash('sha1'))
+        item.stat.checksum == item.item.sha256
     fail_msg: "{{ item.item.dest }} already exists with different contents; inspect it first."
   loop: "{{ power_guard_files.results }}"
   loop_control:
     label: "{{ item.item.dest }}"
 
 - name: Install the power guard
-  ansible.builtin.copy:
-    src: "{{ playbook_dir }}/../../services/wol-proxy/host/power_guard.py"
+  ansible.builtin.get_url:
+    url: "{{ power_guard_source }}/power_guard.py"
+    checksum: "sha256:{{ power_guard_script_sha256 }}"
     dest: /usr/local/sbin/dark-factory-power-guard
     owner: root
     group: root
@@ -84,8 +85,9 @@
     validate: /usr/sbin/visudo -cf %s
 
 - name: Install the restricted SSH forced command
-  ansible.builtin.copy:
-    src: "{{ playbook_dir }}/../../services/wol-proxy/host/power_command.sh"
+  ansible.builtin.get_url:
+    url: "{{ power_guard_source }}/power_command.sh"
+    checksum: "sha256:{{ power_guard_command_sha256 }}"
     dest: /usr/local/bin/dark-factory-power-command
     owner: root
     group: root
