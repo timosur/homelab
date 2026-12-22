@@ -49,8 +49,8 @@ the new `node.*` and `activity.*` keys survive a sync. Do not sync it with `Repl
 
 ## 2. Cutover commit
 
-1. The image line is pinned to `sha-7b5ccdc`, built from `main`. To use a newer build, replace it with
-   the tag and digest that the `Build and Push WoL Proxy` workflow published.
+1. The image line is pinned to `sha-e22782b`, built from `main` of `timosur/wakeonlan-proxy`. To use a
+   newer build, replace it with the tag and digest that the `Build` workflow there published.
 2. Validate with the binary of exactly that image:
 
    ```bash
@@ -101,7 +101,8 @@ Then, in this order:
 ## 4. Rollback
 
 1. Check the same ConfigMap: no `node.*` value has the phase `releasing` (otherwise follow "Operator
-   recovery" in `services/wol-proxy/README.md`), and `http_active` and `ssh_active` are `0`. The Rust
+   recovery" in the
+   [wakeonlan-proxy docs](https://github.com/timosur/wakeonlan-proxy/blob/main/docs/configuration.md)), and `http_active` and `ssh_active` are `0`. The Rust
    version never writes these two; Python refuses to start coordinating when one is not 0.
 2. Revert the cutover commit (image and configuration together) and sync. Keep the ConfigMap as it is:
    `epoch` is the highest epoch of all nodes, and Python continues above it. Never lower it.

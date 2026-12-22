@@ -1,4 +1,4 @@
-# Rust wol-proxy (services/wol-proxy/README.md). This file and the image pin in deployment.yaml must
+# Rust wol-proxy (https://github.com/timosur/wakeonlan-proxy). This file and the image pin in deployment.yaml must
 # change in ONE commit: the Python image cannot read this format. See docs/wol-proxy-rust-rollout.md.
 apiVersion: v1
 kind: ConfigMap
