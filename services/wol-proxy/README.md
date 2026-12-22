@@ -268,7 +268,7 @@ requires `sleep` on each of its nodes.
 
 ```yaml
 admission:
-  listen: "0.0.0.0:8443"
+  listen: "0.0.0.0:9443"
   namespace: sandboxes
   instance: dark-factory        # label dark-factory.io/instance
   storageClass: shared-nfs      # of the task claims
@@ -288,7 +288,7 @@ triggers:
   the task's claim for the pod (`workspace_records` in the interlock ConfigMap)
   and removes the gate. `/validate` allows that only with the token of the
   current release, and a binding only to one of the nodes and with a
-  reservation. A release that takes longer than 60 seconds has an unknown
+  reservation. A lost answer to the removal of a gate is an unknown
   outcome: see *Operator recovery* above.
 - `nodes` are names of this configuration; bindings and reservations use their
   `kubernetesNode`. Changing that list or its order blocks the next run of every

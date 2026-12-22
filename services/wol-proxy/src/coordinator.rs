@@ -38,7 +38,7 @@ pub trait GateRelease: Send + Sync + 'static {
     fn verify(&self) -> BoxFuture<'_, Result<(), String>>;
     /// Whether a pod waits for its gate.
     fn has_gated(&self) -> BoxFuture<'_, Result<bool, String>>;
-    /// A release cut off in the middle is [`ReleaseError::Uncertain`].
+    /// [`ReleaseError::Uncertain`] when a gate request may still be in flight.
     fn release<'a>(
         &'a self,
         epoch: u64,
@@ -1458,7 +1458,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_release_that_takes_too_long_is_uncertain() {
+    async fn a_release_that_takes_too_long_stops_between_two_gates() {
+        let start = Instant::now();
         let harness = harness();
         // More reservations than fit into the time limit.
         *harness.store.write_delay.lock().unwrap() = Duration::from_secs(4);
@@ -1480,9 +1481,11 @@ mod tests {
         harness.kube.set(FACTORY_PODS, json!({"items": pods}));
         let result = GateRelease::release(&*harness.gate, 3, "coordinator", "anchor").await;
         assert!(
-            matches!(result, Err(ReleaseError::Uncertain(_))),
+            matches!(result, Err(ReleaseError::Rejected(_))),
             "{result:?}"
         );
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+        assert_eq!(harness.kube.patches.lock().unwrap().len(), 14);
     }
 
     #[tokio::test(start_paused = true)]

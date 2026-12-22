@@ -17,6 +17,7 @@ use futures_util::future::BoxFuture;
 use k8s_openapi::api::core::v1::ConfigMap;
 use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, Visitor};
 use serde_json::{json, Value};
+use tokio::time::Instant;
 
 use crate::coordinator::GateRelease;
 use crate::gate::jittered_backoff;
@@ -30,7 +31,8 @@ pub const RELEASE_TOKEN: &str = "dark-factory.home.timosur.com/release-token";
 /// The ConfigMap key with the reservations, in the format of the Python proxy.
 const RECORDS_KEY: &str = "workspace_records";
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
-/// A whole release: far more than many pods need while the API answers.
+/// No gate is opened later than this after the start of a release: far more than
+/// many pods need while the API answers.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The `admission` section of the configuration.
@@ -109,16 +111,16 @@ pub enum ReleaseError {
     /// workspace still exists; every other gate is released. Try again later.
     #[error("previous workspace pod still exists")]
     Busy,
-    /// Definitely stopped: no write of this release is in flight.
+    /// Definitely stopped: no gate request is in flight.
     #[error("gate release rejected: {0}")]
     Rejected(String),
-    /// A write may still be applied: the `releasing` phase must stay.
+    /// A gate request may still be applied: the `releasing` phase must stay.
     #[error("gate release outcome is uncertain: {0}")]
     Uncertain(String),
 }
 
 impl ReleaseError {
-    fn from_write(err: ApiError) -> ReleaseError {
+    fn from_patch(err: ApiError) -> ReleaseError {
         match err {
             ApiError::Status(code, _)
                 if (400..500).contains(&code) && code != 408 && code != 429 =>
@@ -718,6 +720,7 @@ impl SandboxGate {
             return Err(rejected("release ownership identity is required"));
         }
         let token = format!("{epoch}:{owner}:{anchor}");
+        let deadline = Instant::now() + RELEASE_TIMEOUT;
         let mut busy = false;
         for pod in self.factory_pods().await.map_err(ReleaseError::Rejected)? {
             let (Some(meta), Some(spec)) = (
@@ -751,7 +754,11 @@ impl SandboxGate {
                 }),
                 Some(_) => return Err(rejected("invalid pod annotations")),
             };
-            match self.reserve(&pod, &token).await {
+            let reserved = tokio::time::timeout_at(deadline, self.reserve(&pod, &token)).await;
+            if Instant::now() >= deadline {
+                return Err(rejected("the release takes too long"));
+            }
+            match reserved.unwrap_or(Err(ReleaseError::Busy)) {
                 // Leave this gate in place without starving unrelated tasks.
                 Err(ReleaseError::Busy) => {
                     busy = true;
@@ -768,7 +775,7 @@ impl SandboxGate {
             ]);
             timed(self.kube.patch(&self.pod_path(name), patch))
                 .await
-                .map_err(ReleaseError::from_write)?;
+                .map_err(ReleaseError::from_patch)?;
         }
         if busy {
             Err(ReleaseError::Busy)
@@ -898,7 +905,10 @@ impl SandboxGate {
         match timed(self.store.write(state)).await {
             Ok(()) => Ok(true),
             Err(ApiError::Status(409, _)) => Ok(false),
-            Err(err) => Err(ReleaseError::from_write(err)),
+            // Even if this write still lands: no gate was opened with it, and
+            // leaving `releasing` replaces the same ConfigMap, so afterwards
+            // it can only conflict.
+            Err(err) => Err(ReleaseError::Rejected(err.to_string())),
         }
     }
 
@@ -925,7 +935,7 @@ impl SandboxGate {
     }
 }
 
-/// `timed` bounds the single calls of the two checks.
+/// `timed` bounds the single calls.
 impl GateRelease for SandboxGate {
     fn verify(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(self.verify_admission())
@@ -941,12 +951,7 @@ impl GateRelease for SandboxGate {
         owner: &'a str,
         anchor: &'a str,
     ) -> BoxFuture<'a, Result<(), ReleaseError>> {
-        let release = self.release_gates(epoch, owner, anchor);
-        Box::pin(async move {
-            tokio::time::timeout(RELEASE_TIMEOUT, release)
-                .await
-                .unwrap_or_else(|_| Err(ReleaseError::Uncertain("timed out".to_string())))
-        })
+        Box::pin(self.release_gates(epoch, owner, anchor))
     }
 }
 
@@ -1813,18 +1818,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lost_reservation_answer_is_uncertain_and_retries_idempotently() {
+    async fn a_lost_reservation_answer_is_rejected_and_retries_idempotently() {
         let harness = harness();
         *harness.store.lose_response.lock().unwrap() = true;
-        assert!(matches!(
-            release(&harness).await,
-            Err(ReleaseError::Uncertain(_))
-        ));
+        assert!(rejected(release(&harness).await));
         assert_eq!(patches(&harness), 0);
         *harness.store.lose_response.lock().unwrap() = false;
         release(&harness).await.unwrap();
         assert_eq!(*harness.store.writes.lock().unwrap(), 1);
         assert_eq!(patches(&harness), 1);
+    }
+
+    #[tokio::test]
+    async fn a_late_reservation_cannot_land_after_the_release_ended() {
+        use crate::interlock::{tests::FakeConfigMapApi, Interlock, InterlockSettings, NodePhase};
+        let api = Arc::new(FakeConfigMapApi::default());
+        let settings = InterlockSettings {
+            heartbeat_interval: Duration::from_secs(10),
+            entry_ttl: Duration::from_secs(45),
+        };
+        let interlock = Interlock::new(api.clone(), "pod-a".into(), settings, Arc::default());
+        interlock.claim(&["desktop".to_string()]).await.unwrap();
+        interlock
+            .transition("desktop", NodePhase::Idle, NodePhase::Releasing)
+            .await
+            .unwrap();
+        let in_flight = api.read().await.unwrap();
+        interlock
+            .transition("desktop", NodePhase::Releasing, NodePhase::Idle)
+            .await
+            .unwrap();
+        assert!(matches!(
+            api.write(in_flight).await,
+            Err(ApiError::Status(409, _))
+        ));
     }
 
     #[tokio::test]
