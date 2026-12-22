@@ -86,8 +86,8 @@ triggers:
   successful upstream response while the node is asleep, seeded from
   `cachedPathDefaults`.
 - WebSocket requests are relayed with subprotocol negotiation; hop-by-hop
-  headers are stripped in both directions and request/response bodies are
-  capped at 100 MiB.
+  headers are stripped in both directions. Request and response bodies are
+  streamed without a size limit; WebSocket messages are capped at 100 MiB.
 - If the upstream cannot be reached after the node is ready, the proxy
   answers `502 Upstream service unavailable`.
 
