@@ -236,7 +236,6 @@ fn busy_reason(
 }
 
 /// The power phase of one node.
-#[allow(dead_code)] // used by the coordinator (a later stage)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NodePhase {
@@ -580,10 +579,15 @@ impl Interlock {
     }
 }
 
-/// The leader side. The caller holds the leader lease and makes one call at a
-/// time.
-#[allow(dead_code)] // called by the coordinator (a later stage)
+/// The leader side. The caller holds the leader lease and makes the first claim
+/// of a leadership alone; after that, calls for different nodes may overlap.
 impl Interlock {
+    /// Forget the ownership at the start of a leadership: another process may
+    /// have taken over since the last one, so the next claim decides again.
+    pub fn resign(&self) {
+        *self.lock_leadership() = None;
+    }
+
     /// Read the state and take it over when another process owned it: a
     /// takeover sets `owner` and raises every node epoch, which fences the
     /// predecessor's requests at the host guards. Call it again to refresh.
@@ -1081,7 +1085,7 @@ pub mod kube_api {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::activity::ActivityTracker;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -1091,7 +1095,7 @@ mod tests {
     /// The ConfigMap API fake: the tests steer the stored data and script
     /// the failures and conflicts; every call is recorded.
     #[derive(Default)]
-    struct FakeConfigMapApi {
+    pub struct FakeConfigMapApi {
         /// The stored `(data, resourceVersion)`.
         state: StdMutex<Option<(BTreeMap<String, String>, u64)>>,
         /// The next N `get` calls fail with `Unavailable`.
@@ -1109,50 +1113,53 @@ mod tests {
     }
 
     impl FakeConfigMapApi {
-        fn seed(&self, data: BTreeMap<String, String>) {
+        pub fn seed(&self, data: BTreeMap<String, String>) {
             *self.state.lock().unwrap() = Some((data, 1));
         }
 
-        fn fail_gets(&self, count: usize) {
+        pub fn fail_gets(&self, count: usize) {
             *self.fail_gets.lock().unwrap() = count;
         }
 
-        fn fail_replaces(&self, count: usize) {
+        pub fn fail_replaces(&self, count: usize) {
             *self.fail_replaces.lock().unwrap() = count;
         }
 
-        fn conflict_replaces(&self, count: usize) {
+        pub fn conflict_replaces(&self, count: usize) {
             *self.conflict_replaces.lock().unwrap() = count;
         }
 
-        fn lose_response(&self) {
+        pub fn lose_response(&self) {
             *self.lose_response.lock().unwrap() = true;
         }
 
-        fn interleave(&self, edit: impl FnOnce(&mut BTreeMap<String, String>) + Send + 'static) {
+        pub fn interleave(
+            &self,
+            edit: impl FnOnce(&mut BTreeMap<String, String>) + Send + 'static,
+        ) {
             *self.interleave.lock().unwrap() = Some(Box::new(edit));
         }
 
         /// Edit the stored data like another writer.
-        fn edit(&self, edit: impl FnOnce(&mut BTreeMap<String, String>)) {
+        pub fn edit(&self, edit: impl FnOnce(&mut BTreeMap<String, String>)) {
             let mut state = self.state.lock().unwrap();
             let (data, version) = state.as_mut().expect("the ConfigMap exists");
             edit(data);
             *version += 1;
         }
 
-        fn calls(&self) -> Vec<String> {
+        pub fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
         }
 
-        fn count_calls(&self, prefix: &str) -> usize {
+        pub fn count_calls(&self, prefix: &str) -> usize {
             self.calls()
                 .iter()
                 .filter(|call| call.starts_with(prefix))
                 .count()
         }
 
-        fn data(&self) -> BTreeMap<String, String> {
+        pub fn data(&self) -> BTreeMap<String, String> {
             self.state
                 .lock()
                 .unwrap()
@@ -1162,7 +1169,7 @@ mod tests {
         }
 
         /// The stored entry of `pod`, parsed.
-        fn entry(&self, pod: &str) -> Option<ActivityEntry> {
+        pub fn entry(&self, pod: &str) -> Option<ActivityEntry> {
             self.data()
                 .get(&format!("activity.{pod}"))
                 .and_then(|value| serde_json::from_str(value).ok())

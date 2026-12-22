@@ -19,6 +19,9 @@ mod agent;
 #[allow(dead_code)]
 mod cluster;
 mod config;
+// Not wired yet: the next commit does it.
+#[allow(dead_code)]
+mod coordinator;
 mod gate;
 mod http;
 mod interlock;
