@@ -155,7 +155,7 @@ const RELEASE_CONCURRENCY: usize = 8;
 /// lockstep; the spread desynchronises them. The entropy is the nanosecond
 /// part of the wall clock — no randomness dependency for a sleep duration,
 /// and the bounds hold whatever the clock returns.
-fn jittered_backoff(backoff: Duration) -> Duration {
+pub(crate) fn jittered_backoff(backoff: Duration) -> Duration {
     // `subsec_nanos` is 0..1e9; map it onto the ±20% window.
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

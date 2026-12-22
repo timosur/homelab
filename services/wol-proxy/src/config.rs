@@ -36,6 +36,79 @@ pub struct Config {
     pub triggers: Vec<TriggerConfig>,
     #[serde(default)]
     pub shutdown: Option<ShutdownConfig>,
+    /// Lease-based leader election (stage 4): when absent every replica is
+    /// the leader (no coordinator gating).
+    #[serde(rename = "leaderElection", default)]
+    pub leader_election: Option<LeaderElectionConfig>,
+    /// The ConfigMap interlock (stage 4): when absent the session gate is
+    /// the stage-3 in-memory `AlwaysAllowGate`.
+    #[serde(default)]
+    pub interlock: Option<InterlockConfig>,
+}
+
+/// Lease-based leader election: one replica holds the coordination Lease and
+/// runs the (later-stage) power coordinator. The identity is the `POD_NAME`
+/// environment variable, the namespace the `POD_NAMESPACE` one.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LeaderElectionConfig {
+    /// The coordination Lease name.
+    #[serde(default = "default_lease_name")]
+    pub lease_name: String,
+    /// How long a held Lease stays valid without a renew.
+    #[serde(default = "default_lease_duration_seconds")]
+    pub lease_duration_seconds: u64,
+    /// How often the leader renews its Lease.
+    #[serde(default = "default_renew_interval_seconds")]
+    pub renew_interval_seconds: u64,
+    /// How often a non-leader retries the acquisition.
+    #[serde(default = "default_retry_period_seconds")]
+    pub retry_period_seconds: u64,
+}
+
+fn default_lease_name() -> String {
+    crate::leader::DEFAULT_LEASE_NAME.to_string()
+}
+
+fn default_lease_duration_seconds() -> u64 {
+    crate::leader::DEFAULT_LEASE_DURATION.as_secs()
+}
+
+fn default_renew_interval_seconds() -> u64 {
+    crate::leader::DEFAULT_RENEW_INTERVAL.as_secs()
+}
+
+fn default_retry_period_seconds() -> u64 {
+    crate::leader::DEFAULT_RETRY_PERIOD.as_secs()
+}
+
+/// The ConfigMap interlock: every replica writes its activity entry
+/// (`activity.<POD_NAME>`) into the shared ConfigMap; the session gate counts
+/// through it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InterlockConfig {
+    /// The shared ConfigMap name.
+    #[serde(default = "default_interlock_configmap_name")]
+    pub configmap_name: String,
+    /// How often a replica refreshes the heartbeat of its entry.
+    #[serde(default = "default_heartbeat_interval_seconds")]
+    pub heartbeat_interval_seconds: u64,
+    /// How long an entry counts: readers ignore entries older than this.
+    #[serde(default = "default_entry_ttl_seconds")]
+    pub entry_ttl_seconds: u64,
+}
+
+fn default_interlock_configmap_name() -> String {
+    crate::interlock::DEFAULT_CONFIGMAP_NAME.to_string()
+}
+
+fn default_heartbeat_interval_seconds() -> u64 {
+    crate::interlock::DEFAULT_HEARTBEAT_INTERVAL.as_secs()
+}
+
+fn default_entry_ttl_seconds() -> u64 {
+    crate::interlock::DEFAULT_ENTRY_TTL.as_secs()
 }
 
 /// Process shutdown behaviour (stage 3: the graceful drain of TCP trigger
@@ -803,6 +876,67 @@ impl Config {
         if let Some(shutdown) = &self.shutdown {
             if shutdown.drain_timeout_seconds == 0 {
                 errors.push("shutdown: drainTimeoutSeconds must be positive".to_string());
+            }
+        }
+
+        if let Some(leader) = &self.leader_election {
+            if self.interlock.is_none() {
+                errors.push("leaderElection: requires the interlock section".to_string());
+            }
+            if leader.lease_name.is_empty() || leader.lease_name.chars().any(char::is_whitespace) {
+                errors.push(format!(
+                    "leaderElection: leaseName {:?} must be a non-empty name without spaces",
+                    leader.lease_name
+                ));
+            }
+            if leader.lease_duration_seconds == 0 {
+                errors.push("leaderElection: leaseDurationSeconds must be positive".to_string());
+            }
+            if leader.renew_interval_seconds == 0 {
+                errors.push("leaderElection: renewIntervalSeconds must be positive".to_string());
+            }
+            if leader.retry_period_seconds == 0 {
+                errors.push("leaderElection: retryPeriodSeconds must be positive".to_string());
+            }
+            // The renew must leave room for a retry before the deadline: the
+            // lease cannot expire between two successful renews.
+            if leader.renew_interval_seconds >= leader.lease_duration_seconds {
+                errors.push(format!(
+                    "leaderElection: renewIntervalSeconds ({}) must be smaller than leaseDurationSeconds ({})",
+                    leader.renew_interval_seconds, leader.lease_duration_seconds
+                ));
+            }
+            if leader.retry_period_seconds > leader.renew_interval_seconds {
+                errors.push(format!(
+                    "leaderElection: retryPeriodSeconds ({}) must not exceed renewIntervalSeconds ({})",
+                    leader.retry_period_seconds, leader.renew_interval_seconds
+                ));
+            }
+        }
+
+        if let Some(interlock) = &self.interlock {
+            if interlock.configmap_name.is_empty()
+                || interlock.configmap_name.chars().any(char::is_whitespace)
+            {
+                errors.push(format!(
+                    "interlock: configmapName {:?} must be a non-empty name without spaces",
+                    interlock.configmap_name
+                ));
+            }
+            if interlock.heartbeat_interval_seconds == 0 {
+                errors.push("interlock: heartbeatIntervalSeconds must be positive".to_string());
+            }
+            if interlock.entry_ttl_seconds == 0 {
+                errors.push("interlock: entryTtlSeconds must be positive".to_string());
+            }
+            // One failed beat takes up to two intervals (the wait plus the
+            // bounded call): it must not expire the entry of a busy replica.
+            if interlock.heartbeat_interval_seconds.saturating_mul(2) >= interlock.entry_ttl_seconds
+            {
+                errors.push(format!(
+                    "interlock: twice heartbeatIntervalSeconds ({}) must be smaller than entryTtlSeconds ({})",
+                    interlock.heartbeat_interval_seconds, interlock.entry_ttl_seconds
+                ));
             }
         }
 
@@ -1796,5 +1930,120 @@ triggers:
             errors.iter().any(|e| e.contains("drainTimeoutSeconds")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn leader_election_config_parses_with_defaults() {
+        let text = format!(
+            "{}\ninterlock: {{}}\nleaderElection:\n  leaseName: custom-lease\n",
+            tcp_trigger_yaml().trim_end()
+        );
+        let config = parse(&text).expect("valid");
+        let leader = config.leader_election.expect("leaderElection section");
+        assert_eq!(leader.lease_name, "custom-lease");
+        assert_eq!(leader.lease_duration_seconds, 15);
+        assert_eq!(leader.renew_interval_seconds, 5);
+        assert_eq!(leader.retry_period_seconds, 2);
+        // Absent section: the behavior stays as before (no election).
+        let config = parse(&tcp_trigger_yaml()).expect("valid");
+        assert!(config.leader_election.is_none());
+    }
+
+    #[test]
+    fn leader_election_timings_must_be_positive_and_ordered() {
+        let base = tcp_trigger_yaml().trim_end().to_string();
+        let cases = [
+            ("leaseDurationSeconds: 0", "leaseDurationSeconds"),
+            ("renewIntervalSeconds: 0", "renewIntervalSeconds"),
+            ("retryPeriodSeconds: 0", "retryPeriodSeconds"),
+            (
+                "leaseDurationSeconds: 3\n  renewIntervalSeconds: 5",
+                "must be smaller than leaseDurationSeconds",
+            ),
+            (
+                "renewIntervalSeconds: 5\n  retryPeriodSeconds: 6",
+                "must not exceed renewIntervalSeconds",
+            ),
+            ("leaseName: \"\"", "leaseName"),
+        ];
+        for (fields, expected) in cases {
+            let text = format!("{base}\ninterlock: {{}}\nleaderElection:\n  {fields}\n");
+            let errors = parse(&text).unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.contains(expected)),
+                "{fields}: {errors:?}"
+            );
+        }
+        // A valid tightening parses.
+        let text = format!(
+            "{base}\ninterlock: {{}}\nleaderElection:\n  leaseDurationSeconds: 30\n  renewIntervalSeconds: 10\n  retryPeriodSeconds: 3\n"
+        );
+        assert!(parse(&text).is_ok());
+    }
+
+    #[test]
+    fn interlock_config_parses_with_defaults() {
+        let text = format!(
+            "{}\ninterlock:\n  configmapName: custom-interlock\n",
+            tcp_trigger_yaml().trim_end()
+        );
+        let config = parse(&text).expect("valid");
+        let interlock = config.interlock.expect("interlock section");
+        assert_eq!(interlock.configmap_name, "custom-interlock");
+        assert_eq!(interlock.heartbeat_interval_seconds, 10);
+        assert_eq!(interlock.entry_ttl_seconds, 45);
+        // Absent section: the behavior stays as before (in-memory gate).
+        let config = parse(&tcp_trigger_yaml()).expect("valid");
+        assert!(config.interlock.is_none());
+    }
+
+    #[test]
+    fn interlock_timings_must_be_positive_and_ordered() {
+        let base = tcp_trigger_yaml().trim_end().to_string();
+        let cases = [
+            ("heartbeatIntervalSeconds: 0", "heartbeatIntervalSeconds"),
+            ("entryTtlSeconds: 0", "entryTtlSeconds"),
+            (
+                "heartbeatIntervalSeconds: 60\n  entryTtlSeconds: 45",
+                "must be smaller than entryTtlSeconds",
+            ),
+            ("configmapName: \"\"", "configmapName"),
+        ];
+        for (fields, expected) in cases {
+            let text = format!("{base}\ninterlock:\n  {fields}\n");
+            let errors = parse(&text).unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.contains(expected)),
+                "{fields}: {errors:?}"
+            );
+        }
+        // A valid tightening parses.
+        let text =
+            format!("{base}\ninterlock:\n  heartbeatIntervalSeconds: 5\n  entryTtlSeconds: 20\n");
+        assert!(parse(&text).is_ok());
+    }
+
+    #[test]
+    fn leader_election_requires_the_interlock() {
+        let text = format!("{}\nleaderElection: {{}}\n", tcp_trigger_yaml().trim_end());
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("requires the interlock")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_fields_in_the_new_sections_are_rejected() {
+        let text = format!(
+            "{}\ninterlock: {{}}\nleaderElection:\n  bogus: true\n",
+            tcp_trigger_yaml().trim_end()
+        );
+        assert!(parse(&text).is_err());
+        let text = format!(
+            "{}\ninterlock:\n  bogus: true\n",
+            tcp_trigger_yaml().trim_end()
+        );
+        assert!(parse(&text).is_err());
     }
 }

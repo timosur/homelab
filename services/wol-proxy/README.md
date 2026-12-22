@@ -155,6 +155,36 @@ endpoints (`/healthz`, `/readyz`, `/metrics`) stay up until the drain ends,
 so a scrape or probe during the drain still works; a trigger that somehow
 outlives the drain is force-stopped 5 seconds after it.
 
+### Leader election and interlock (stage 4)
+
+Both sections are optional; when they are absent the proxy behaves exactly as
+before (the in-memory session gate, no leader election).
+
+`leaderElection` runs a Lease-based election (`wol-proxy-coordinator` by
+default): exactly one replica holds the Lease — renewed every
+`renewIntervalSeconds` (default 5) with a 15-second `leaseDurationSeconds` —
+and runs the (later-stage) power coordinator; a non-leader retries the
+acquisition every `retryPeriodSeconds` (default 2) and takes over a Lease it
+has seen unchanged for the whole lease duration, with a compare-and-swap on
+its `resourceVersion` (no clock comparison between nodes). The leader steps
+down at the lease deadline even when an API call hangs, so it never acts as
+leader once another replica may have taken the Lease. `leaderElection`
+requires the `interlock` section.
+
+`interlock` is the durable session gate: every replica writes its own key
+`activity.<POD_NAME>` into the shared ConfigMap (`wol-proxy-interlock` by
+default) — the active session count per node plus a heartbeat timestamp
+refreshed every `heartbeatIntervalSeconds` (default 10). Every write is a
+compare-and-swap on the ConfigMap `resourceVersion` with bounded, jittered
+retries on conflict. Readers ignore entries older than `entryTtlSeconds`
+(default 45, more than twice the heartbeat interval): a replica that died stops
+blocking the cluster. The heartbeat keeps running while sessions drain. An unreachable
+API fails a gate call with `Unavailable` — the gate never silently succeeds.
+
+Both sections need the pod environment (`POD_NAME`, `POD_NAMESPACE`), the
+in-cluster service account and RBAC for Lease and ConfigMap
+`get`/`create`/`replace` in the namespace.
+
 ### Validation
 
 `validate` reports every problem at once: duplicate node names, duplicate MAC
