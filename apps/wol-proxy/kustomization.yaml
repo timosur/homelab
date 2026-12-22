@@ -4,8 +4,10 @@ kind: Kustomization
 resources:
   - namespace.yaml
   - service-account.yaml
+  - leader-election-rbac.yaml
   - configmap.yaml
   - external-secret.yaml
+  - relay-known-hosts-external-secret.yaml
   - deployment.yaml
   - service-ollama.yaml
   - service-desktop.yaml
