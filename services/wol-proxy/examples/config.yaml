@@ -38,6 +38,15 @@ nodes:
       kubernetesNodeReady: true
     wakeTimeoutSeconds: 120
     readyPollSeconds: 3
+    # Optional: the leader suspends the node when nothing used it for this
+    # long. Requires kubernetesNode, interlock and leaderElection, and the
+    # power guard installed on the host.
+    sleep:
+      idleAfterMinutes: 30
+      host: "192.0.2.20"
+      user: power-guard
+      keyPath: /etc/wol-proxy/guard-key
+      knownHosts: /etc/wol-proxy/known_hosts
 
   - name: media
     mac: "02:00:00:00:00:02"
@@ -86,14 +95,84 @@ triggers:
           pathRoutes:
             - prefix: /api
               target: "192.0.2.30:9000"
+        # Catch-all for every other Host, matched last; without it an unknown
+        # host is a 404.
+        - hostname: "*"
+          target: "192.0.2.30:8000"
       # GET requests to these paths are served from the last successful
       # upstream response while the node is asleep.
       cachedPaths:
         - /api/health
       cachedPathDefaults:
         /api/health: '{"status": "starting"}'
+      # Strings of the wake-up page; every one is optional.
+      wakePage:
+        title: Starting up
+        text: Wake signal sent. Please wait.
+
+  # Pods in this namespace keep `desktop` awake and wake it. The node needs a
+  # sleep section.
+  - pods:
+      node: desktop
+      namespace: builds
+      # labelSelector: app=build
+      # Count Succeeded and Failed pods too (default false).
+      # includeFinished: true
+
+  # Required for every node of the admission section, exactly like this: gated
+  # pods wake the node, and a finished pod still holds its workspace.
+  - pods:
+      node: desktop
+      namespace: sandboxes
+      includeFinished: true
 
 # Graceful shutdown: on SIGTERM the listeners stop accepting; TCP trigger
 # sessions keep running for up to drainTimeoutSeconds before they are ended.
 shutdown:
   drainTimeoutSeconds: 30
+
+# Stage 4: the Kubernetes-backed session gate and leader election. Both
+# sections are optional; when they are absent the proxy behaves exactly as
+# before (in-memory gate, no leader election). When they are present the
+# proxy needs the pod environment (POD_NAME, POD_NAMESPACE, the in-cluster
+# service account) and RBAC for Lease and ConfigMap get/create/update in
+# the namespace; a node with a sleep section needs more (see the README).
+leaderElection:
+  # The coordination Lease: exactly one replica holds it and runs the sleep
+  # coordinator. The identity is POD_NAME, the namespace
+  # POD_NAMESPACE.
+  leaseName: wol-proxy-coordinator
+  # A Lease without a renew expires after leaseDurationSeconds; the leader
+  # renews every renewIntervalSeconds and a non-leader retries the
+  # acquisition every retryPeriodSeconds.
+  leaseDurationSeconds: 15
+  renewIntervalSeconds: 5
+  retryPeriodSeconds: 2
+
+interlock:
+  # The shared ConfigMap every replica writes its activity entry into
+  # (key `activity.<POD_NAME>`: the active session count per node and a
+  # heartbeat). The session gate counts through it cluster-wide.
+  configmapName: wol-proxy-interlock
+  # The heartbeat refreshes the entry every heartbeatIntervalSeconds;
+  # readers ignore entries older than entryTtlSeconds (a dead replica's
+  # entry stops blocking the cluster).
+  heartbeatIntervalSeconds: 10
+  entryTtlSeconds: 45
+
+# Stage 5 (optional): the Dark Factory admission webhook, served over HTTPS by
+# every replica. New pods in the namespace get a scheduling gate, which the
+# leader removes once all of these nodes are awake.
+admission:
+  listen: "0.0.0.0:9443"
+  namespace: sandboxes
+  instance: dark-factory
+  storageClass: shared-nfs
+  # The only user that may delete a task claim ("": nobody).
+  deleteActor: system:serviceaccount:dark-factory:control-plane
+  # Names from `nodes`, each with sleep and kubernetesNode. The order matters:
+  # it is part of every workspace reservation.
+  nodes: [desktop]
+  # Read by `serve` only; `validate` does not need the files.
+  certPath: /run/admission/tls.crt
+  keyPath: /run/admission/tls.key

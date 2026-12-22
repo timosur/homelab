@@ -48,6 +48,9 @@ After the wake packet was sent, every configured readiness check must pass:
 - `ready.kubernetesNodeReady` — the Kubernetes Node `Ready` condition (requires
   `kubernetesNode` and in-cluster service-account credentials).
 
+The packet is sent again every 15 seconds until they do. A node that passes them
+from the start, for example after a restart of the proxy, gets no packet.
+
 With no `ready` section the node counts as ready as soon as the packet was
 sent.
 
@@ -55,7 +58,9 @@ sent.
 
 `triggers` entries bind HTTP listeners that wake a configured `node` on demand
 and reverse-proxy requests to it. Requests are routed by the `Host` header
-(port stripped); `pathRoutes` override the upstream target per path prefix.
+(port stripped); `hostname: "*"` (at most one per trigger, wherever it is
+listed) takes every host no other entry matches, otherwise an unknown host is a
+`404`. `pathRoutes` override the upstream target per path prefix.
 The listener serves `GET /wol-proxy/status` (`{"state": "sleeping|waking|ready",
 "node": ...}`) on every trigger port.
 
@@ -71,9 +76,13 @@ triggers:
           pathRoutes:
             - prefix: /api
               target: "192.0.2.30:9000"
+        - hostname: "*"          # optional catch-all, matched last
+          target: "192.0.2.30:8000"
       cachedPaths: [/api/health]
       cachedPathDefaults:
         /api/health: '{"status": "starting"}'
+      wakePage:                # optional; any of lang, title, text, readyTitle,
+        title: Starting up     # readyText, wakingText, sleepingText
 ```
 
 - `wakeMode: blocking` — the request waits until the node is ready (or the
@@ -83,11 +92,12 @@ triggers:
   `/wol-proxy/status` and reloads when the node is ready; other requests get
   `503` with `Retry-After: 5`.
 - `cachedPaths` — GET requests to these paths are served from the last
-  successful upstream response while the node is asleep, seeded from
-  `cachedPathDefaults`.
+  successful upstream response while the node is not ready, seeded from
+  `cachedPathDefaults`. These answers never wake the node and do not count as
+  activity; once the node is ready the requests are proxied and do count.
 - WebSocket requests are relayed with subprotocol negotiation; hop-by-hop
-  headers are stripped in both directions and request/response bodies are
-  capped at 100 MiB.
+  headers are stripped in both directions. Request and response bodies are
+  streamed without a size limit; WebSocket messages are capped at 100 MiB.
 - If the upstream cannot be reached after the node is ready, the proxy
   answers `502 Upstream service unavailable`.
 
@@ -155,13 +165,166 @@ endpoints (`/healthz`, `/readyz`, `/metrics`) stay up until the drain ends,
 so a scrape or probe during the drain still works; a trigger that somehow
 outlives the drain is force-stopped 5 seconds after it.
 
+### Leader election and interlock (stage 4)
+
+Both sections are optional; when they are absent the proxy behaves exactly as
+before (the in-memory session gate, no leader election).
+
+`leaderElection` runs a Lease-based election (`wol-proxy-coordinator` by
+default): exactly one replica holds the Lease — renewed every
+`renewIntervalSeconds` (default 5) with a 15-second `leaseDurationSeconds` —
+and runs the sleep coordinator; a non-leader retries the
+acquisition every `retryPeriodSeconds` (default 2) and takes over a Lease it
+has seen unchanged for the whole lease duration, with a compare-and-swap on
+its `resourceVersion` (no clock comparison between nodes). The leader steps
+down at the lease deadline even when an API call hangs, so it never acts as
+leader once another replica may have taken the Lease. `leaderElection`
+requires the `interlock` section.
+
+`interlock` is the durable session gate: every replica writes its own key
+`activity.<POD_NAME>` into the shared ConfigMap (`wol-proxy-interlock` by
+default) — the active session count per node plus a heartbeat timestamp
+refreshed every `heartbeatIntervalSeconds` (default 10). Every write is a
+compare-and-swap on the ConfigMap `resourceVersion` with bounded, jittered
+retries on conflict. Readers ignore entries older than `entryTtlSeconds`
+(default 45, more than twice the heartbeat interval): a replica that died stops
+blocking the cluster. The heartbeat keeps running while sessions drain. An unreachable
+API fails a gate call with `Unavailable` — the gate never silently succeeds.
+The entry also carries the in-flight HTTP requests and the last activity per
+node; new activity after a quiet period is written at once, not at the next
+heartbeat. An entry that cannot be parsed counts as active until it is removed
+by hand.
+
+The same ConfigMap holds the leader's state: `owner`, `node.<name>` (epoch and
+phase per node) and `epoch`, the highest node epoch. Unknown keys, labels and
+annotations are left alone.
+
+Both sections need the pod environment (`POD_NAME`, `POD_NAMESPACE`), the
+in-cluster service account and RBAC for Lease and ConfigMap
+`get`/`create`/`update` in the namespace.
+
+### Sleep
+
+A node with a `sleep` section is suspended by the leader when nothing used it
+for `idleAfterMinutes` (1 to 1440). It requires `interlock`, `leaderElection`
+and the node's `kubernetesNode`.
+
+```yaml
+nodes:
+  - name: desktop
+    kubernetesNode: k8s-desktop
+    # mac, wake, ready ...
+    sleep:
+      idleAfterMinutes: 30
+      host: "192.0.2.20"        # SSH destination of the power guard, unique
+      user: power-guard
+      keyPath: /etc/wol-proxy/guard-key
+      knownHosts: /etc/wol-proxy/known_hosts
+triggers:
+  - pods:                       # pods that need the node awake
+      node: desktop             # must have a sleep section
+      namespace: builds
+      labelSelector: app=build  # optional
+      includeFinished: false    # also count Succeeded and Failed pods
+```
+
+Every 5 seconds, independently per node:
+
+1. While the Kubernetes node is not Ready, a matching pod or an open session or
+   request on any replica wakes it, at most every 15 seconds. So a machine that
+   is suspended by hand wakes up again while a session through the proxy counts.
+2. When it is Ready, the leader fences its epoch at the host's power guard and
+   waits until the kubelet renewed its node Lease. From then on the node is
+   *accepting*, and its idle time starts again.
+3. When no pod needs it, no replica counts a session or request for it and the
+   idle time is over, the leader records `suspending`, checks all of that again
+   and sends the suspend. The used epoch is always retired afterwards, so a
+   delayed request cannot hit the node once it is back in use.
+
+Any failure or unknown answer (Kubernetes API, SSH) means: no suspend, and a new
+fence first. Losing the leadership stops everything at once; the next leader
+starts at step 2 with a new epoch. A leader that finds another `owner` in the
+ConfigMap, or a recreated ConfigMap, stays passive until a new election: restart
+the pod after such a change.
+
+Suspends only ever go through the fenced power guard (see below). The unfenced
+`ssh ... systemctl suspend` of the Python version is intentionally not ported.
+
+**Operator recovery.** A node whose phase is `releasing` had a gate release with
+an unknown outcome (a lost response, or a leader that died). It is neither woken
+nor suspended by the coordinator, and the log names it. While it is the first
+node of the admission group, no other node of the group is suspended either. A
+`releasing` phase that the Python version left in the key `phase` blocks every
+node the same way at the takeover. Check that no release
+request is in flight anymore, then set the phase in its `node.<name>` key to
+`idle` and keep the epoch, e.g. `{"epoch":12,"phase":"idle"}`. Never lower
+`epoch`: the host guards refuse older ones.
+
+A guard that refuses with "suspend is unresolved" after a power loss is cleared
+at boot by a host unit, or by hand with `dark-factory-power-guard complete` on
+the host.
+
+This needs additional RBAC: `get` on Nodes, `get` on Leases in
+`kube-node-lease`, and `list` on Pods in every namespace of a `pods` rule.
+
+### Dark Factory admission
+
+The optional `admission` section serves the webhook of the Dark Factory sandbox
+namespace over HTTPS, on every replica and also while sessions drain. It
+requires `sleep` on each of its nodes.
+
+```yaml
+admission:
+  listen: "0.0.0.0:9443"
+  namespace: sandboxes
+  instance: dark-factory        # label dark-factory.io/instance
+  storageClass: shared-nfs      # of the task claims
+  deleteActor: system:serviceaccount:dark-factory:control-plane
+  nodes: [desktop, gpu]         # names from `nodes`
+  certPath: /run/admission/tls.crt
+  keyPath: /run/admission/tls.key
+triggers:
+  - pods: {node: desktop, namespace: sandboxes, includeFinished: true}
+  - pods: {node: gpu, namespace: sandboxes, includeFinished: true}
+```
+
+- `/mutate` adds a scheduling gate to every new pod. The gated pod wakes the
+  nodes through the `pods` triggers, which are required for each node without a
+  `labelSelector`.
+- Once all nodes accept, the leader sets the first node to `releasing`, reserves
+  the task's claim for the pod (`workspace_records` in the interlock ConfigMap)
+  and removes the gate. `/validate` allows that only with the token of the
+  current release, and a binding only to one of the nodes and with a
+  reservation. A lost answer to the removal of a gate is an unknown
+  outcome: see *Operator recovery* above. A pod that cannot be released stays
+  gated, is named in the log and does not hold up the others.
+- `nodes` are names of this configuration; bindings and reservations use their
+  `kubernetesNode`. Changing that list or its order blocks the next run of every
+  task that already has a reservation.
+- `workspace_records` must exist: create the ConfigMap with
+  `workspace_records: '{}'`. A missing key keeps every gate closed.
+- The certificate is read at start (a problem ends the process) and again every
+  5 minutes.
+- Power actions on these nodes stop unless both webhook configurations named
+  `dark-factory-sandbox-gate` are in place and fail closed.
+
+Additional RBAC: `get`, `list` and `patch` on Pods and `get` on
+PersistentVolumeClaims in the namespace, and `get` on
+`mutatingwebhookconfigurations` and `validatingwebhookconfigurations`.
+
+The Kubernetes client never retries a request on its own; the next tick,
+heartbeat or gate call does.
+
 ### Validation
 
 `validate` reports every problem at once: duplicate node names, duplicate MAC
 addresses, duplicate listen ports, duplicate TCP trigger targets, unknown
 fields, bad addresses, missing references (`wol-agent` without `agent.urls`,
-`kubernetesNodeReady` without `kubernetesNode`), non-positive timeouts and a
-trigger that sets both or neither of `http`/`tcp`.
+`kubernetesNodeReady` without `kubernetesNode`), non-positive timeouts, a `sleep`
+section without its requirements or with a host another node uses, a `pods`
+trigger on a node without `sleep`, a trigger that does not set exactly one of
+`http`/`tcp`/`pods`, and an `admission` node without `sleep` or its `pods`
+trigger. Whether the certificate files exist is checked by `serve` only.
 
 ## Admin port
 
@@ -180,6 +343,9 @@ expose it through an Ingress or `Service` of type `LoadBalancer`.
 - `wol_proxy_wake_attempts_total`, `wol_proxy_wake_failures_total`,
   `wol_proxy_wake_success_total` (counters, labels `node`, `method`),
 - `wol_proxy_node_phase` (gauge: 0 sleeping, 1 waking, 2 ready),
+- `wol_proxy_coordinator_accepting` (gauge, label `node`: 1 while this replica
+  leads and the node is up and fenced),
+  `wol_proxy_coordinator_suspends_total` (confirmed suspends, label `node`),
 - `wol_proxy_tcp_active_sessions` (gauge, label `listen`),
 - `wol_proxy_tcp_accepted_total`, `wol_proxy_tcp_rejected_total`,
   `wol_proxy_tcp_wake_timeouts_total`,

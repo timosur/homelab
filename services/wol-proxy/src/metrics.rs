@@ -38,6 +38,8 @@ struct State {
     failures: Family<NodeMethod, Counter>,
     success: Family<Node, Counter>,
     phase: Family<Node, Gauge>,
+    accepting: Family<Node, Gauge>,
+    suspends: Family<Node, Counter>,
     tcp_active: Family<TcpTrigger, Gauge>,
     tcp_accepted: Family<TcpTrigger, Counter>,
     tcp_rejected: Family<TcpTrigger, Counter>,
@@ -80,6 +82,18 @@ pub fn init() {
             "wol_proxy_node_phase",
             "Node phase: 0 sleeping, 1 waking, 2 ready.",
             phase.clone(),
+        );
+        let accepting = Family::<Node, Gauge>::default();
+        let suspends = Family::<Node, Counter>::default();
+        registry.register(
+            "wol_proxy_coordinator_accepting",
+            "Whether this process coordinates the node and it is up and fenced: 0 or 1.",
+            accepting.clone(),
+        );
+        registry.register(
+            "wol_proxy_coordinator_suspends",
+            "Suspends the power guard of the node confirmed.",
+            suspends.clone(),
         );
         let tcp_active = Family::<TcpTrigger, Gauge>::default();
         let tcp_accepted = Family::<TcpTrigger, Counter>::default();
@@ -141,6 +155,8 @@ pub fn init() {
             failures,
             success,
             phase,
+            accepting,
+            suspends,
             tcp_active,
             tcp_accepted,
             tcp_rejected,
@@ -198,6 +214,29 @@ pub fn set_phase(node: &str, phase: u8) {
             node: node.to_string(),
         };
         state.phase.get_or_create(&labels).set(i64::from(phase));
+    }
+}
+
+/// Update the coordinator gauge of a node.
+pub fn set_accepting(node: &str, accepting: bool) {
+    if let Some(state) = state() {
+        let labels = Node {
+            node: node.to_string(),
+        };
+        state
+            .accepting
+            .get_or_create(&labels)
+            .set(i64::from(accepting));
+    }
+}
+
+/// The coordinator suspended a node.
+pub fn record_suspend(node: &str) {
+    if let Some(state) = state() {
+        let labels = Node {
+            node: node.to_string(),
+        };
+        state.suspends.get_or_create(&labels).inc();
     }
 }
 
@@ -336,11 +375,18 @@ mod tests {
         record_failure("desktop", "wol-udp");
         record_success("desktop");
         set_phase("desktop", 2);
+        set_accepting("desktop", true);
+        record_suspend("desktop");
         let body = render().unwrap();
         assert!(body.contains("wol_proxy_wake_attempts_total"), "{body}");
         assert!(body.contains("wol_proxy_wake_failures_total"), "{body}");
         assert!(body.contains("wol_proxy_wake_success_total"), "{body}");
         assert!(body.contains("wol_proxy_node_phase"), "{body}");
+        assert!(body.contains("wol_proxy_coordinator_accepting{"), "{body}");
+        assert!(
+            body.contains("wol_proxy_coordinator_suspends_total{"),
+            "{body}"
+        );
         assert!(body.contains(r#"node="desktop""#), "{body}");
     }
 

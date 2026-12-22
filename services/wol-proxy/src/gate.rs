@@ -64,8 +64,8 @@ impl SessionClaim {
 ///   would not change the outcome.
 /// - [`Unavailable`](GateError::Unavailable) is transient (the gate could
 ///   not be reached or a call timed out): the client is told to try again.
-// Stage 3 only matches `Denied` (the banner path); the stage-4 interlock
-// gate constructs it. The test gate constructs it under `cfg(test)`.
+// Only the test gate constructs `Denied`: the interlock never refuses a
+// session (it would lock users out of a suspended node).
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateError {
@@ -155,7 +155,7 @@ const RELEASE_CONCURRENCY: usize = 8;
 /// lockstep; the spread desynchronises them. The entropy is the nanosecond
 /// part of the wall clock — no randomness dependency for a sleep duration,
 /// and the bounds hold whatever the clock returns.
-fn jittered_backoff(backoff: Duration) -> Duration {
+pub(crate) fn jittered_backoff(backoff: Duration) -> Duration {
     // `subsec_nanos` is 0..1e9; map it onto the ±20% window.
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -350,29 +350,29 @@ impl QueueState {
     }
 
     fn enter(&self) {
-        let pending = {
-            let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
-            *pending += 1;
-            *pending
-        };
-        self.metrics.set_release_queue_depth(pending);
         // Published under the same lock as the count: a reader sees a depth
         // consistent with the counter, and the last `leave` always publishes
         // the zero the shutdown waits for. `send_replace` (not `send`): the
         // value must update even when no receiver is subscribed yet (the
         // shutdown subscribes after the queue was filled), which `send`
         // refuses when the receiver count is zero.
-        self.drained.send_replace(pending);
+        let pending = {
+            let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
+            *pending += 1;
+            self.drained.send_replace(*pending);
+            *pending
+        };
+        self.metrics.set_release_queue_depth(pending);
     }
 
     fn leave(&self) {
         let pending = {
             let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
             *pending -= 1;
+            self.drained.send_replace(*pending);
             *pending
         };
         self.metrics.set_release_queue_depth(pending);
-        self.drained.send_replace(pending);
     }
 
     fn pending(&self) -> usize {

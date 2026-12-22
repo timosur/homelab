@@ -10,7 +10,10 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::cluster::PodRule;
+use crate::power_guard::SshPowerGuard;
 use crate::wake_page::WakePage;
+use crate::workspace::AdmissionSettings;
 
 pub const API_VERSION: &str = "wol-proxy.io/v1alpha1";
 pub const DEFAULT_ADMIN_LISTEN: &str = "0.0.0.0:9109";
@@ -36,6 +39,83 @@ pub struct Config {
     pub triggers: Vec<TriggerConfig>,
     #[serde(default)]
     pub shutdown: Option<ShutdownConfig>,
+    /// Lease-based leader election (stage 4): when absent every replica is
+    /// the leader (no coordinator gating).
+    #[serde(rename = "leaderElection", default)]
+    pub leader_election: Option<LeaderElectionConfig>,
+    /// The ConfigMap interlock (stage 4): when absent the session gate is
+    /// the stage-3 in-memory `AlwaysAllowGate`.
+    #[serde(default)]
+    pub interlock: Option<InterlockConfig>,
+    /// The Dark Factory admission webhook (stage 5): its pods start once all
+    /// of its nodes are awake.
+    #[serde(default)]
+    pub admission: Option<AdmissionSettings>,
+}
+
+/// Lease-based leader election: one replica holds the coordination Lease and
+/// runs the sleep coordinator. The identity is the `POD_NAME`
+/// environment variable, the namespace the `POD_NAMESPACE` one.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LeaderElectionConfig {
+    /// The coordination Lease name.
+    #[serde(default = "default_lease_name")]
+    pub lease_name: String,
+    /// How long a held Lease stays valid without a renew.
+    #[serde(default = "default_lease_duration_seconds")]
+    pub lease_duration_seconds: u64,
+    /// How often the leader renews its Lease.
+    #[serde(default = "default_renew_interval_seconds")]
+    pub renew_interval_seconds: u64,
+    /// How often a non-leader retries the acquisition.
+    #[serde(default = "default_retry_period_seconds")]
+    pub retry_period_seconds: u64,
+}
+
+fn default_lease_name() -> String {
+    crate::leader::DEFAULT_LEASE_NAME.to_string()
+}
+
+fn default_lease_duration_seconds() -> u64 {
+    crate::leader::DEFAULT_LEASE_DURATION.as_secs()
+}
+
+fn default_renew_interval_seconds() -> u64 {
+    crate::leader::DEFAULT_RENEW_INTERVAL.as_secs()
+}
+
+fn default_retry_period_seconds() -> u64 {
+    crate::leader::DEFAULT_RETRY_PERIOD.as_secs()
+}
+
+/// The ConfigMap interlock: every replica writes its activity entry
+/// (`activity.<POD_NAME>`) into the shared ConfigMap; the session gate counts
+/// through it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InterlockConfig {
+    /// The shared ConfigMap name.
+    #[serde(default = "default_interlock_configmap_name")]
+    pub configmap_name: String,
+    /// How often a replica refreshes the heartbeat of its entry.
+    #[serde(default = "default_heartbeat_interval_seconds")]
+    pub heartbeat_interval_seconds: u64,
+    /// How long an entry counts: readers ignore entries older than this.
+    #[serde(default = "default_entry_ttl_seconds")]
+    pub entry_ttl_seconds: u64,
+}
+
+fn default_interlock_configmap_name() -> String {
+    crate::interlock::DEFAULT_CONFIGMAP_NAME.to_string()
+}
+
+fn default_heartbeat_interval_seconds() -> u64 {
+    crate::interlock::DEFAULT_HEARTBEAT_INTERVAL.as_secs()
+}
+
+fn default_entry_ttl_seconds() -> u64 {
+    crate::interlock::DEFAULT_ENTRY_TTL.as_secs()
 }
 
 /// Process shutdown behaviour (stage 3: the graceful drain of TCP trigger
@@ -114,6 +194,35 @@ pub struct NodeConfig {
     pub wake_timeout_seconds: u64,
     #[serde(rename = "readyPollSeconds", default = "default_ready_poll")]
     pub ready_poll_seconds: u64,
+    /// Let the leader suspend the node when it is idle (absent: never).
+    #[serde(default)]
+    pub sleep: Option<SleepConfig>,
+}
+
+/// How the leader suspends an idle node: over SSH through the power guard that
+/// is installed on the host.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SleepConfig {
+    /// Minutes without sessions, requests or pod demand before the suspend.
+    pub idle_after_minutes: u64,
+    /// SSH destination of the power guard.
+    pub host: String,
+    pub user: String,
+    pub key_path: String,
+    /// known_hosts file; host keys are always verified strictly.
+    pub known_hosts: String,
+}
+
+impl SleepConfig {
+    pub fn power_guard(&self) -> Result<SshPowerGuard, String> {
+        SshPowerGuard::new(
+            self.host.clone(),
+            self.user.clone(),
+            self.key_path.clone(),
+            self.known_hosts.clone(),
+        )
+    }
 }
 
 fn default_wake_timeout() -> u64 {
@@ -138,8 +247,8 @@ pub struct ReadyConfig {
     pub kubernetes_node_ready: Option<bool>,
 }
 
-/// One trigger entry; every entry binds one listener. Exactly one of the
-/// trigger kinds is set.
+/// One trigger entry: a listener, or a rule for the pods that need a node.
+/// Exactly one of the trigger kinds is set.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TriggerConfig {
@@ -147,6 +256,8 @@ pub struct TriggerConfig {
     pub http: Option<HttpTriggerConfig>,
     #[serde(default)]
     pub tcp: Option<TcpTriggerConfig>,
+    #[serde(default)]
+    pub pods: Option<PodRule>,
 }
 
 /// A raw-TCP wake-on-connect listener (used for SSH, but protocol-agnostic;
@@ -259,7 +370,7 @@ pub struct HttpTriggerConfig {
     #[serde(rename = "cachedPathDefaults", default)]
     pub cached_path_defaults: BTreeMap<String, String>,
     /// Wake-page strings for `wakeMode: wakePage`.
-    #[serde(default)]
+    #[serde(rename = "wakePage", default)]
     pub wake_page: WakePage,
 }
 
@@ -275,11 +386,15 @@ pub enum WakeMode {
     WakePage,
 }
 
+/// The `hostname` that matches every host no other entry matches.
+pub const CATCH_ALL_HOST: &str = "*";
+
 /// One hostname routed to an upstream target.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostRouteConfig {
-    /// Hostname matched against the request `Host` header (port stripped).
+    /// Hostname matched against the request `Host` header (port stripped), or
+    /// [`CATCH_ALL_HOST`].
     pub hostname: String,
     /// Upstream target, `host:port`.
     pub target: String,
@@ -505,6 +620,16 @@ impl Config {
         Ok(config)
     }
 
+    /// The Kubernetes names of the admission nodes, in their order.
+    pub fn admission_kubernetes_nodes(&self, admission: &AdmissionSettings) -> Vec<String> {
+        admission
+            .nodes
+            .iter()
+            .filter_map(|name| self.nodes.iter().find(|node| node.name == *name))
+            .filter_map(|node| node.kubernetes_node.clone())
+            .collect()
+    }
+
     /// Full validation; returns every problem found, not just the first.
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors: Vec<String> = Vec::new();
@@ -559,6 +684,8 @@ impl Config {
 
         let mut seen_names: HashSet<String> = HashSet::new();
         let mut seen_macs: HashSet<String> = HashSet::new();
+        let mut seen_sleep_hosts: HashSet<String> = HashSet::new();
+        let mut seen_sleep_nodes: HashSet<&str> = HashSet::new();
         for node in &self.nodes {
             let label = format!("node {:?}", node.name);
             if node.name.is_empty() || node.name.chars().any(char::is_whitespace) {
@@ -672,6 +799,45 @@ impl Config {
                     ));
                 }
             }
+
+            if let Some(sleep) = &node.sleep {
+                if self.interlock.is_none() || self.leader_election.is_none() {
+                    errors.push(format!(
+                        "{label}: sleep requires the interlock and leaderElection sections"
+                    ));
+                }
+                if node.kubernetes_node.as_deref().unwrap_or("").is_empty() {
+                    errors.push(format!("{label}: sleep requires kubernetesNode"));
+                }
+                if let Some(name) = &node.kubernetes_node {
+                    if !seen_sleep_nodes.insert(name) {
+                        errors.push(format!(
+                            "{label}: another node with sleep has the kubernetesNode {name:?}"
+                        ));
+                    }
+                }
+                // The name becomes a part of a ConfigMap key.
+                if !node
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                {
+                    errors.push(format!(
+                        "{label}: the name of a node with sleep may only contain [A-Za-z0-9._-]"
+                    ));
+                }
+                if !(1..=1440).contains(&sleep.idle_after_minutes) {
+                    errors.push(format!(
+                        "{label}: sleep idleAfterMinutes must be between 1 and 1440"
+                    ));
+                }
+                if let Err(err) = sleep.power_guard() {
+                    errors.push(format!("{label}: sleep: {err}"));
+                }
+                if !seen_sleep_hosts.insert(sleep.host.to_ascii_lowercase()) {
+                    errors.push(format!("{label}: duplicate sleep host {:?}", sleep.host));
+                }
+            }
         }
 
         let mut seen_trigger_ports: HashSet<u16> = HashSet::new();
@@ -704,6 +870,10 @@ impl Config {
                     if host.hostname.is_empty() || host.hostname.contains([' ', '/']) {
                         errors.push(format!(
                             "{host_label}: hostname must be a non-empty bare hostname"
+                        ));
+                    } else if host.hostname.contains('*') && host.hostname != CATCH_ALL_HOST {
+                        errors.push(format!(
+                            "{host_label}: only the catch-all hostname \"*\" may contain '*'"
                         ));
                     } else if !seen_hostnames.insert(host.hostname.clone()) {
                         errors.push(format!("{label}: duplicate hostname {:?}", host.hostname));
@@ -790,19 +960,175 @@ impl Config {
                     ));
                 }
             }
-            match (trigger.http.is_some(), trigger.tcp.is_some()) {
-                (false, false) | (true, true) => {
+            if let Some(pods) = &trigger.pods {
+                let label = format!("trigger pods #{index}");
+                match self.nodes.iter().find(|node| node.name == pods.node) {
+                    None => errors.push(format!(
+                        "{label}: node {:?} is not one of the configured nodes",
+                        pods.node
+                    )),
+                    // Only the sleep coordinator looks at pods.
+                    Some(node) if node.sleep.is_none() => errors.push(format!(
+                        "{label}: node {:?} needs a sleep section",
+                        pods.node
+                    )),
+                    Some(_) => {}
+                }
+                if pods.namespace.is_empty() || pods.namespace.chars().any(char::is_whitespace) {
                     errors.push(format!(
-                        "trigger #{index}: exactly one of http or tcp is required"
+                        "{label}: namespace {:?} must be a non-empty name without spaces",
+                        pods.namespace
                     ));
                 }
-                _ => {}
+            }
+            let kinds = [
+                trigger.http.is_some(),
+                trigger.tcp.is_some(),
+                trigger.pods.is_some(),
+            ];
+            if kinds.iter().filter(|set| **set).count() != 1 {
+                errors.push(format!(
+                    "trigger #{index}: exactly one of http, tcp or pods is required"
+                ));
             }
         }
 
         if let Some(shutdown) = &self.shutdown {
             if shutdown.drain_timeout_seconds == 0 {
                 errors.push("shutdown: drainTimeoutSeconds must be positive".to_string());
+            }
+        }
+
+        if let Some(leader) = &self.leader_election {
+            if self.interlock.is_none() {
+                errors.push("leaderElection: requires the interlock section".to_string());
+            }
+            if leader.lease_name.is_empty() || leader.lease_name.chars().any(char::is_whitespace) {
+                errors.push(format!(
+                    "leaderElection: leaseName {:?} must be a non-empty name without spaces",
+                    leader.lease_name
+                ));
+            }
+            if leader.lease_duration_seconds == 0 {
+                errors.push("leaderElection: leaseDurationSeconds must be positive".to_string());
+            }
+            if leader.renew_interval_seconds == 0 {
+                errors.push("leaderElection: renewIntervalSeconds must be positive".to_string());
+            }
+            if leader.retry_period_seconds == 0 {
+                errors.push("leaderElection: retryPeriodSeconds must be positive".to_string());
+            }
+            // The renew must leave room for a retry before the deadline: the
+            // lease cannot expire between two successful renews.
+            if leader.renew_interval_seconds >= leader.lease_duration_seconds {
+                errors.push(format!(
+                    "leaderElection: renewIntervalSeconds ({}) must be smaller than leaseDurationSeconds ({})",
+                    leader.renew_interval_seconds, leader.lease_duration_seconds
+                ));
+            }
+            if leader.retry_period_seconds > leader.renew_interval_seconds {
+                errors.push(format!(
+                    "leaderElection: retryPeriodSeconds ({}) must not exceed renewIntervalSeconds ({})",
+                    leader.retry_period_seconds, leader.renew_interval_seconds
+                ));
+            }
+        }
+
+        if let Some(interlock) = &self.interlock {
+            if interlock.configmap_name.is_empty()
+                || interlock.configmap_name.chars().any(char::is_whitespace)
+            {
+                errors.push(format!(
+                    "interlock: configmapName {:?} must be a non-empty name without spaces",
+                    interlock.configmap_name
+                ));
+            }
+            if interlock.heartbeat_interval_seconds == 0 {
+                errors.push("interlock: heartbeatIntervalSeconds must be positive".to_string());
+            }
+            if interlock.entry_ttl_seconds == 0 {
+                errors.push("interlock: entryTtlSeconds must be positive".to_string());
+            }
+            // One failed beat takes up to two intervals (the wait plus the
+            // bounded call): it must not expire the entry of a busy replica.
+            if interlock.heartbeat_interval_seconds.saturating_mul(2) >= interlock.entry_ttl_seconds
+            {
+                errors.push(format!(
+                    "interlock: twice heartbeatIntervalSeconds ({}) must be smaller than entryTtlSeconds ({})",
+                    interlock.heartbeat_interval_seconds, interlock.entry_ttl_seconds
+                ));
+            }
+        }
+
+        if let Some(admission) = &self.admission {
+            match parse_target_addr(&admission.listen, "admission listen") {
+                Ok(addr) => listen_ports.push((addr.port, "admission listen".to_string())),
+                Err(err) => errors.push(err),
+            }
+            if self.admin.is_none() {
+                let addr = parse_listen_addr(DEFAULT_ADMIN_LISTEN, "admin listen");
+                listen_ports.extend(addr.map(|addr| (addr.port, "admin listen".to_string())));
+            }
+            for (field, value) in [
+                ("namespace", &admission.namespace),
+                ("instance", &admission.instance),
+                ("storageClass", &admission.storage_class),
+                ("certPath", &admission.cert_path),
+                ("keyPath", &admission.key_path),
+            ] {
+                if value.is_empty() || value.chars().any(char::is_whitespace) {
+                    errors.push(format!(
+                        "admission: {field} {value:?} must be a non-empty string without spaces"
+                    ));
+                }
+            }
+            if admission.nodes.is_empty() {
+                errors.push("admission: at least one node is required".to_string());
+            }
+            let mut seen_kubernetes_nodes = HashSet::new();
+            for name in self.admission_kubernetes_nodes(admission) {
+                if !seen_kubernetes_nodes.insert(name.clone()) {
+                    errors.push(format!("admission: duplicate kubernetesNode {name:?}"));
+                }
+            }
+            let mut seen_nodes: HashSet<&str> = HashSet::new();
+            for name in &admission.nodes {
+                if !seen_nodes.insert(name) {
+                    errors.push(format!("admission: duplicate node {name:?}"));
+                    continue;
+                }
+                let Some(node) = self.nodes.iter().find(|node| node.name == *name) else {
+                    errors.push(format!(
+                        "admission: node {name:?} is not one of the configured nodes"
+                    ));
+                    continue;
+                };
+                if node.sleep.is_none() {
+                    errors.push(format!("admission: node {name:?} needs a sleep section"));
+                }
+                if node.kubernetes_node.as_deref().unwrap_or("").is_empty() {
+                    errors.push(format!("admission: node {name:?} needs kubernetesNode"));
+                }
+                // Gated pods must wake the node, and a finished pod still
+                // holds its workspace there.
+                let covered = |rule: &PodRule| {
+                    rule.node == *name
+                        && rule.namespace == admission.namespace
+                        && rule.include_finished
+                        && rule.label_selector.is_none()
+                };
+                if !self
+                    .triggers
+                    .iter()
+                    .filter_map(|trigger| trigger.pods.as_ref())
+                    .any(covered)
+                {
+                    errors.push(format!(
+                        "admission: node {name:?} needs a pods trigger for namespace {:?} with \
+                         includeFinished: true and without a labelSelector",
+                        admission.namespace
+                    ));
+                }
             }
         }
 
@@ -1346,9 +1672,14 @@ triggers:
         - /api/health
       cachedPathDefaults:
         /api/health: '{{"status": "starting"}}'
+      wakePage:
+        readyTitle: Up
 "#
         );
-        assert!(parse(&text).is_ok());
+        let config = parse(&text).expect("valid");
+        let http = config.triggers[0].http.as_ref().expect("http trigger");
+        assert_eq!(http.wake_mode, WakeMode::WakePage);
+        assert_eq!(http.wake_page.ready_title, "Up");
     }
 
     #[test]
@@ -1515,6 +1846,40 @@ triggers:
             errors.iter().any(|e| e.contains("at least one host")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn catch_all_host_is_allowed_once_and_only_alone() {
+        let with_hosts = |hostnames: &[&str]| {
+            let hosts: String = hostnames
+                .iter()
+                .map(|name| {
+                    format!(
+                        "        - hostname: \"{name}\"\n          target: \"192.0.2.30:8000\"\n"
+                    )
+                })
+                .collect();
+            parse(&format!(
+                r#"
+apiVersion: {API_VERSION}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+triggers:
+  - http:
+      listen: "0.0.0.0:8080"
+      node: desktop
+      hosts:
+{hosts}"#
+            ))
+        };
+        assert!(with_hosts(&["*", "app.example"]).is_ok());
+        let errors = with_hosts(&["*", "*"]).unwrap_err();
+        assert!(errors[0].contains("duplicate hostname"), "{errors:?}");
+        let errors = with_hosts(&["*.example"]).unwrap_err();
+        assert!(errors[0].contains("catch-all"), "{errors:?}");
     }
 
     #[test]
@@ -1752,7 +2117,7 @@ triggers:
         assert!(
             errors
                 .iter()
-                .any(|e| e.contains("exactly one of http or tcp")),
+                .any(|e| e.contains("exactly one of http, tcp or pods")),
             "{errors:?}"
         );
 
@@ -1765,7 +2130,7 @@ triggers:
         assert!(
             errors
                 .iter()
-                .any(|e| e.contains("exactly one of http or tcp")),
+                .any(|e| e.contains("exactly one of http, tcp or pods")),
             "{errors:?}"
         );
     }
@@ -1796,5 +2161,331 @@ triggers:
             errors.iter().any(|e| e.contains("drainTimeoutSeconds")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn leader_election_config_parses_with_defaults() {
+        let text = format!(
+            "{}\ninterlock: {{}}\nleaderElection:\n  leaseName: custom-lease\n",
+            tcp_trigger_yaml().trim_end()
+        );
+        let config = parse(&text).expect("valid");
+        let leader = config.leader_election.expect("leaderElection section");
+        assert_eq!(leader.lease_name, "custom-lease");
+        assert_eq!(leader.lease_duration_seconds, 15);
+        assert_eq!(leader.renew_interval_seconds, 5);
+        assert_eq!(leader.retry_period_seconds, 2);
+        // Absent section: the behavior stays as before (no election).
+        let config = parse(&tcp_trigger_yaml()).expect("valid");
+        assert!(config.leader_election.is_none());
+    }
+
+    #[test]
+    fn leader_election_timings_must_be_positive_and_ordered() {
+        let base = tcp_trigger_yaml().trim_end().to_string();
+        let cases = [
+            ("leaseDurationSeconds: 0", "leaseDurationSeconds"),
+            ("renewIntervalSeconds: 0", "renewIntervalSeconds"),
+            ("retryPeriodSeconds: 0", "retryPeriodSeconds"),
+            (
+                "leaseDurationSeconds: 3\n  renewIntervalSeconds: 5",
+                "must be smaller than leaseDurationSeconds",
+            ),
+            (
+                "renewIntervalSeconds: 5\n  retryPeriodSeconds: 6",
+                "must not exceed renewIntervalSeconds",
+            ),
+            ("leaseName: \"\"", "leaseName"),
+        ];
+        for (fields, expected) in cases {
+            let text = format!("{base}\ninterlock: {{}}\nleaderElection:\n  {fields}\n");
+            let errors = parse(&text).unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.contains(expected)),
+                "{fields}: {errors:?}"
+            );
+        }
+        // A valid tightening parses.
+        let text = format!(
+            "{base}\ninterlock: {{}}\nleaderElection:\n  leaseDurationSeconds: 30\n  renewIntervalSeconds: 10\n  retryPeriodSeconds: 3\n"
+        );
+        assert!(parse(&text).is_ok());
+    }
+
+    #[test]
+    fn interlock_config_parses_with_defaults() {
+        let text = format!(
+            "{}\ninterlock:\n  configmapName: custom-interlock\n",
+            tcp_trigger_yaml().trim_end()
+        );
+        let config = parse(&text).expect("valid");
+        let interlock = config.interlock.expect("interlock section");
+        assert_eq!(interlock.configmap_name, "custom-interlock");
+        assert_eq!(interlock.heartbeat_interval_seconds, 10);
+        assert_eq!(interlock.entry_ttl_seconds, 45);
+        // Absent section: the behavior stays as before (in-memory gate).
+        let config = parse(&tcp_trigger_yaml()).expect("valid");
+        assert!(config.interlock.is_none());
+    }
+
+    #[test]
+    fn interlock_timings_must_be_positive_and_ordered() {
+        let base = tcp_trigger_yaml().trim_end().to_string();
+        let cases = [
+            ("heartbeatIntervalSeconds: 0", "heartbeatIntervalSeconds"),
+            ("entryTtlSeconds: 0", "entryTtlSeconds"),
+            (
+                "heartbeatIntervalSeconds: 60\n  entryTtlSeconds: 45",
+                "must be smaller than entryTtlSeconds",
+            ),
+            ("configmapName: \"\"", "configmapName"),
+        ];
+        for (fields, expected) in cases {
+            let text = format!("{base}\ninterlock:\n  {fields}\n");
+            let errors = parse(&text).unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.contains(expected)),
+                "{fields}: {errors:?}"
+            );
+        }
+        // A valid tightening parses.
+        let text =
+            format!("{base}\ninterlock:\n  heartbeatIntervalSeconds: 5\n  entryTtlSeconds: 20\n");
+        assert!(parse(&text).is_ok());
+    }
+
+    fn sleep_yaml() -> String {
+        format!(
+            r#"
+apiVersion: {API_VERSION}
+interlock: {{}}
+leaderElection: {{}}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    kubernetesNode: k8s-desktop
+    wake:
+      - method: wol-udp
+    sleep:
+      idleAfterMinutes: 30
+      host: "192.0.2.20"
+      user: guard
+      keyPath: /keys/guard
+      knownHosts: /keys/known_hosts
+  - name: media
+    mac: "02:00:00:00:00:02"
+    wake:
+      - method: wol-udp
+triggers:
+  - pods:
+      node: desktop
+      namespace: builds
+"#
+        )
+    }
+
+    #[test]
+    fn sleep_and_pods_config_parses() {
+        let config = parse(&sleep_yaml()).expect("valid");
+        let sleep = config.nodes[0].sleep.as_ref().unwrap();
+        assert_eq!(sleep.idle_after_minutes, 30);
+        assert!(config.nodes[1].sleep.is_none());
+        assert_eq!(config.triggers[0].pods.as_ref().unwrap().node, "desktop");
+    }
+
+    #[test]
+    fn invalid_sleep_and_pods_config_is_rejected() {
+        let second_host = r#"    sleep:
+      idleAfterMinutes: 1440
+      host: "192.0.2.20"
+      user: guard
+      keyPath: /keys/guard
+      knownHosts: /keys/known_hosts
+    kubernetesNode: k8s-media
+triggers:
+"#;
+        let second_node = second_host
+            .replace("192.0.2.20", "192.0.2.21")
+            .replace("k8s-media", "k8s-desktop");
+        for (from, to, expected) in [
+            (
+                "triggers:\n",
+                second_node.as_str(),
+                "another node with sleep has the kubernetesNode",
+            ),
+            ("interlock: {}\n", "", "sleep requires the interlock"),
+            ("leaderElection: {}\n", "", "sleep requires the interlock"),
+            (
+                "    kubernetesNode: k8s-desktop\n",
+                "",
+                "sleep requires kubernetesNode",
+            ),
+            ("name: desktop", "name: desk/top", "may only contain"),
+            ("Minutes: 30", "Minutes: 0", "between 1 and 1440"),
+            ("Minutes: 30", "Minutes: 1441", "between 1 and 1440"),
+            ("host: \"192.0.2.20\"", "host: \"-oX\"", "guard host"),
+            ("user: guard", "user: \"a b\"", "guard user"),
+            ("keyPath: /keys/guard", "keyPath: \"\"", "guard keyPath"),
+            (
+                "knownHosts: /keys/known_hosts",
+                "knownHosts: \"-x\"",
+                "guard knownHosts",
+            ),
+            ("triggers:\n", second_host, "duplicate sleep host"),
+            ("node: desktop", "node: other", "not one of the configured"),
+            ("node: desktop", "node: media", "needs a sleep section"),
+            ("namespace: builds", "namespace: \"\"", "namespace"),
+            ("user: guard", "user: guard\n      bogus: 1", "bogus"),
+        ] {
+            let text = sleep_yaml();
+            assert!(text.contains(from), "{from}");
+            let errors = parse(&text.replace(from, to)).unwrap_err();
+            assert!(
+                errors.iter().any(|error| error.contains(expected)),
+                "{expected}: {errors:?}"
+            );
+        }
+    }
+
+    fn admission_yaml() -> String {
+        format!(
+            r#"{}
+  - pods:
+      node: gpu
+      namespace: sandboxes
+      includeFinished: true
+  - pods:
+      node: desktop
+      namespace: sandboxes
+      includeFinished: true
+admission:
+  listen: "0.0.0.0:8443"
+  namespace: sandboxes
+  instance: factory
+  storageClass: shared
+  deleteActor: system:serviceaccount:factory:control-plane
+  nodes: [gpu, desktop]
+  certPath: /tls/tls.crt
+  keyPath: /tls/tls.key
+"#,
+            sleep_yaml()
+                .replace("name: media", "name: gpu\n    kubernetesNode: k8s-gpu")
+                .replace(
+                    "triggers:",
+                    r#"    sleep:
+      idleAfterMinutes: 30
+      host: "192.0.2.21"
+      user: guard
+      keyPath: /keys/guard
+      knownHosts: /keys/known_hosts
+triggers:"#
+                )
+                .trim_end()
+        )
+    }
+
+    #[test]
+    fn admission_config_parses_and_maps_the_node_names() {
+        let config = parse(&admission_yaml()).expect("valid");
+        let admission = config.admission.as_ref().unwrap();
+        assert_eq!(admission.storage_class, "shared");
+        assert_eq!(admission.nodes, ["gpu", "desktop"]);
+        assert_eq!(
+            config.admission_kubernetes_nodes(admission),
+            ["k8s-gpu", "k8s-desktop"]
+        );
+    }
+
+    #[test]
+    fn invalid_admission_config_is_rejected() {
+        let nodes = "nodes: [gpu, desktop]";
+        let gpu_rule = "node: gpu\n      namespace: sandboxes\n      includeFinished: true";
+        let admin = "admin:\n  listen: \"0.0.0.0:8443\"\ninterlock: {}\n";
+        let http = "triggers:\n  - tcp:\n      listen: \"0.0.0.0:8443\"\n      \
+                    target: \"192.0.2.20:22\"\n      node: desktop\n";
+        for (from, to, expected) in [
+            (nodes, "nodes: []", "at least one node is required"),
+            (nodes, "nodes: [gpu, gpu]", "duplicate node"),
+            (nodes, "nodes: [gpu, other]", "not one of the configured"),
+            (
+                "kubernetesNode: k8s-gpu",
+                "",
+                "\"gpu\" needs kubernetesNode",
+            ),
+            ("k8s-gpu", "k8s-desktop", "duplicate kubernetesNode"),
+            (
+                gpu_rule,
+                "node: gpu\n      namespace: sandboxes",
+                "needs a pods trigger",
+            ),
+            (
+                gpu_rule,
+                "node: gpu\n      namespace: other\n      includeFinished: true",
+                "needs a pods trigger",
+            ),
+            (
+                gpu_rule,
+                "node: gpu\n      namespace: sandboxes\n      includeFinished: true\n      \
+                 labelSelector: a=b",
+                "needs a pods trigger",
+            ),
+            ("0.0.0.0:8443", ":8443", "admission listen"),
+            ("0.0.0.0:8443", "0.0.0.0:9109", "duplicate listen port 9109"),
+            ("interlock: {}\n", admin, "duplicate listen port 8443"),
+            ("triggers:\n", http, "duplicate listen port 8443"),
+            ("certPath: /tls/tls.crt", "certPath: \"\"", "certPath"),
+            (
+                "keyPath: /tls/tls.key",
+                "keyPath: \"\"",
+                "admission: keyPath",
+            ),
+            ("instance: factory", "instance: \"\"", "instance"),
+            ("storageClass: shared", "storageClass: \"\"", "storageClass"),
+            (
+                "instance: factory",
+                "instance: factory\n  bogus: 1",
+                "bogus",
+            ),
+        ] {
+            let text = admission_yaml();
+            assert!(text.contains(from), "{from}");
+            let errors = parse(&text.replace(from, to)).unwrap_err();
+            assert!(
+                errors.iter().any(|error| error.contains(expected)),
+                "{expected}: {errors:?}"
+            );
+        }
+        // A node that never sleeps cannot be fenced.
+        let mut config = parse(&admission_yaml()).unwrap();
+        config.nodes[1].sleep = None;
+        let errors = config.validate().unwrap_err();
+        assert!(
+            errors.contains(&"admission: node \"gpu\" needs a sleep section".to_string()),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn leader_election_requires_the_interlock() {
+        let text = format!("{}\nleaderElection: {{}}\n", tcp_trigger_yaml().trim_end());
+        let errors = parse(&text).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("requires the interlock")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_fields_in_the_new_sections_are_rejected() {
+        let text = format!(
+            "{}\ninterlock: {{}}\nleaderElection:\n  bogus: true\n",
+            tcp_trigger_yaml().trim_end()
+        );
+        assert!(parse(&text).is_err());
+        let text = format!(
+            "{}\ninterlock:\n  bogus: true\n",
+            tcp_trigger_yaml().trim_end()
+        );
+        assert!(parse(&text).is_err());
     }
 }
