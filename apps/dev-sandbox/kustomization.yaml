@@ -6,6 +6,6 @@ resources:
   - authorized-keys.yaml
   - allow-ingress-from-wol-proxy.yaml
   - egress.yaml
-  - rbac-desktop.yaml
-  - sandbox-desktop.yaml
+  - rbac.yaml
+  - runtime-class.yaml
   - sandbox-gpu.yaml

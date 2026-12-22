@@ -222,6 +222,8 @@ suspend can require manual recovery; do not assume an SSH disconnect means suspe
   and tolerates both workers' taints; without it, sandboxes remain unscheduled. Restrict changes
   to this label and the admission policy to trusted administrators; test placement on each worker
   with fake workloads before any real agent.
+  Since 2026-12-22 only `homelab-amd-desktop` carries the label; `homelab-gpu` hosts the dev sandbox
+  (`apps/dev-sandbox`) and stays in the wol-proxy pool only for power management.
 - Check Authentik login and the home-only route. Configure credential references to
   `dark-factory-github` and `dark-factory-claude` in the UI, and configure the GitHub project for
   `https://github.com/timosur/homelab`.

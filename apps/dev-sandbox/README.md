@@ -1,11 +1,18 @@
 # dev-sandbox
 
-Persistent plain-SSH development sandboxes, one per worker node
-(`homelab-amd-desktop`, `homelab-gpu`), running as [AgentSandbox](https://sigs.k8s.io/agent-sandbox)
-CRs with the Kata runtime class. Each sandbox exposes sshd on the node's
-`hostPort` 2222; wol-proxy fronts the nodes with a wake-on-connect TCP
-listener (entry ports 2201 = gpu, 2202 = desktop) exposed only through the
-home LAN gateway.
+One persistent plain-SSH development sandbox, `dev-gpu` on `homelab-gpu`,
+running as an [AgentSandbox](https://sigs.k8s.io/agent-sandbox) CR with the
+`kata-dev-sandbox` runtime class. It exposes sshd on the node's `hostPort` 2222;
+wol-proxy fronts the node with a wake-on-connect TCP listener (entry port 2201)
+exposed only through the home LAN gateway.
+
+The former `dev-desktop` sandbox on `homelab-amd-desktop` was removed on
+2026-12-22: that node's data disk (`sda`) fails SMART, and its SSD half (`/srv`,
+54 GB) was too small. `homelab-amd-desktop` now runs only Dark Factory
+sandboxes; `homelab-gpu` runs only the dev sandbox (it has no
+`dark-factory.home.timosur.com/sandbox-worker` label). wol-proxy keeps both
+nodes in its sandbox pool so it can own the GPU node's power; see
+`apps/wol-proxy/configmap.yaml`.
 
 Design and rollout status:
 `openspec/changes/replace-coder-with-ssh-dev-sandboxes/`. The GPU sandbox and
@@ -19,33 +26,32 @@ the whole SSH path are **UNVERIFIED** while both worker nodes are unreachable
   (never private keys or credentials), mounted at
   `/etc/ssh/authorized_keys/authorized_keys` inside the sandbox (public-key
   auth only; passwords and root login are disabled in the image).
-- `sandbox-desktop.yaml` / `sandbox-gpu.yaml` — one `Sandbox` CR per node,
+- `sandbox-gpu.yaml` — the `Sandbox` CR,
   pinned with `nodeSelector`, tolerating the worker taints (including the
   `not-ready`/`unreachable` NoExecute taints without a timeout, so the pod
   survives suspend-to-RAM), home on a hostPath directory of the node's
-  filesystem (`/home/dev-sandbox/<node>`), sshd host keys on a separate
-  hostPath (`/var/lib/dev-sandbox/ssh-host-keys`). Each container requests
-  250m CPU / 1Gi and is limited to 4 CPU / 8Gi (node sizes are not recorded in
-  the repo; tune after the spike).
+  filesystem (`/home/dev-sandbox/gpu`), sshd host keys on a separate
+  hostPath (`/var/lib/dev-sandbox/ssh-host-keys`).
+- `runtime-class.yaml` — `kata-dev-sandbox`: Kata without the Dark Factory
+  sandbox-worker nodeSelector.
+- `rbac.yaml` — cluster-admin ServiceAccount for kubectl in the sandbox.
 
-## Nested containers (desktop only)
+## Nested containers
 
-`dev-desktop` runs privileged with `DEV_SANDBOX_CONTAINERS=1`, so Podman,
+`dev-gpu` runs privileged with `DEV_SANDBOX_CONTAINERS=1`, so Podman,
 testcontainers, and kind work inside it (see `images/dev-sandbox/README.md`).
 Privilege stays inside the Kata VM only because the node's containerd runs kata
 with `privileged_without_host_devices = true`
 (`ansible/roles/dark-factory-kata`); never set `privileged` on a node without it.
-Container storage is `/srv/dev-sandbox/desktop-containers/storage.img` on the
+Container storage is `/home/dev-sandbox/gpu-containers/storage.img` on the
 node. `kubectl exec` into the sandbox does not work; use SSH.
 
 ## Storage
 
-- **desktop**: `/home` is the node's dedicated data disk, so the sandbox home
-  survives reinstalling the root disk.
-- **gpu**: `homelab-gpu` has no managed data disk, so the home directory
-  (`/home/dev-sandbox/gpu`) lives on the node's **root disk**. Accepted risk
-  for a single-user sandbox: a root-disk reinstall or failure loses that home.
-  Keep anything important in git. Revisit if the node gains a data disk.
+`homelab-gpu` mounts a separate SanDisk 500 GB SSD (`sdb`) at `/home`, set up by
+the OS installer (not ansible-managed), so the sandbox home
+(`/home/dev-sandbox/gpu`), linuxbrew and container storage survive reinstalling
+the root disk. Keep anything important in git anyway.
 
 ## SSH keys and rotation
 
@@ -72,12 +78,10 @@ start, read the key through the entry port and verify it against the node
 on the worker) before trusting it:
 
 ```console
-ssh-keyscan -p 2202 -t ed25519 <home-gateway-ip> >> ~/.ssh/known_hosts   # desktop
-ssh-keyscan -p 2201 -t ed25519 <home-gateway-ip> >> ~/.ssh/known_hosts   # gpu
+ssh-keyscan -p 2201 -t ed25519 <home-gateway-ip> >> ~/.ssh/known_hosts
 ```
 
-`known_hosts` entries are keyed `[<ip>]:<port>`, so the two targets on the same
-gateway IP keep separate entries. A host-key mismatch warning means the key
+A host-key mismatch warning means the key
 directory was recreated or something is impersonating the node: investigate
 before removing the old entry.
 
@@ -94,17 +98,17 @@ the Envoy gateway namespace, and Cilium allow rules add up. Only wol-proxy
 sessions are counted by the power interlock, so an SSH connection that bypasses
 wol-proxy (for example a direct LAN connection to `<node-ip>:2222`, if the node
 and CNI let it through, or a connection originating on the node itself) is not
-tracked and the node may suspend under it. Use the entry ports 2201/2202. A
+tracked and the node may suspend under it. Use the entry port 2201. A
 direct LAN connection to `<node-ip>:2222` arrives as `world` and is denied
 (verified on rollout).
 
 ## Egress
 
-`egress.yaml` limits both sandboxes (and the Podman/kind containers inside them,
+`egress.yaml` limits the sandbox (and the Podman/kind containers inside them,
 which are NATed to the pod IP) to:
 
 - cluster DNS,
-- the Kubernetes API on 6443 (kubectl from `dev-desktop`),
+- the Kubernetes API on 6443 (kubectl from `dev-gpu`),
 - the intranet gateway on 10443 (`vault`, `atuin`, `atuin-ai.home.timosur.com`),
 - agentgateway on 443 (`inference.ai`, `mcp.ai.home.timosur.com`),
 - the internet on any port, excluding 10/8, 100.64/10 (Tailscale), 169.254/16,
@@ -121,12 +125,11 @@ Ansible from inside the sandbox cannot reach the nodes.
 | Port | Where | Purpose |
 | --- | --- | --- |
 | 2201 | home gateway listener `ssh-dev-gpu` → wol-proxy Service `dev-sandbox-ssh` | wake-on-connect SSH entry for **homelab-gpu**; wol-proxy proxies to `192.168.2.47:2222` |
-| 2202 | home gateway listener `ssh-dev-desktop` → wol-proxy Service `dev-sandbox-ssh` | wake-on-connect SSH entry for **homelab-amd-desktop**; wol-proxy proxies to `192.168.2.241:2222` |
 | 2222 | sandbox pod `hostPort` on the worker node | kubelet forwards to the sandbox's sshd (container port 22); dialed by wol-proxy; direct LAN access is denied (see bypass paths above) |
 
-Ports 2201/2202 are LAN-only: they are exposed through the home gateway
+Port 2201 is LAN-only: it is exposed through the home gateway
 (`networking/gateways/home/gateway.yaml`, `networking/tcproutes/home/`) and
-appear in no Pangolin/Newt or other internet-facing route config. Connecting
+appears in no Pangolin/Newt or other internet-facing route config. Connecting
 wakes a suspended node and keeps it awake while a session is active. Each
 target is tracked on its own: a session on the GPU target does not keep the
 desktop awake, and vice versa. A node re-suspends 30 minutes after its last
@@ -144,7 +147,6 @@ forwarded, and the connection is closed if the node is suspending.
 From a LAN machine, once the worker node is awake and the sandbox is Running:
 
 ```console
-ssh -p 2202 dev@<home-gateway-ip>   # desktop target
 ssh -p 2201 dev@<home-gateway-ip>   # gpu target
 ```
 
@@ -155,7 +157,6 @@ With herdr, register each target as a saved machine and start remote sessions
 against it:
 
 ```console
-herdr --remote desktop    # homelab-amd-desktop sandbox (port 2202)
 herdr --remote gpu        # homelab-gpu sandbox (port 2201)
 ```
 

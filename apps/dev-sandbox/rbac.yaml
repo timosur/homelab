@@ -1,23 +1,23 @@
-# kubectl access from the dev-desktop sandbox to this cluster, equivalent to the
+# kubectl access from the dev-gpu sandbox to this cluster, equivalent to the
 # admin kubeconfig on the workstation. The pod's projected ServiceAccount token
 # (auto-rotated, never stored in Git or the home directory) is read by the
 # kubeconfig the personal dotfiles write in the sandbox (dev-sandbox profile).
-# Revoke by deleting the binding. Not granted to dev-gpu.
+# Revoke by deleting the binding.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: dev-desktop
+  name: dev-gpu
   namespace: dev-sandbox
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: dev-sandbox-desktop-cluster-admin
+  name: dev-sandbox-cluster-admin
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: cluster-admin
 subjects:
   - kind: ServiceAccount
-    name: dev-desktop
+    name: dev-gpu
     namespace: dev-sandbox
