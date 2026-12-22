@@ -252,7 +252,6 @@ pub struct NodeState {
 }
 
 /// What the leader owns after a [`Interlock::claim`].
-#[allow(dead_code)] // read by the coordinator (a later stage)
 #[derive(Debug, Clone)]
 pub struct Claimed {
     /// The ConfigMap UID, which the host guards pin.
@@ -260,6 +259,7 @@ pub struct Claimed {
     pub owner: String,
     pub nodes: BTreeMap<String, NodeState>,
     /// The whole ConfigMap data as of the claim.
+    #[allow(dead_code)] // the workspace gate (the next stage) reads its records
     pub data: BTreeMap<String, String>,
 }
 

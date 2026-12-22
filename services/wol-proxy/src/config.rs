@@ -10,6 +10,8 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::cluster::PodRule;
+use crate::power_guard::SshPowerGuard;
 use crate::wake_page::WakePage;
 
 pub const API_VERSION: &str = "wol-proxy.io/v1alpha1";
@@ -47,7 +49,7 @@ pub struct Config {
 }
 
 /// Lease-based leader election: one replica holds the coordination Lease and
-/// runs the (later-stage) power coordinator. The identity is the `POD_NAME`
+/// runs the sleep coordinator. The identity is the `POD_NAME`
 /// environment variable, the namespace the `POD_NAMESPACE` one.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -187,6 +189,35 @@ pub struct NodeConfig {
     pub wake_timeout_seconds: u64,
     #[serde(rename = "readyPollSeconds", default = "default_ready_poll")]
     pub ready_poll_seconds: u64,
+    /// Let the leader suspend the node when it is idle (absent: never).
+    #[serde(default)]
+    pub sleep: Option<SleepConfig>,
+}
+
+/// How the leader suspends an idle node: over SSH through the power guard that
+/// is installed on the host.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SleepConfig {
+    /// Minutes without sessions, requests or pod demand before the suspend.
+    pub idle_after_minutes: u64,
+    /// SSH destination of the power guard.
+    pub host: String,
+    pub user: String,
+    pub key_path: String,
+    /// known_hosts file; host keys are always verified strictly.
+    pub known_hosts: String,
+}
+
+impl SleepConfig {
+    pub fn power_guard(&self) -> Result<SshPowerGuard, String> {
+        SshPowerGuard::new(
+            self.host.clone(),
+            self.user.clone(),
+            self.key_path.clone(),
+            self.known_hosts.clone(),
+        )
+    }
 }
 
 fn default_wake_timeout() -> u64 {
@@ -211,8 +242,8 @@ pub struct ReadyConfig {
     pub kubernetes_node_ready: Option<bool>,
 }
 
-/// One trigger entry; every entry binds one listener. Exactly one of the
-/// trigger kinds is set.
+/// One trigger entry: a listener, or a rule for the pods that need a node.
+/// Exactly one of the trigger kinds is set.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TriggerConfig {
@@ -220,6 +251,8 @@ pub struct TriggerConfig {
     pub http: Option<HttpTriggerConfig>,
     #[serde(default)]
     pub tcp: Option<TcpTriggerConfig>,
+    #[serde(default)]
+    pub pods: Option<PodRule>,
 }
 
 /// A raw-TCP wake-on-connect listener (used for SSH, but protocol-agnostic;
@@ -632,6 +665,7 @@ impl Config {
 
         let mut seen_names: HashSet<String> = HashSet::new();
         let mut seen_macs: HashSet<String> = HashSet::new();
+        let mut seen_sleep_hosts: HashSet<String> = HashSet::new();
         for node in &self.nodes {
             let label = format!("node {:?}", node.name);
             if node.name.is_empty() || node.name.chars().any(char::is_whitespace) {
@@ -743,6 +777,38 @@ impl Config {
                     errors.push(format!(
                         "{label}: ready.kubernetesNodeReady requires kubernetesNode"
                     ));
+                }
+            }
+
+            if let Some(sleep) = &node.sleep {
+                if self.interlock.is_none() || self.leader_election.is_none() {
+                    errors.push(format!(
+                        "{label}: sleep requires the interlock and leaderElection sections"
+                    ));
+                }
+                if node.kubernetes_node.as_deref().unwrap_or("").is_empty() {
+                    errors.push(format!("{label}: sleep requires kubernetesNode"));
+                }
+                // The name becomes a part of a ConfigMap key.
+                if !node
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                {
+                    errors.push(format!(
+                        "{label}: the name of a node with sleep may only contain [A-Za-z0-9._-]"
+                    ));
+                }
+                if !(1..=1440).contains(&sleep.idle_after_minutes) {
+                    errors.push(format!(
+                        "{label}: sleep idleAfterMinutes must be between 1 and 1440"
+                    ));
+                }
+                if let Err(err) = sleep.power_guard() {
+                    errors.push(format!("{label}: sleep: {err}"));
+                }
+                if !seen_sleep_hosts.insert(sleep.host.to_ascii_lowercase()) {
+                    errors.push(format!("{label}: duplicate sleep host {:?}", sleep.host));
                 }
             }
         }
@@ -863,13 +929,36 @@ impl Config {
                     ));
                 }
             }
-            match (trigger.http.is_some(), trigger.tcp.is_some()) {
-                (false, false) | (true, true) => {
+            if let Some(pods) = &trigger.pods {
+                let label = format!("trigger pods #{index}");
+                match self.nodes.iter().find(|node| node.name == pods.node) {
+                    None => errors.push(format!(
+                        "{label}: node {:?} is not one of the configured nodes",
+                        pods.node
+                    )),
+                    // Only the sleep coordinator looks at pods.
+                    Some(node) if node.sleep.is_none() => errors.push(format!(
+                        "{label}: node {:?} needs a sleep section",
+                        pods.node
+                    )),
+                    Some(_) => {}
+                }
+                if pods.namespace.is_empty() || pods.namespace.chars().any(char::is_whitespace) {
                     errors.push(format!(
-                        "trigger #{index}: exactly one of http or tcp is required"
+                        "{label}: namespace {:?} must be a non-empty name without spaces",
+                        pods.namespace
                     ));
                 }
-                _ => {}
+            }
+            let kinds = [
+                trigger.http.is_some(),
+                trigger.tcp.is_some(),
+                trigger.pods.is_some(),
+            ];
+            if kinds.iter().filter(|set| **set).count() != 1 {
+                errors.push(format!(
+                    "trigger #{index}: exactly one of http, tcp or pods is required"
+                ));
             }
         }
 
@@ -1886,7 +1975,7 @@ triggers:
         assert!(
             errors
                 .iter()
-                .any(|e| e.contains("exactly one of http or tcp")),
+                .any(|e| e.contains("exactly one of http, tcp or pods")),
             "{errors:?}"
         );
 
@@ -1899,7 +1988,7 @@ triggers:
         assert!(
             errors
                 .iter()
-                .any(|e| e.contains("exactly one of http or tcp")),
+                .any(|e| e.contains("exactly one of http, tcp or pods")),
             "{errors:?}"
         );
     }
@@ -2021,6 +2110,91 @@ triggers:
         let text =
             format!("{base}\ninterlock:\n  heartbeatIntervalSeconds: 5\n  entryTtlSeconds: 20\n");
         assert!(parse(&text).is_ok());
+    }
+
+    fn sleep_yaml() -> String {
+        format!(
+            r#"
+apiVersion: {API_VERSION}
+interlock: {{}}
+leaderElection: {{}}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    kubernetesNode: k8s-desktop
+    wake:
+      - method: wol-udp
+    sleep:
+      idleAfterMinutes: 30
+      host: "192.0.2.20"
+      user: guard
+      keyPath: /keys/guard
+      knownHosts: /keys/known_hosts
+  - name: media
+    mac: "02:00:00:00:00:02"
+    wake:
+      - method: wol-udp
+triggers:
+  - pods:
+      node: desktop
+      namespace: builds
+"#
+        )
+    }
+
+    #[test]
+    fn sleep_and_pods_config_parses() {
+        let config = parse(&sleep_yaml()).expect("valid");
+        let sleep = config.nodes[0].sleep.as_ref().unwrap();
+        assert_eq!(sleep.idle_after_minutes, 30);
+        assert!(config.nodes[1].sleep.is_none());
+        assert_eq!(config.triggers[0].pods.as_ref().unwrap().node, "desktop");
+    }
+
+    #[test]
+    fn invalid_sleep_and_pods_config_is_rejected() {
+        let second_host = r#"    sleep:
+      idleAfterMinutes: 1440
+      host: "192.0.2.20"
+      user: guard
+      keyPath: /keys/guard
+      knownHosts: /keys/known_hosts
+    kubernetesNode: k8s-media
+triggers:
+"#;
+        for (from, to, expected) in [
+            ("interlock: {}\n", "", "sleep requires the interlock"),
+            ("leaderElection: {}\n", "", "sleep requires the interlock"),
+            (
+                "    kubernetesNode: k8s-desktop\n",
+                "",
+                "sleep requires kubernetesNode",
+            ),
+            ("name: desktop", "name: desk/top", "may only contain"),
+            ("Minutes: 30", "Minutes: 0", "between 1 and 1440"),
+            ("Minutes: 30", "Minutes: 1441", "between 1 and 1440"),
+            ("host: \"192.0.2.20\"", "host: \"-oX\"", "guard host"),
+            ("user: guard", "user: \"a b\"", "guard user"),
+            ("keyPath: /keys/guard", "keyPath: \"\"", "guard keyPath"),
+            (
+                "knownHosts: /keys/known_hosts",
+                "knownHosts: \"-x\"",
+                "guard knownHosts",
+            ),
+            ("triggers:\n", second_host, "duplicate sleep host"),
+            ("node: desktop", "node: other", "not one of the configured"),
+            ("node: desktop", "node: media", "needs a sleep section"),
+            ("namespace: builds", "namespace: \"\"", "namespace"),
+            ("user: guard", "user: guard\n      bogus: 1", "bogus"),
+        ] {
+            let text = sleep_yaml();
+            assert!(text.contains(from), "{from}");
+            let errors = parse(&text.replace(from, to)).unwrap_err();
+            assert!(
+                errors.iter().any(|error| error.contains(expected)),
+                "{expected}: {errors:?}"
+            );
+        }
     }
 
     #[test]

@@ -31,6 +31,7 @@ const TICK: Duration = Duration::from_secs(5);
 const WAKE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Why a gate release did not succeed.
+#[allow(dead_code)] // constructed by the workspace gate (the next stage)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReleaseError {
     /// Nothing was sent; a later tick retries.
@@ -627,6 +628,7 @@ mod tests {
                     ready: None,
                     wake_timeout_seconds: 30,
                     ready_poll_seconds: 1,
+                    sleep: None,
                 },
                 move |_| {
                     machine.wakes.fetch_add(1, Ordering::SeqCst);

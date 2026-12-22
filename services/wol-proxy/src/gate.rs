@@ -64,8 +64,8 @@ impl SessionClaim {
 ///   would not change the outcome.
 /// - [`Unavailable`](GateError::Unavailable) is transient (the gate could
 ///   not be reached or a call timed out): the client is told to try again.
-// Stage 3 only matches `Denied` (the banner path); the stage-4 interlock
-// gate constructs it. The test gate constructs it under `cfg(test)`.
+// Only the test gate constructs `Denied`: the interlock never refuses a
+// session (it would lock users out of a suspended node).
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateError {

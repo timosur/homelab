@@ -38,6 +38,15 @@ nodes:
       kubernetesNodeReady: true
     wakeTimeoutSeconds: 120
     readyPollSeconds: 3
+    # Optional: the leader suspends the node when nothing used it for this
+    # long. Requires kubernetesNode, interlock and leaderElection, and the
+    # power guard installed on the host.
+    sleep:
+      idleAfterMinutes: 30
+      host: "192.0.2.20"
+      user: power-guard
+      keyPath: /etc/wol-proxy/guard-key
+      knownHosts: /etc/wol-proxy/known_hosts
 
   - name: media
     mac: "02:00:00:00:00:02"
@@ -93,6 +102,15 @@ triggers:
       cachedPathDefaults:
         /api/health: '{"status": "starting"}'
 
+  # Pods in this namespace keep `desktop` awake and wake it. The node needs a
+  # sleep section.
+  - pods:
+      node: desktop
+      namespace: builds
+      # labelSelector: app=build
+      # Count Succeeded and Failed pods too (default false).
+      # includeFinished: true
+
 # Graceful shutdown: on SIGTERM the listeners stop accepting; TCP trigger
 # sessions keep running for up to drainTimeoutSeconds before they are ended.
 shutdown:
@@ -102,11 +120,11 @@ shutdown:
 # sections are optional; when they are absent the proxy behaves exactly as
 # before (in-memory gate, no leader election). When they are present the
 # proxy needs the pod environment (POD_NAME, POD_NAMESPACE, the in-cluster
-# service account) and RBAC for Lease and ConfigMap get/create/replace in
-# the namespace.
+# service account) and RBAC for Lease and ConfigMap get/create/update in
+# the namespace; a node with a sleep section needs more (see the README).
 leaderElection:
-  # The coordination Lease: exactly one replica holds it and runs the power
-  # coordinator (a later stage). The identity is POD_NAME, the namespace
+  # The coordination Lease: exactly one replica holds it and runs the sleep
+  # coordinator. The identity is POD_NAME, the namespace
   # POD_NAMESPACE.
   leaseName: wol-proxy-coordinator
   # A Lease without a renew expires after leaseDurationSeconds; the leader

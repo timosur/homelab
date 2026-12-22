@@ -392,6 +392,7 @@ mod tests {
             ready: None,
             wake_timeout_seconds: 5,
             ready_poll_seconds: 1,
+            sleep: None,
         });
         // A MAC with shell metacharacters would be rejected at config parse
         // time; parse_mac re-validates here.
@@ -421,6 +422,7 @@ mod tests {
             ready: None,
             wake_timeout_seconds: 5,
             ready_poll_seconds: 1,
+            sleep: None,
         });
         assert!(wake_udp(&config, &AgentClientSettings::default())
             .await
@@ -438,6 +440,7 @@ mod tests {
             ready: None,
             wake_timeout_seconds: 5,
             ready_poll_seconds: 1,
+            sleep: None,
         });
         // No urls: fails before any request.
         assert!(wake_agent(&config, &AgentClientSettings::default())
@@ -466,6 +469,7 @@ mod tests {
             ready: None,
             wake_timeout_seconds: 5,
             ready_poll_seconds: 1,
+            sleep: None,
         });
         // The agent fails (nothing listening), wol-udp succeeds locally.
         assert!(wake_node(config, &settings).await.is_ok());

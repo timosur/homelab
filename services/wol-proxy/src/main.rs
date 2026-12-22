@@ -15,12 +15,8 @@ use clap::{Parser, Subcommand};
 mod activity;
 mod admin;
 mod agent;
-// Not wired yet: the sleep coordinator uses it.
-#[allow(dead_code)]
 mod cluster;
 mod config;
-// Not wired yet: the next commit does it.
-#[allow(dead_code)]
 mod coordinator;
 mod gate;
 mod http;
@@ -28,8 +24,6 @@ mod interlock;
 mod leader;
 mod metrics;
 mod node;
-// Not wired yet: the sleep coordinator uses it.
-#[allow(dead_code)]
 mod power_guard;
 mod readiness;
 mod tcp;
@@ -151,9 +145,8 @@ async fn serve(path: &Path) -> Result<(), String> {
     });
 
     // Without the `interlock` section the gate stays the in-memory
-    // `AlwaysAllowGate`. The coordinator (a later stage) uses the leadership.
-    let (interlock, _leader_state) =
-        build_stage4(&config, activity.clone(), shutdown_rx.resubscribe()).await?;
+    // `AlwaysAllowGate`.
+    let stage4 = build_stage4(&config, activity.clone(), shutdown_rx.resubscribe()).await?;
 
     // One task per configured trigger; every listener shares the same `Node`
     // state machines (single-flight per node). Bind failures surface as task
@@ -170,6 +163,31 @@ async fn serve(path: &Path) -> Result<(), String> {
             )
         })
         .collect();
+    if let Some(Stage4 {
+        client,
+        interlock,
+        leader: Some(leader),
+    }) = &stage4
+    {
+        let sleep_nodes = sleep_nodes(&config, &nodes)?;
+        if !sleep_nodes.is_empty() {
+            let rules = config
+                .triggers
+                .iter()
+                .filter_map(|trigger| trigger.pods.clone())
+                .collect();
+            let coordinator = coordinator::Coordinator {
+                interlock: Arc::clone(interlock),
+                activity: activity.clone(),
+                observer: Arc::new(cluster::KubeCluster::new(client.clone())),
+                demand: Arc::new(cluster::PodDemand::new(client.clone(), rules)),
+                nodes: sleep_nodes,
+                admission: None,
+            };
+            // It ends with the election, which the shutdown signal stops.
+            tokio::spawn(coordinator.run(leader.clone()));
+        }
+    }
     let mut http_triggers: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
     let mut tcp_triggers: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
     // Owned per trigger so the spawned tasks are `'static` (the config out
@@ -202,8 +220,10 @@ async fn serve(path: &Path) -> Result<(), String> {
             let tcp_config = tcp_config.clone();
             let nodes = nodes.clone();
             // One gate per listener: a reconcile covers only its sessions.
-            let gate: Arc<dyn gate::SessionGate> = match &interlock {
-                Some(interlock) => Arc::new(interlock::InterlockGate::new(Arc::clone(interlock))),
+            let gate: Arc<dyn gate::SessionGate> = match &stage4 {
+                Some(stage4) => {
+                    Arc::new(interlock::InterlockGate::new(Arc::clone(&stage4.interlock)))
+                }
                 None => Arc::new(gate::AlwaysAllowGate),
             };
             // One receiver per TCP listener: the broadcast keeps every
@@ -341,22 +361,44 @@ async fn wake_cmd(path: &Path, node_name: &str) -> Result<(), String> {
     }
 }
 
+/// The nodes the coordinator may suspend.
+fn sleep_nodes(
+    config: &Config,
+    nodes: &HashMap<String, Node>,
+) -> Result<Vec<coordinator::SleepNode>, String> {
+    config
+        .nodes
+        .iter()
+        .filter_map(|node| Some((node, node.sleep.as_ref()?)))
+        .map(|(node, sleep)| {
+            Ok(coordinator::SleepNode {
+                node: nodes[&node.name].clone(),
+                kubernetes_node: node.kubernetes_node.clone().unwrap_or_default(),
+                idle_after: std::time::Duration::from_secs(sleep.idle_after_minutes * 60),
+                guard: Arc::new(sleep.power_guard()?),
+            })
+        })
+        .collect()
+}
+
+/// The Kubernetes-backed parts.
+struct Stage4 {
+    client: kube::Client,
+    interlock: Arc<interlock::Interlock>,
+    /// Whether this process is the leader.
+    leader: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
 /// Start the ConfigMap interlock and the leader election, when configured.
 /// The kube client uses the in-cluster service account.
 async fn build_stage4(
     config: &Config,
     activity: Arc<activity::InMemoryActivity>,
     shutdown: tokio::sync::broadcast::Receiver<()>,
-) -> Result<
-    (
-        Option<Arc<interlock::Interlock>>,
-        Option<tokio::sync::watch::Receiver<bool>>,
-    ),
-    String,
-> {
+) -> Result<Option<Stage4>, String> {
     // The validation rejects `leaderElection` without `interlock`.
     let Some(interlock_config) = config.interlock.as_ref() else {
-        return Ok((None, None));
+        return Ok(None);
     };
 
     let namespace = std::env::var("POD_NAMESPACE").map_err(|_| {
@@ -389,11 +431,11 @@ async fn build_stage4(
     ));
     interlock::spawn_heartbeat(Arc::clone(&interlock));
 
-    // The Lease leader election: the coordinator (a later stage) gates on
-    // the returned receiver; the task ends with the shutdown signal.
-    let leader_state = config.leader_election.as_ref().map(|leader| {
+    // The Lease leader election: the coordinator gates on the receiver; the
+    // task ends with the shutdown signal.
+    let leader = config.leader_election.as_ref().map(|leader| {
         let api = Arc::new(leader::kube_api::KubeLeaseApi::new(
-            client,
+            client.clone(),
             namespace,
             leader.lease_name.clone(),
         ));
@@ -415,7 +457,11 @@ async fn build_stage4(
         leader_election = config.leader_election.is_some(),
         "the stage-4 interlock gate is active"
     );
-    Ok((Some(interlock), leader_state))
+    Ok(Some(Stage4 {
+        client,
+        interlock,
+        leader,
+    }))
 }
 
 /// Build the `wol-agent` client settings from the configuration. Token-file

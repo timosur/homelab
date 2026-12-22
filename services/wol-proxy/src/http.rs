@@ -931,6 +931,7 @@ mod tests {
             ready: None,
             wake_timeout_seconds: 2,
             ready_poll_seconds: 1,
+            sleep: None,
         }
     }
 

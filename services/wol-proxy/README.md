@@ -163,7 +163,7 @@ before (the in-memory session gate, no leader election).
 `leaderElection` runs a Lease-based election (`wol-proxy-coordinator` by
 default): exactly one replica holds the Lease — renewed every
 `renewIntervalSeconds` (default 5) with a 15-second `leaseDurationSeconds` —
-and runs the (later-stage) power coordinator; a non-leader retries the
+and runs the sleep coordinator; a non-leader retries the
 acquisition every `retryPeriodSeconds` (default 2) and takes over a Lease it
 has seen unchanged for the whole lease duration, with a compare-and-swap on
 its `resourceVersion` (no clock comparison between nodes). The leader steps
@@ -187,21 +187,76 @@ by hand.
 
 The same ConfigMap holds the leader's state: `owner`, `node.<name>` (epoch and
 phase per node) and `epoch`, the highest node epoch. Unknown keys, labels and
-annotations are left alone. When a leader dies while a node is `releasing`, that
-node stays blocked until an operator sets `"phase":"idle"` in its `node.<name>`
-key.
+annotations are left alone.
 
 Both sections need the pod environment (`POD_NAME`, `POD_NAMESPACE`), the
 in-cluster service account and RBAC for Lease and ConfigMap
-`get`/`create`/`replace` in the namespace.
+`get`/`create`/`update` in the namespace.
+
+### Sleep
+
+A node with a `sleep` section is suspended by the leader when nothing used it
+for `idleAfterMinutes` (1 to 1440). It requires `interlock`, `leaderElection`
+and the node's `kubernetesNode`.
+
+```yaml
+nodes:
+  - name: desktop
+    kubernetesNode: k8s-desktop
+    # mac, wake, ready ...
+    sleep:
+      idleAfterMinutes: 30
+      host: "192.0.2.20"        # SSH destination of the power guard, unique
+      user: power-guard
+      keyPath: /etc/wol-proxy/guard-key
+      knownHosts: /etc/wol-proxy/known_hosts
+triggers:
+  - pods:                       # pods that need the node awake
+      node: desktop             # must have a sleep section
+      namespace: builds
+      labelSelector: app=build  # optional
+      includeFinished: false    # also count Succeeded and Failed pods
+```
+
+Every 5 seconds, independently per node:
+
+1. While the Kubernetes node is not Ready, a matching pod wakes it, at most
+   every 15 seconds. The `http` and `tcp` triggers wake it themselves.
+2. When it is Ready, the leader fences its epoch at the host's power guard and
+   waits until the kubelet renewed its node Lease. From then on the node is
+   *accepting*, and its idle time starts again.
+3. When no pod needs it, no replica counts a session or request for it and the
+   idle time is over, the leader records `suspending`, checks all of that again
+   and sends the suspend. The used epoch is always retired afterwards, so a
+   delayed request cannot hit the node once it is back in use.
+
+Any failure or unknown answer (Kubernetes API, SSH) means: no suspend, and a new
+fence first. Losing the leadership stops everything at once; the next leader
+starts at step 2 with a new epoch. A leader that finds another `owner` in the
+ConfigMap stays passive until it is elected again.
+
+Suspends only ever go through the fenced power guard (see below). The unfenced
+`ssh ... systemctl suspend` of the Python version is intentionally not ported.
+
+**Operator recovery.** A node whose phase is `releasing` had a gate release with
+an unknown outcome (a lost response, or a leader that died). It is neither woken
+nor suspended by the coordinator, and the log names it. Check that no release
+request is in flight anymore, then set the phase in its `node.<name>` key to
+`idle` and keep the epoch, e.g. `{"epoch":12,"phase":"idle"}`. Never lower
+`epoch`: the host guards refuse older ones.
+
+This needs additional RBAC: `get` on Nodes, `get` on Leases in
+`kube-node-lease`, and `list` on Pods in every namespace of a `pods` rule.
 
 ### Validation
 
 `validate` reports every problem at once: duplicate node names, duplicate MAC
 addresses, duplicate listen ports, duplicate TCP trigger targets, unknown
 fields, bad addresses, missing references (`wol-agent` without `agent.urls`,
-`kubernetesNodeReady` without `kubernetesNode`), non-positive timeouts and a
-trigger that sets both or neither of `http`/`tcp`.
+`kubernetesNodeReady` without `kubernetesNode`), non-positive timeouts, a `sleep`
+section without its requirements or with a host another node uses, a `pods`
+trigger on a node without `sleep`, and a trigger that does not set exactly one
+of `http`/`tcp`/`pods`.
 
 ## Admin port
 
@@ -220,6 +275,9 @@ expose it through an Ingress or `Service` of type `LoadBalancer`.
 - `wol_proxy_wake_attempts_total`, `wol_proxy_wake_failures_total`,
   `wol_proxy_wake_success_total` (counters, labels `node`, `method`),
 - `wol_proxy_node_phase` (gauge: 0 sleeping, 1 waking, 2 ready),
+- `wol_proxy_coordinator_accepting` (gauge, label `node`: 1 while this replica
+  leads and the node is up and fenced),
+  `wol_proxy_coordinator_suspends_total` (confirmed suspends, label `node`),
 - `wol_proxy_tcp_active_sessions` (gauge, label `listen`),
 - `wol_proxy_tcp_accepted_total`, `wol_proxy_tcp_rejected_total`,
   `wol_proxy_tcp_wake_timeouts_total`,

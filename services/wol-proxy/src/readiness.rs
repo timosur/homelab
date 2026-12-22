@@ -166,6 +166,7 @@ mod tests {
             ready: None,
             wake_timeout_seconds: 1,
             ready_poll_seconds: 1,
+            sleep: None,
         };
         assert!(node_ready(&config).await);
     }
@@ -186,6 +187,7 @@ mod tests {
             }),
             wake_timeout_seconds: 1,
             ready_poll_seconds: 1,
+            sleep: None,
         };
         assert!(node_ready(&config).await);
 

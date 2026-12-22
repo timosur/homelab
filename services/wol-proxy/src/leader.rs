@@ -276,7 +276,7 @@ impl LeaderElection {
 
 /// Spawn the election: the task publishes the leadership state on a `watch`
 /// channel; the returned receiver is the "is leader" signal the coordinator
-/// (a later stage) gates on. The task ends when `shutdown` fires.
+/// gates on. The task ends when `shutdown` fires.
 pub fn spawn(
     election: LeaderElection,
     shutdown: tokio::sync::broadcast::Receiver<()>,
