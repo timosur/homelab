@@ -24,7 +24,7 @@ use futures_util::{SinkExt, Stream, StreamExt};
 use serde_json::json;
 
 use crate::activity::{ActivityTracker, InMemoryActivity};
-use crate::config::{parse_target_addr, HttpTriggerConfig, WakeMode};
+use crate::config::{parse_target_addr, HttpTriggerConfig, WakeMode, CATCH_ALL_HOST};
 use crate::node::{Node, Phase};
 use crate::wake_page::{self, WakePage};
 
@@ -154,7 +154,8 @@ async fn handle(State(state): State<TriggerState>, req: Request) -> Response {
     }
 
     let host = request_host(&req);
-    let Some(route) = state.inner.hosts.get(&host) else {
+    let hosts = &state.inner.hosts;
+    let Some(route) = hosts.get(&host).or_else(|| hosts.get(CATCH_ALL_HOST)) else {
         // Same message as the Python proxy's unknown-host response.
         return (StatusCode::NOT_FOUND, format!("Unknown host: {host}")).into_response();
     };
@@ -931,6 +932,35 @@ mod tests {
             response.text().await.unwrap(),
             "Unknown host: missing.example"
         );
+    }
+
+    #[tokio::test]
+    async fn catch_all_host_is_matched_last() {
+        const NAMED: &str = "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nnamed";
+        const ANY: &str = "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nany";
+        for (host, expected) in [("app.example", "named"), ("10.0.0.1:11434", "any")] {
+            let (any, _seen) = raw_upstream("\r\n\r\n", ANY).await;
+            let (named, _seen) = raw_upstream("\r\n\r\n", NAMED).await;
+            let catch_all = HostRouteConfig {
+                hostname: CATCH_ALL_HOST.to_string(),
+                ..host_config(any)
+            };
+            let node = Node::with_fns(node_config(), wake_ok, always_ready);
+            let (base, _state) = start_trigger(
+                WakeMode::Blocking,
+                node,
+                vec![catch_all, host_config(named)],
+                vec![],
+            )
+            .await;
+            let response = test_client()
+                .get(base)
+                .header("host", host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.text().await.unwrap(), expected, "{host}");
+        }
     }
 
     #[test]

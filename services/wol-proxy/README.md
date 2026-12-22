@@ -55,7 +55,9 @@ sent.
 
 `triggers` entries bind HTTP listeners that wake a configured `node` on demand
 and reverse-proxy requests to it. Requests are routed by the `Host` header
-(port stripped); `pathRoutes` override the upstream target per path prefix.
+(port stripped); `hostname: "*"` (at most one per trigger, wherever it is
+listed) takes every host no other entry matches, otherwise an unknown host is a
+`404`. `pathRoutes` override the upstream target per path prefix.
 The listener serves `GET /wol-proxy/status` (`{"state": "sleeping|waking|ready",
 "node": ...}`) on every trigger port.
 
@@ -71,6 +73,8 @@ triggers:
           pathRoutes:
             - prefix: /api
               target: "192.0.2.30:9000"
+        - hostname: "*"          # optional catch-all, matched last
+          target: "192.0.2.30:8000"
       cachedPaths: [/api/health]
       cachedPathDefaults:
         /api/health: '{"status": "starting"}'

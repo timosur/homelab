@@ -86,6 +86,10 @@ triggers:
           pathRoutes:
             - prefix: /api
               target: "192.0.2.30:9000"
+        # Catch-all for every other Host, matched last; without it an unknown
+        # host is a 404.
+        - hostname: "*"
+          target: "192.0.2.30:8000"
       # GET requests to these paths are served from the last successful
       # upstream response while the node is asleep.
       cachedPaths:
