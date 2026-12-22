@@ -12,7 +12,11 @@ RUN mkdir src && echo "fn main() {}" > src/main.rs \
 
 COPY src src
 # Build for the target architecture; the image is built per arch (amd64, arm64).
-RUN cargo build --release --locked
+# `touch`: the copied sources can be older than the stub build above, and cargo
+# would then keep the empty stub. The check fails the build if that happens.
+RUN touch src/main.rs \
+    && cargo build --release --locked \
+    && ./target/release/wol-proxy --help | grep -q validate
 
 FROM debian:bookworm-slim
 
