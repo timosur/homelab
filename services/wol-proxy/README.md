@@ -48,6 +48,9 @@ After the wake packet was sent, every configured readiness check must pass:
 - `ready.kubernetesNodeReady` — the Kubernetes Node `Ready` condition (requires
   `kubernetesNode` and in-cluster service-account credentials).
 
+The packet is sent again every 15 seconds until they do. A node that passes them
+from the start, for example after a restart of the proxy, gets no packet.
+
 With no `ready` section the node counts as ready as soon as the packet was
 sent.
 
