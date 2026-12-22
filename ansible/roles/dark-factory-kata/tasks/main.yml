@@ -164,15 +164,26 @@
     state: link
   notify: Restart k3s agent
 
-# Kata backs all guest RAM with files in /dev/shm. At the default 50% size the VMs share
-# ~11.7G on homelab-amd-desktop, and QEMU dies silently (SIGBUS) once it is full (2026-12-21).
+# Kata backs all guest RAM with files in /dev/shm. A full tmpfs kills QEMU (SIGBUS / "kvm run
+# failed Bad address"), even at 90% while RAM and swap were still free (2026-12-22). 115% of
+# 23.4G RAM (~27G) uses the 8G swap but leaves ~4G for the host: a tmpfs larger than RAM + swap
+# can deadlock the OOM handler (kernel tmpfs docs).
 - name: Size /dev/shm for Kata guest memory
   ansible.posix.mount:
     path: /dev/shm
     src: tmpfs
     fstype: tmpfs
-    opts: defaults,nosuid,nodev,size=90%
+    opts: defaults,nosuid,nodev,size=115%
     state: mounted
+
+# Hand guest-freed pages back to the host (virtio-balloon free page reporting) so idle VMs
+# stop holding /dev/shm. Read at VM start; running sandboxes keep the old setting.
+- name: Reclaim guest-freed Kata memory
+  ansible.builtin.lineinfile:
+    path: /opt/kata/share/defaults/kata-containers/runtime-rs/configuration-qemu-runtime-rs.toml
+    regexp: '^#?\s*reclaim_guest_freed_memory\s*='
+    line: reclaim_guest_freed_memory = true
+    insertafter: '^\[hypervisor\.qemu\]'
 
 - name: Install the K3s containerd template
   ansible.builtin.copy:
