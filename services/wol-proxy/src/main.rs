@@ -206,6 +206,10 @@ async fn serve(path: &Path) -> Result<(), String> {
             tokio::spawn(coordinator.run(leader.clone()));
         }
     }
+    for node in nodes.values() {
+        let node = node.clone();
+        tokio::spawn(async move { node.detect_ready().await });
+    }
     let mut http_triggers: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
     let mut tcp_triggers: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
     // Owned per trigger so the spawned tasks are `'static` (the config out

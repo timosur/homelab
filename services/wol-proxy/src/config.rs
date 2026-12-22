@@ -370,7 +370,7 @@ pub struct HttpTriggerConfig {
     #[serde(rename = "cachedPathDefaults", default)]
     pub cached_path_defaults: BTreeMap<String, String>,
     /// Wake-page strings for `wakeMode: wakePage`.
-    #[serde(default)]
+    #[serde(rename = "wakePage", default)]
     pub wake_page: WakePage,
 }
 
@@ -386,11 +386,15 @@ pub enum WakeMode {
     WakePage,
 }
 
+/// The `hostname` that matches every host no other entry matches.
+pub const CATCH_ALL_HOST: &str = "*";
+
 /// One hostname routed to an upstream target.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostRouteConfig {
-    /// Hostname matched against the request `Host` header (port stripped).
+    /// Hostname matched against the request `Host` header (port stripped), or
+    /// [`CATCH_ALL_HOST`].
     pub hostname: String,
     /// Upstream target, `host:port`.
     pub target: String,
@@ -866,6 +870,10 @@ impl Config {
                     if host.hostname.is_empty() || host.hostname.contains([' ', '/']) {
                         errors.push(format!(
                             "{host_label}: hostname must be a non-empty bare hostname"
+                        ));
+                    } else if host.hostname.contains('*') && host.hostname != CATCH_ALL_HOST {
+                        errors.push(format!(
+                            "{host_label}: only the catch-all hostname \"*\" may contain '*'"
                         ));
                     } else if !seen_hostnames.insert(host.hostname.clone()) {
                         errors.push(format!("{label}: duplicate hostname {:?}", host.hostname));
@@ -1664,9 +1672,14 @@ triggers:
         - /api/health
       cachedPathDefaults:
         /api/health: '{{"status": "starting"}}'
+      wakePage:
+        readyTitle: Up
 "#
         );
-        assert!(parse(&text).is_ok());
+        let config = parse(&text).expect("valid");
+        let http = config.triggers[0].http.as_ref().expect("http trigger");
+        assert_eq!(http.wake_mode, WakeMode::WakePage);
+        assert_eq!(http.wake_page.ready_title, "Up");
     }
 
     #[test]
@@ -1833,6 +1846,40 @@ triggers:
             errors.iter().any(|e| e.contains("at least one host")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn catch_all_host_is_allowed_once_and_only_alone() {
+        let with_hosts = |hostnames: &[&str]| {
+            let hosts: String = hostnames
+                .iter()
+                .map(|name| {
+                    format!(
+                        "        - hostname: \"{name}\"\n          target: \"192.0.2.30:8000\"\n"
+                    )
+                })
+                .collect();
+            parse(&format!(
+                r#"
+apiVersion: {API_VERSION}
+nodes:
+  - name: desktop
+    mac: "02:00:00:00:00:01"
+    wake:
+      - method: wol-udp
+triggers:
+  - http:
+      listen: "0.0.0.0:8080"
+      node: desktop
+      hosts:
+{hosts}"#
+            ))
+        };
+        assert!(with_hosts(&["*", "app.example"]).is_ok());
+        let errors = with_hosts(&["*", "*"]).unwrap_err();
+        assert!(errors[0].contains("duplicate hostname"), "{errors:?}");
+        let errors = with_hosts(&["*.example"]).unwrap_err();
+        assert!(errors[0].contains("catch-all"), "{errors:?}");
     }
 
     #[test]
