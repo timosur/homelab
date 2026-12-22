@@ -395,6 +395,15 @@ struct Stage4 {
     leader: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
+/// A client without the built-in retries on 429, 503 and 504. They also repeat
+/// writes, and the answer to a repeated write hides that the first one landed
+/// or may still land.
+fn kube_client(mut config: kube::Config) -> Result<kube::Client, String> {
+    config.default_retry = false;
+    kube::Client::try_from(config)
+        .map_err(|err| format!("cannot build the Kubernetes client: {err}"))
+}
+
 /// Start the ConfigMap interlock and the leader election, when configured.
 /// The kube client uses the in-cluster service account.
 async fn build_stage4(
@@ -413,9 +422,11 @@ async fn build_stage4(
     let pod_name = std::env::var("POD_NAME")
         .map_err(|_| "POD_NAME must be set when the interlock section is configured".to_string())?;
 
-    let client = kube::Client::try_default()
-        .await
-        .map_err(|err| format!("cannot build the Kubernetes client: {err}"))?;
+    let client = kube_client(
+        kube::Config::infer()
+            .await
+            .map_err(|err| format!("cannot build the Kubernetes client: {err}"))?,
+    )?;
 
     // The ConfigMap interlock: this replica's activity entry plus the
     // heartbeat task that keeps it fresh.
@@ -485,4 +496,33 @@ fn agent_client_settings(config: &Config) -> Result<Arc<wake::AgentClientSetting
         token,
         default_broadcast,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use interlock::{ConfigMapApi, ConfigMapApiError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn the_kube_client_sends_a_write_once_and_keeps_the_status() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&requests);
+        let app = axum::Router::new().fallback(move || async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = kube_client(kube::Config::new(url.parse().unwrap())).unwrap();
+        let api =
+            interlock::kube_api::KubeConfigMapApi::new(client, "ns".into(), "interlock".into());
+        let result = api.replace(Default::default()).await;
+        assert!(
+            matches!(result, Err(ConfigMapApiError::Status(503, _))),
+            "{result:?}"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
 }

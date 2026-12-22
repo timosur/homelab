@@ -109,12 +109,14 @@ fn now_millis() -> u64 {
 /// - [`Conflict`](ConfigMapApiError::Conflict) is a compare-and-swap conflict
 ///   (the ConfigMap changed underneath — another replica wrote in between);
 ///   the caller re-reads and retries.
-/// - [`Unavailable`](ConfigMapApiError::Unavailable) is any other failure (the
-///   API is unreachable or the call was rejected): transient, and the gate
-///   surfaces it as [`GateError::Unavailable`] — never a silent success.
+/// - [`Status`](ConfigMapApiError::Status) is any other HTTP error answer and
+///   [`Unavailable`](ConfigMapApiError::Unavailable) no usable answer at all;
+///   the gate surfaces both as [`GateError::Unavailable`] — never a silent
+///   success.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigMapApiError {
     Conflict,
+    Status(u16, String),
     Unavailable(String),
 }
 
@@ -123,6 +125,12 @@ impl std::fmt::Display for ConfigMapApiError {
         match self {
             ConfigMapApiError::Conflict => {
                 write!(f, "the interlock configmap changed underneath us")
+            }
+            ConfigMapApiError::Status(code, message) => {
+                write!(
+                    f,
+                    "the interlock API answered with status {code}: {message}"
+                )
             }
             ConfigMapApiError::Unavailable(reason) => {
                 write!(f, "the interlock API is unavailable: {reason}")
@@ -1036,6 +1044,7 @@ pub mod kube_api {
             // A compare-and-swap conflict: the ConfigMap exists (create) or
             // changed underneath (replace).
             kube::Error::Api(api) if api.code == 409 => ConfigMapApiError::Conflict,
+            kube::Error::Api(api) => ConfigMapApiError::Status(api.code, api.message),
             other => ConfigMapApiError::Unavailable(other.to_string()),
         }
     }

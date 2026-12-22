@@ -890,17 +890,9 @@ pub mod kube_api {
     }
 
     impl KubeSandboxApi {
-        /// Builds its own client: the default one retries on 429, 503 and 504,
-        /// and a definite 4xx to a retried patch would hide that the first
-        /// attempt may still be applied.
-        pub async fn connect() -> Result<KubeSandboxApi, String> {
-            let mut config = kube::Config::infer()
-                .await
-                .map_err(|err| format!("cannot build the Kubernetes client: {err}"))?;
-            config.default_retry = false;
-            let client = kube::Client::try_from(config)
-                .map_err(|err| format!("cannot build the Kubernetes client: {err}"))?;
-            Ok(KubeSandboxApi { client })
+        /// The client must not retry on its own (see `kube_client` in main.rs).
+        pub fn new(client: kube::Client) -> KubeSandboxApi {
+            KubeSandboxApi { client }
         }
 
         fn send(
