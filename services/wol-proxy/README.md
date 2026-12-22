@@ -248,6 +248,53 @@ request is in flight anymore, then set the phase in its `node.<name>` key to
 This needs additional RBAC: `get` on Nodes, `get` on Leases in
 `kube-node-lease`, and `list` on Pods in every namespace of a `pods` rule.
 
+### Dark Factory admission
+
+The optional `admission` section serves the webhook of the Dark Factory sandbox
+namespace over HTTPS, on every replica and also while sessions drain. It
+requires `sleep` on each of its nodes.
+
+```yaml
+admission:
+  listen: "0.0.0.0:8443"
+  namespace: sandboxes
+  instance: dark-factory        # label dark-factory.io/instance
+  storageClass: shared-nfs      # of the task claims
+  deleteActor: system:serviceaccount:dark-factory:control-plane
+  nodes: [desktop, gpu]         # names from `nodes`
+  certPath: /run/admission/tls.crt
+  keyPath: /run/admission/tls.key
+triggers:
+  - pods: {node: desktop, namespace: sandboxes, includeFinished: true}
+  - pods: {node: gpu, namespace: sandboxes, includeFinished: true}
+```
+
+- `/mutate` adds a scheduling gate to every new pod. The gated pod wakes the
+  nodes through the `pods` triggers, which are required for each node without a
+  `labelSelector`.
+- Once all nodes accept, the leader sets the first node to `releasing`, reserves
+  the task's claim for the pod (`workspace_records` in the interlock ConfigMap)
+  and removes the gate. `/validate` allows that only with the token of the
+  current release, and a binding only to one of the nodes and with a
+  reservation. A release that takes longer than 60 seconds has an unknown
+  outcome: see *Operator recovery* above.
+- `nodes` are names of this configuration; bindings and reservations use their
+  `kubernetesNode`. Changing that list or its order blocks the next run of every
+  task that already has a reservation.
+- `workspace_records` must exist: create the ConfigMap with
+  `workspace_records: '{}'`. A missing key keeps every gate closed.
+- The certificate is read at start (a problem ends the process) and again every
+  5 minutes.
+- Power actions on these nodes stop unless both webhook configurations named
+  `dark-factory-sandbox-gate` are in place and fail closed.
+
+Additional RBAC: `get`, `list` and `patch` on Pods and `get` on
+PersistentVolumeClaims in the namespace, and `get` on
+`mutatingwebhookconfigurations` and `validatingwebhookconfigurations`.
+
+The Kubernetes client never retries a request on its own; the next tick,
+heartbeat or gate call does.
+
 ### Validation
 
 `validate` reports every problem at once: duplicate node names, duplicate MAC
@@ -255,8 +302,9 @@ addresses, duplicate listen ports, duplicate TCP trigger targets, unknown
 fields, bad addresses, missing references (`wol-agent` without `agent.urls`,
 `kubernetesNodeReady` without `kubernetesNode`), non-positive timeouts, a `sleep`
 section without its requirements or with a host another node uses, a `pods`
-trigger on a node without `sleep`, and a trigger that does not set exactly one
-of `http`/`tcp`/`pods`.
+trigger on a node without `sleep`, a trigger that does not set exactly one of
+`http`/`tcp`/`pods`, and an `admission` node without `sleep` or its `pods`
+trigger. Whether the certificate files exist is checked by `serve` only.
 
 ## Admin port
 
