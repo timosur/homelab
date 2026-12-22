@@ -175,11 +175,19 @@ async fn handle(State(state): State<TriggerState>, req: Request) -> Response {
             .into_response();
     }
 
+    // One guard per proxied request: it finishes the request when dropped,
+    // however the request ends (handled, aborted, or dropped future).
+    // It starts before the wake, so the sleep coordinator never suspends the
+    // node a request is still waiting for.
+    let mut guard = Some(ActivityGuard::new(
+        state.inner.activity.clone(),
+        &state.node_name(),
+    ));
+
     // Wake handling, per the configured mode.
     match state.inner.wake_mode {
         WakeMode::Blocking => {
             if let Err(err) = state.inner.node.wake().await {
-                state.inner.activity.touch(&state.node_name());
                 // A cached GET may still answer while the node is asleep.
                 if let Some(response) = cached_response(&state, req.method(), &path) {
                     return response;
@@ -209,12 +217,6 @@ async fn handle(State(state): State<TriggerState>, req: Request) -> Response {
     let target = route.resolve_target(&path).to_string();
     let method = req.method().clone();
     let websocket = is_websocket(&req);
-    // One guard per proxied request: it finishes the request when dropped,
-    // however the request ends (handled, aborted, or dropped future).
-    let mut guard = Some(ActivityGuard::new(
-        state.inner.activity.clone(),
-        &state.node_name(),
-    ));
     let mut response = if websocket {
         proxy_websocket(&state, &target, req, &mut guard).await
     } else {
@@ -1113,6 +1115,44 @@ mod tests {
             response.text().await.unwrap(),
             "Upstream service unavailable"
         );
+    }
+
+    #[tokio::test]
+    async fn a_request_counts_as_active_while_the_node_wakes() {
+        // Otherwise the sleep coordinator could suspend the node again before
+        // the request reaches it.
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let node = Node::with_fns(
+            node_config(),
+            move |_| {
+                let mut rx = rx.clone();
+                Box::pin(async move {
+                    let _ = rx.wait_for(|awake| *awake).await;
+                    Ok(())
+                })
+            },
+            always_ready,
+        );
+        let (base, state) = start_trigger(
+            WakeMode::Blocking,
+            node,
+            vec![host_config("127.0.0.1:1".to_string())],
+            vec![],
+        )
+        .await;
+        let request = tokio::spawn(
+            test_client()
+                .get(format!("{base}/x"))
+                .header("host", "app.example")
+                .send(),
+        );
+        while state.inner.node.phase() != Phase::Waking {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(state.inner.activity.active_requests("desktop"), 1);
+        tx.send(true).unwrap();
+        request.await.unwrap().unwrap();
+        assert_eq!(state.inner.activity.active_requests("desktop"), 0);
     }
 
     #[tokio::test]
