@@ -223,10 +223,13 @@ impl<'a> Worker<'a> {
 
         self.verify_gate().await?;
         let demand = self.demand().await?;
+        // A session that began while the node was being suspended waits on a
+        // sleeping node, and its trigger wakes only once.
+        let wanted = demand || interlock.in_use(&claimed, name);
         if !self.ready().await? {
             self.forget();
-            if demand {
-                self.wake();
+            if wanted {
+                self.wake(true);
             }
             return Ok(());
         }
@@ -236,8 +239,8 @@ impl<'a> Worker<'a> {
             self.check_leader()?;
             if let Err(err) = self.power(PowerOp::Fence, state.epoch, &claimed).await {
                 // Kubernetes notices a sleeping node late.
-                if demand {
-                    self.wake();
+                if wanted {
+                    self.wake(false);
                 }
                 return Err(err);
             }
@@ -287,10 +290,22 @@ impl<'a> Worker<'a> {
         let name = self.name();
         let idle_after = self.node.idle_after;
         let _exclusive = match self.group() {
-            Some(_) => match self.term.gate_lock.try_lock() {
-                Ok(lock) => Some(lock),
-                Err(_) => return Ok(()),
-            },
+            Some(group) => {
+                let Ok(lock) = self.term.gate_lock.try_lock() else {
+                    return Ok(());
+                };
+                // Read under the lock: a release that ended just now, or under
+                // an earlier leader, may still bind pods to any of the nodes.
+                let nodes = interlock.claim(&self.term.names).await?.nodes;
+                if nodes
+                    .get(&group.nodes[0])
+                    .is_some_and(|state| state.phase == NodePhase::Releasing)
+                {
+                    tracing::debug!(node = %name, "a gate release of the group is unresolved");
+                    return Ok(());
+                }
+                Some(lock)
+            }
             None => None,
         };
         self.set_accepting(false);
@@ -470,8 +485,9 @@ impl<'a> Worker<'a> {
         }
     }
 
-    /// Wake the node in the background.
-    fn wake(&mut self) {
+    /// Wake the node in the background. `down`: Kubernetes confirms that it is
+    /// down, whatever its own readiness checks said last.
+    fn wake(&mut self, down: bool) {
         let node = self.node.node.clone();
         if node.phase() == Phase::Waking
             || self
@@ -481,8 +497,9 @@ impl<'a> Worker<'a> {
             return;
         }
         self.last_wake = Some(Instant::now());
-        // It is down, whatever its own checks said last.
-        node.mark_asleep();
+        if down {
+            node.mark_asleep();
+        }
         tokio::spawn(async move {
             if let Err(err) = node.wake().await {
                 tracing::warn!(node = %node.name(), error = %err, "cannot wake the node");
@@ -1124,6 +1141,50 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_session_that_begins_during_the_suspend_call_wakes_the_node() {
+        let (api, desktop) = setup();
+        let (edited, machine) = (Arc::clone(&api), Arc::downgrade(&desktop));
+        desktop.on_suspend(move || {
+            add_sessions(&edited);
+            let machine = machine.upgrade().unwrap();
+            machine.ready.store(false, Ordering::SeqCst);
+            Ok(())
+        });
+        let _process = Process::start(&api, &[Arc::clone(&desktop)], Duration::ZERO, None);
+        ticks(3).await;
+        assert_eq!(desktop.suspends(), 1);
+        assert!(desktop.wakes() > 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_local_request_wakes_the_node_but_an_unreadable_entry_does_not() {
+        let (api, desktop) = setup();
+        desktop.ready.store(false, Ordering::SeqCst);
+        api.seed(BTreeMap::from([(
+            "activity.pod-b".to_string(),
+            "{".to_string(),
+        )]));
+        let process = Process::start(&api, &[Arc::clone(&desktop)], HOUR, None);
+        ticks(5).await;
+        assert_eq!(desktop.wakes(), 0);
+        process.activity.request_started("desktop");
+        ticks(1).await;
+        assert_eq!(desktop.wakes(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_fence_does_not_mark_a_healthy_node_asleep() {
+        let (api, desktop) = setup();
+        desktop.on_demand(|| Ok(true));
+        desktop.on_fence(|| Err(PowerGuardError::Failed("suspend is unresolved".into())));
+        let process = Process::start(&api, &[Arc::clone(&desktop)], HOUR, None);
+        process.nodes[0].wake().await.unwrap();
+        ticks(12).await;
+        assert_eq!(desktop.wakes(), 1);
+        assert_eq!(process.nodes[0].phase(), Phase::Ready);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_gate_opens_once_all_nodes_of_the_group_accept() {
         let (api, desktop) = setup();
         let gpu = Machine::new("gpu");
@@ -1422,6 +1483,57 @@ mod tests {
             matches!(result, Err(ReleaseError::Uncertain(_))),
             "{result:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unresolved_release_keeps_the_whole_group_awake() {
+        let (api, desktop) = setup();
+        let gpu = Machine::new("gpu");
+        let gate = FakeGate::new([Err(ReleaseError::Uncertain("timeout".to_string()))]);
+        api.seed(BTreeMap::new());
+        add_sessions(&api);
+        let machines = [Arc::clone(&desktop), Arc::clone(&gpu)];
+        let process = Process::start(&api, &machines, Duration::ZERO, Some(gate.clone()));
+        ticks(3).await;
+        assert_eq!(gate.releases(), 1);
+        assert_eq!(state(&api, "desktop").phase, NodePhase::Releasing);
+        api.edit(|data| {
+            data.remove("activity.pod-b");
+        });
+        ticks(5).await;
+        assert_eq!(gpu.suspends(), 0);
+        // Also under the next leader.
+        process.lead(false).await;
+        process.lead(true).await;
+        ticks(5).await;
+        assert_eq!(gpu.suspends(), 0);
+        // The operator resolves it.
+        gate.gated.store(false, Ordering::SeqCst);
+        api.edit(|data| {
+            data.insert(
+                "node.desktop".to_string(),
+                r#"{"epoch":1,"phase":"idle"}"#.to_string(),
+            );
+        });
+        ticks(3).await;
+        assert!(gpu.suspends() > 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_fence_is_newer_than_every_epoch_of_a_python_interlude() {
+        let (api, desktop) = setup();
+        api.seed(BTreeMap::from([
+            (
+                "node.desktop".to_string(),
+                r#"{"epoch":5,"phase":"idle"}"#.to_string(),
+            ),
+            ("epoch".to_string(), "20".to_string()),
+            ("owner".to_string(), OTHER_OWNER.to_string()),
+            ("phase".to_string(), "idle".to_string()),
+        ]));
+        let _process = Process::start(&api, &[Arc::clone(&desktop)], HOUR, None);
+        ticks(3).await;
+        assert_eq!(desktop.guard_calls(), [(Fence, 21)]);
     }
 
     #[tokio::test(start_paused = true)]

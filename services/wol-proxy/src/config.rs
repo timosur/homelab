@@ -681,6 +681,7 @@ impl Config {
         let mut seen_names: HashSet<String> = HashSet::new();
         let mut seen_macs: HashSet<String> = HashSet::new();
         let mut seen_sleep_hosts: HashSet<String> = HashSet::new();
+        let mut seen_sleep_nodes: HashSet<&str> = HashSet::new();
         for node in &self.nodes {
             let label = format!("node {:?}", node.name);
             if node.name.is_empty() || node.name.chars().any(char::is_whitespace) {
@@ -803,6 +804,13 @@ impl Config {
                 }
                 if node.kubernetes_node.as_deref().unwrap_or("").is_empty() {
                     errors.push(format!("{label}: sleep requires kubernetesNode"));
+                }
+                if let Some(name) = &node.kubernetes_node {
+                    if !seen_sleep_nodes.insert(name) {
+                        errors.push(format!(
+                            "{label}: another node with sleep has the kubernetesNode {name:?}"
+                        ));
+                    }
                 }
                 // The name becomes a part of a ConfigMap key.
                 if !node
@@ -2249,7 +2257,15 @@ triggers:
     kubernetesNode: k8s-media
 triggers:
 "#;
+        let second_node = second_host
+            .replace("192.0.2.20", "192.0.2.21")
+            .replace("k8s-media", "k8s-desktop");
         for (from, to, expected) in [
+            (
+                "triggers:\n",
+                second_node.as_str(),
+                "another node with sleep has the kubernetesNode",
+            ),
             ("interlock: {}\n", "", "sleep requires the interlock"),
             ("leaderElection: {}\n", "", "sleep requires the interlock"),
             (
