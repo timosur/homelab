@@ -2,8 +2,8 @@
 //!
 //! Port of `wol_proxy/proxy.py` (`NodeGroupProxy`): requests are routed by
 //! the `Host` header to per-host upstream targets with path-prefix overrides,
-//! hop-by-hop headers are stripped in both directions, bodies are streamed
-//! with a 100 MiB cap, WebSocket requests are relayed with subprotocol
+//! hop-by-hop headers are stripped in both directions, bodies of any size are
+//! streamed, WebSocket requests are relayed with subprotocol
 //! negotiation, cached GET paths answer while the node is asleep, and
 //! `GET /wol-proxy/status` reports the node state for the wake page
 //! (`wol_proxy/wake_page.py`).
@@ -12,8 +12,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use axum::body::HttpBody;
 use axum::extract::{FromRequestParts, Request, State};
-use axum::http::header::{CONTENT_TYPE, HOST, RETRY_AFTER, UPGRADE};
+use axum::http::header::{
+    ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, RETRY_AFTER, TRANSFER_ENCODING, UPGRADE,
+};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
@@ -21,20 +24,20 @@ use futures_util::{SinkExt, Stream, StreamExt};
 use serde_json::json;
 
 use crate::activity::{ActivityTracker, InMemoryActivity};
-use crate::config::{parse_target_addr, HttpTriggerConfig, WakeMode};
+use crate::config::{parse_target_addr, HttpTriggerConfig, WakeMode, CATCH_ALL_HOST};
 use crate::node::{Node, Phase};
 use crate::wake_page::{self, WakePage};
 
 /// Path of the status endpoint every trigger listener serves.
 pub const STATUS_PATH: &str = "/wol-proxy/status";
 
-/// Bodies relayed in either direction are capped at 100 MiB, mirroring the
-/// Python proxy's `max_msg_size` limits.
-pub const MAX_BODY_BYTES: usize = 100 * 1024 * 1024;
+/// WebSocket messages are capped at 100 MiB in either direction, mirroring the
+/// Python proxy's `max_msg_size`. HTTP bodies are streamed without a cap.
+pub const MAX_WS_MESSAGE_BYTES: usize = 100 * 1024 * 1024;
 
 /// Hop-by-hop headers stripped from proxied requests and responses, the
-/// `HOP_BY_HOP_HEADERS` set of `wol_proxy/proxy.py`. `host` and
-/// `content-length` are stripped separately: the client stack sets its own.
+/// `HOP_BY_HOP_HEADERS` set of `wol_proxy/proxy.py`. `host` and the request's
+/// `content-length` are handled separately (see `proxy_http_inner`).
 const HOP_BY_HOP_HEADERS: [&str; 9] = [
     "connection",
     "keep-alive",
@@ -151,28 +154,18 @@ async fn handle(State(state): State<TriggerState>, req: Request) -> Response {
     }
 
     let host = request_host(&req);
-    let Some(route) = state.inner.hosts.get(&host) else {
+    let hosts = &state.inner.hosts;
+    let Some(route) = hosts.get(&host).or_else(|| hosts.get(CATCH_ALL_HOST)) else {
         // Same message as the Python proxy's unknown-host response.
         return (StatusCode::NOT_FOUND, format!("Unknown host: {host}")).into_response();
     };
 
-    // A request announcing a body over the 100 MiB cap is rejected before
-    // the wake flow and before any upstream contact: the streaming cap in
-    // `request_body_stream` would answer the same 413 only after connecting
-    // (and streaming the body to the upstream). A missing or unparsable
-    // `Content-Length` falls through to that streaming cap.
-    if req
-        .headers()
-        .get(axum::http::header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .is_some_and(|length| length > MAX_BODY_BYTES as u64)
-    {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "request body exceeds the 100 MiB limit",
-        )
-            .into_response();
+    // UIs poll the cached paths: while the node is not ready they are answered
+    // from the cache at once, without a wake and without counting as activity.
+    let cached = cached_response(&state, req.method(), &path);
+    let node_ready = cached.is_some() && state.inner.node.ensure_ready().await;
+    if let (Some(cached), false) = (cached, node_ready) {
+        return cached;
     }
 
     // One guard per proxied request: it finishes the request when dropped,
@@ -184,32 +177,30 @@ async fn handle(State(state): State<TriggerState>, req: Request) -> Response {
         &state.node_name(),
     ));
 
-    // Wake handling, per the configured mode.
-    match state.inner.wake_mode {
-        WakeMode::Blocking => {
-            if let Err(err) = state.inner.node.wake().await {
-                // A cached GET may still answer while the node is asleep.
-                if let Some(response) = cached_response(&state, req.method(), &path) {
-                    return response;
+    if !node_ready {
+        // Wake handling, per the configured mode.
+        match state.inner.wake_mode {
+            WakeMode::Blocking => {
+                if let Err(err) = state.inner.node.wake().await {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("Failed to wake node: {err}"),
+                    )
+                        .into_response();
                 }
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!("Failed to wake node: {err}"),
-                )
-                    .into_response();
             }
-        }
-        WakeMode::WakePage => {
-            // `Ready` is not trusted blindly: `ensure_ready` re-checks the
-            // readiness at most once per window and falls back into the
-            // wake flow when the node went away. Not-ready answers with
-            // the wake flow; the wake itself is single-flight in `Node`.
-            if !state.inner.node.ensure_ready().await {
-                let node = state.inner.node.clone();
-                tokio::spawn(async move {
-                    let _ = node.wake().await;
-                });
-                return starting_response(&state, &req, &host);
+            WakeMode::WakePage => {
+                // `Ready` is not trusted blindly: `ensure_ready` re-checks the
+                // readiness at most once per window and falls back into the
+                // wake flow when the node went away. Not-ready answers with
+                // the wake flow; the wake itself is single-flight in `Node`.
+                if !state.inner.node.ensure_ready().await {
+                    let node = state.inner.node.clone();
+                    tokio::spawn(async move {
+                        let _ = node.wake().await;
+                    });
+                    return starting_response(&state, &req, &host);
+                }
             }
         }
     }
@@ -334,9 +325,11 @@ async fn proxy_http_inner(
     let headers = req.headers().clone();
     let is_cached = method == Method::GET && state.inner.cached_paths.contains(path);
 
-    // The request body streams to the upstream, capped at 100 MiB (a body
-    // over the cap fails the request with 413, mapped below).
-    let body = reqwest::Body::wrap_stream(request_body_stream(req.into_body()));
+    let body = req.into_body();
+    // The length comes from hyper's framing of the incoming body (which it
+    // enforces), never from the raw header: exactly one of `Content-Length`
+    // and `Transfer-Encoding` goes upstream, and it always matches the body.
+    let length = body.size_hint().exact();
 
     // The upstream URL is built from the request target's path and query
     // only: an absolute-form target must not drag its scheme and authority
@@ -348,10 +341,23 @@ async fn proxy_http_inner(
         if is_excluded_request_header(name, &headers) {
             continue;
         }
+        // The cache keeps plain text and is served without Content-Encoding.
+        if is_cached && name == ACCEPT_ENCODING {
+            continue;
+        }
         builder = builder.header(name.clone(), value.clone());
     }
+    builder = match length {
+        // The client sent neither a body nor a length: add none either.
+        Some(0) if !headers.contains_key(CONTENT_LENGTH) => builder,
+        Some(length) => builder.header(CONTENT_LENGTH, length),
+        None => builder.header(TRANSFER_ENCODING, "chunked"),
+    };
+    if length != Some(0) {
+        builder = builder.body(reqwest::Body::wrap_stream(body.into_data_stream()));
+    }
 
-    let request = match builder.body(body).build() {
+    let request = match builder.build() {
         Ok(request) => request,
         Err(_) => return bad_gateway(),
     };
@@ -359,15 +365,6 @@ async fn proxy_http_inner(
     let upstream = match state.inner.client.execute(request).await {
         Ok(upstream) => upstream,
         Err(err) => {
-            // A request body over the 100 MiB cap fails the stream: the
-            // client gets the same 413 the buffering version returned.
-            if error_chain_contains::<http_body_util::LengthLimitError>(&err) {
-                return (
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body exceeds the 100 MiB limit",
-                )
-                    .into_response();
-            }
             tracing::warn!(node = %node, target = %target, "upstream request failed: {err}");
             // Only an upstream *connect* error (connection refused, connect
             // timeout, unreachable — `reqwest::Error::is_connect`) means the
@@ -391,7 +388,13 @@ async fn proxy_http_inner(
     // ProxyBackend: only 200 responses are cached). The body is consumed
     // here, so this branch must always return.
     if is_cached && upstream.status() == StatusCode::OK {
-        let body = upstream.bytes().await.unwrap_or_default();
+        let body = match upstream.bytes().await {
+            Ok(body) => body,
+            Err(err) => {
+                tracing::warn!(node = %node, target = %target, "upstream response failed: {err}");
+                return bad_gateway();
+            }
+        };
         let text = String::from_utf8_lossy(&body).to_string();
         state
             .inner
@@ -409,8 +412,9 @@ async fn proxy_http_inner(
 
     // Stream the response back; the guard inside the stream wrapper finishes
     // the request when the body stream ends or is dropped (client abort,
-    // upstream error). Content-length is dropped: the client stack frames
-    // the stream itself (Python strips it for the same reason).
+    // upstream error). The upstream's Content-Length is kept (also for HEAD):
+    // the body passes through unchanged, and hyper already dropped the header
+    // when the upstream sent Transfer-Encoding as well.
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut response = Response::builder().status(status);
@@ -445,71 +449,9 @@ fn is_excluded_request_header(name: &HeaderName, headers: &HeaderMap) -> bool {
     connection_tokens(headers).contains(name)
 }
 
-/// The request body as a stream of byte chunks for `reqwest::Body::wrap_stream`:
-/// the body is length-limited to the 100 MiB cap, and a body over the cap
-/// fails the stream with `LengthLimitError` (the caller maps that to 413).
-/// Trailer frames carry no body bytes and are skipped.
-fn request_body_stream(body: axum::body::Body) -> RequestBodyStream {
-    RequestBodyStream {
-        inner: http_body_util::BodyStream::new(http_body_util::Limited::new(body, MAX_BODY_BYTES)),
-    }
-}
-
-struct RequestBodyStream {
-    inner: http_body_util::BodyStream<http_body_util::Limited<axum::body::Body>>,
-}
-
-// The wrapped stream is Unpin, so this one is too.
-impl Unpin for RequestBodyStream {}
-
-// `futures_util` blankets `Stream<Item = Result<T, E>>` into `TryStream`,
-// which is what `reqwest::Body::wrap_stream` takes in 0.13. The boxed error
-// is what `http_body_util::Limited` yields (including `LengthLimitError`,
-// mapped to 413 by the caller).
-impl futures_util::Stream for RequestBodyStream {
-    type Item = Result<axum::body::Bytes, Box<dyn std::error::Error + Send + Sync>>;
-
-    fn poll_next(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        loop {
-            match std::pin::Pin::new(&mut this.inner).poll_next(cx) {
-                std::task::Poll::Pending => return std::task::Poll::Pending,
-                std::task::Poll::Ready(None) => return std::task::Poll::Ready(None),
-                std::task::Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
-                    Ok(data) => return std::task::Poll::Ready(Some(Ok(data))),
-                    // Trailer frames carry no body bytes; skip them.
-                    Err(_) => continue,
-                },
-                std::task::Poll::Ready(Some(Err(err))) => {
-                    return std::task::Poll::Ready(Some(Err(err)))
-                }
-            }
-        }
-    }
-}
-
-/// Whether any error in `err`'s source chain is of type `T`.
-fn error_chain_contains<T: std::error::Error + 'static>(
-    err: &(dyn std::error::Error + 'static),
-) -> bool {
-    let mut current = Some(err);
-    while let Some(err) = current {
-        if err.downcast_ref::<T>().is_some() {
-            return true;
-        }
-        current = err.source();
-    }
-    false
-}
-
 fn is_excluded_response_header(name: &HeaderName, connection_tokens: &HashSet<String>) -> bool {
     let name = name.as_str();
-    HOP_BY_HOP_HEADERS.contains(&name)
-        || name == "content-length"
-        || connection_tokens.contains(name)
+    HOP_BY_HOP_HEADERS.contains(&name) || connection_tokens.contains(name)
 }
 
 fn connection_tokens(headers: &HeaderMap) -> HashSet<String> {
@@ -730,7 +672,7 @@ async fn proxy_websocket_inner(
     // Connect upstream before finalizing the upgrade: a dead upstream must
     // answer 502, not a broken WebSocket handshake.
     let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-        .max_message_size(Some(MAX_BODY_BYTES));
+        .max_message_size(Some(MAX_WS_MESSAGE_BYTES));
     let (upstream, handshake) = match tokio_tungstenite::connect_async_with_config(
         request,
         Some(config),
@@ -758,13 +700,13 @@ async fn proxy_websocket_inner(
         // directly instead.
         Some(protocol) => match HeaderValue::from_str(&protocol) {
             Ok(header) => {
-                let mut upgrade = upgrade.max_message_size(MAX_BODY_BYTES);
+                let mut upgrade = upgrade.max_message_size(MAX_WS_MESSAGE_BYTES);
                 upgrade.set_selected_protocol(header);
                 upgrade
             }
-            Err(_) => upgrade.max_message_size(MAX_BODY_BYTES),
+            Err(_) => upgrade.max_message_size(MAX_WS_MESSAGE_BYTES),
         },
-        None => upgrade.max_message_size(MAX_BODY_BYTES),
+        None => upgrade.max_message_size(MAX_WS_MESSAGE_BYTES),
     };
     // The guard moves into the upgrade closure and from there into the relay
     // task: the request finishes when the relay ends, when a side aborts
@@ -995,6 +937,35 @@ mod tests {
             response.text().await.unwrap(),
             "Unknown host: missing.example"
         );
+    }
+
+    #[tokio::test]
+    async fn catch_all_host_is_matched_last() {
+        const NAMED: &str = "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nnamed";
+        const ANY: &str = "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nany";
+        for (host, expected) in [("app.example", "named"), ("10.0.0.1:11434", "any")] {
+            let (any, _seen) = raw_upstream("\r\n\r\n", ANY).await;
+            let (named, _seen) = raw_upstream("\r\n\r\n", NAMED).await;
+            let catch_all = HostRouteConfig {
+                hostname: CATCH_ALL_HOST.to_string(),
+                ..host_config(any)
+            };
+            let node = Node::with_fns(node_config(), wake_ok, always_ready);
+            let (base, _state) = start_trigger(
+                WakeMode::Blocking,
+                node,
+                vec![catch_all, host_config(named)],
+                vec![],
+            )
+            .await;
+            let response = test_client()
+                .get(base)
+                .header("host", host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.text().await.unwrap(), expected, "{host}");
+        }
     }
 
     #[test]
@@ -1356,6 +1327,84 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn cached_paths_neither_wake_the_node_nor_count_as_activity() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for mode in [WakeMode::Blocking, WakeMode::WakePage] {
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let counter = wakes.clone();
+            let node = Node::with_fns(
+                node_config(),
+                move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(std::future::pending::<Result<(), String>>())
+                },
+                always_ready,
+            );
+            let (base, state) = start_trigger(
+                mode.clone(),
+                node,
+                vec![host_config("127.0.0.1:1".to_string())],
+                vec!["/api/tags".to_string()],
+            )
+            .await;
+            state
+                .inner
+                .cache
+                .lock()
+                .unwrap()
+                .insert("/api/tags".to_string(), "default".to_string());
+
+            let response = test_client()
+                .get(format!("{base}/api/tags"))
+                .header("host", "app.example")
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .expect("the cache answers at once");
+            assert_eq!(response.text().await.unwrap(), "default", "{mode:?}");
+            // Let a wrongly spawned wake run before counting.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(wakes.load(Ordering::SeqCst), 0, "{mode:?}");
+            assert_eq!(state.inner.node.phase(), Phase::Sleeping, "{mode:?}");
+            assert_eq!(state.inner.activity.last_activity("desktop"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_paths_are_refreshed_from_a_ready_node_only_by_complete_answers() {
+        for (upstream_response, status, cached) in [
+            ("content-length: 5\r\n\r\nfresh", 200, "fresh"),
+            // Cut off mid-body: must not replace the cached answer.
+            ("content-length: 9\r\n\r\nfresh", 502, "old"),
+        ] {
+            let raw: &'static str = format!("HTTP/1.1 200 OK\r\n{upstream_response}").leak();
+            let (target, seen) = raw_upstream("\r\n\r\n", raw).await;
+            let node = Node::with_fns(node_config(), wake_ok, always_ready);
+            node.wake().await.unwrap();
+            let (base, state) = start_trigger(
+                WakeMode::Blocking,
+                node,
+                vec![host_config(target)],
+                vec!["/api/tags".to_string()],
+            )
+            .await;
+            let cache = || state.inner.cache.lock().unwrap();
+            cache().insert("/api/tags".to_string(), "old".to_string());
+
+            let response = test_client()
+                .get(format!("{base}/api/tags"))
+                .header("host", "app.example")
+                .header("accept-encoding", "gzip")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(cache()["/api/tags"], cached);
+            assert!(!seen.await.unwrap().contains("accept-encoding"));
+        }
     }
 
     #[tokio::test]
@@ -2001,22 +2050,154 @@ mod tests {
         assert_eq!(body, "/real/path?q=1");
     }
 
+    /// A one-request upstream that records the raw request up to `until` and
+    /// answers with `response`, so tests see the exact framing.
+    async fn raw_upstream(
+        until: &'static str,
+        response: &'static str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut seen = String::new();
+            while !seen.ends_with(until) {
+                let mut buf = [0u8; 1024];
+                let read = stream.read(&mut buf).await.unwrap();
+                assert!(read > 0, "connection ended early: {seen:?}");
+                seen.push_str(std::str::from_utf8(&buf[..read]).unwrap());
+            }
+            stream.write_all(response.as_bytes()).await.unwrap();
+            seen
+        });
+        (addr, seen)
+    }
+
+    /// Send raw request bytes through a trigger for `target`; returns the raw
+    /// response (the request must ask for `Connection: close`).
+    async fn raw_exchange(target: String, request: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (base, _state) =
+            start_trigger(WakeMode::Blocking, node, vec![host_config(target)], vec![]).await;
+        let mut stream = tokio::net::TcpStream::connect(base.strip_prefix("http://").unwrap())
+            .await
+            .unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            stream.read_to_string(&mut response),
+        )
+        .await
+        .expect("the response must end")
+        .unwrap();
+        response
+    }
+
     #[tokio::test]
-    async fn oversized_content_length_is_a_413_before_the_upstream_is_contacted() {
-        // A request announcing a body over the 100 MiB cap must be rejected
-        // with 413 before anything else happens: no wake, no upstream
-        // contact. The fake upstream records every request it sees; it must
-        // only ever see the at-cap request below.
-        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let seen_server = seen.clone();
+    async fn request_framing_is_forwarded_with_exactly_one_length() {
+        const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+        const CHUNKED: &str = "8\r\npayload!\r\n0\r\n\r\n";
+        // (method, client framing, body, expected header or none)
+        for (method, framing, body, expected) in [
+            ("POST", "content-length: 8", "payload!", "content-length: 8"),
+            // Naming the length as hop-by-hop must not unframe the body.
+            (
+                "POST",
+                "content-length: 8\r\nconnection: content-length",
+                "payload!",
+                "content-length: 8",
+            ),
+            (
+                "POST",
+                "transfer-encoding: chunked",
+                CHUNKED,
+                "transfer-encoding: chunked",
+            ),
+            (
+                "GET",
+                "transfer-encoding: chunked",
+                CHUNKED,
+                "transfer-encoding: chunked",
+            ),
+            // Smuggling attempt: both headers, disagreeing on the length.
+            (
+                "POST",
+                "content-length: 3\r\ntransfer-encoding: chunked",
+                CHUNKED,
+                "transfer-encoding: chunked",
+            ),
+            ("POST", "content-length: 0", "", "content-length: 0"),
+            ("GET", "x-app: 1", "", ""),
+        ] {
+            let until = if body.is_empty() { "\r\n\r\n" } else { body };
+            let (target, seen) = raw_upstream(until, OK).await;
+            let request = format!(
+                "{method} /x HTTP/1.1\r\nhost: app.example\r\nconnection: close\r\n{framing}\r\n\r\n{body}"
+            );
+            let response = raw_exchange(target, &request).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            let seen = seen.await.unwrap().to_ascii_lowercase();
+            let (head, seen_body) = seen.split_once("\r\n\r\n").unwrap();
+            let lengths: Vec<&str> = head
+                .lines()
+                .filter(|line| {
+                    line.starts_with("content-length") || line.starts_with("transfer-encoding")
+                })
+                .collect();
+            assert_eq!(lengths.join(","), expected, "{method} {framing:?}: {head}");
+            assert_eq!(seen_body, body);
+        }
+    }
+
+    #[tokio::test]
+    async fn response_content_length_is_kept_when_it_describes_the_body() {
+        for (method, upstream_response, length, body) in [
+            ("GET", "200 OK\r\ncontent-length: 5\r\n\r\nhello", Some("5"), "hello"),
+            ("HEAD", "200 OK\r\ncontent-length: 5\r\n\r\n", Some("5"), ""),
+            ("GET", "304 Not Modified\r\ncontent-length: 5\r\n\r\n", Some("5"), ""),
+            // Transfer-Encoding wins; the bogus length must not get through.
+            (
+                "GET",
+                "200 OK\r\ncontent-length: 2\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                None,
+                "5\r\nhello\r\n0\r\n\r\n",
+            ),
+        ] {
+            let raw: &'static str = format!("HTTP/1.1 {upstream_response}").leak();
+            let (target, _seen) = raw_upstream("\r\n\r\n", raw).await;
+            let request =
+                format!("{method} /x HTTP/1.1\r\nhost: app.example\r\nconnection: close\r\n\r\n");
+            let response = raw_exchange(target, &request).await;
+            let (head, seen_body) = response.split_once("\r\n\r\n").unwrap();
+            let seen_length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "));
+            assert_eq!(seen_length, length, "{method} {upstream_response:?}: {head}");
+            assert_eq!(seen_body, body);
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_over_100_mib_is_streamed() {
+        // The client holds back everything after the first chunk until the
+        // upstream has seen it: a buffering proxy would never get there.
+        const CHUNK: usize = 1024 * 1024;
+        const CHUNKS: usize = 101;
+        let first_seen = Arc::new(tokio::sync::Notify::new());
+        let notify = first_seen.clone();
         let upstream = axum::Router::new().fallback(move |req: axum::extract::Request| {
-            let seen_server = seen_server.clone();
+            let notify = notify.clone();
             async move {
-                seen_server
-                    .lock()
-                    .unwrap()
-                    .push(req.uri().path().to_string());
-                "proxied"
+                let mut body = req.into_body().into_data_stream();
+                let mut total = 0;
+                while let Some(chunk) = body.next().await {
+                    total += chunk.unwrap().len();
+                    notify.notify_one();
+                }
+                total.to_string()
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2024,9 +2205,8 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(listener, upstream).await.unwrap();
         });
-
         let node = Node::with_fns(node_config(), wake_ok, always_ready);
-        let (_base, state) = start_trigger(
+        let (base, _state) = start_trigger(
             WakeMode::Blocking,
             node,
             vec![host_config(addr.to_string())],
@@ -2034,104 +2214,27 @@ mod tests {
         )
         .await;
 
-        // One byte over the cap: rejected before the wake flow and before
-        // any connect (the body is never read, so an empty body is fine).
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri("/upload")
+        let body = futures_util::stream::unfold(0, move |index| {
+            let first_seen = first_seen.clone();
+            async move {
+                if index == 1 {
+                    first_seen.notified().await;
+                }
+                (index < CHUNKS).then(|| (Ok::<_, std::io::Error>(vec![0u8; CHUNK]), index + 1))
+            }
+        });
+        let request = test_client()
+            .post(format!("{base}/upload"))
             .header("host", "app.example")
-            .header(
-                axum::http::header::CONTENT_LENGTH,
-                (MAX_BODY_BYTES as u64 + 1).to_string(),
-            )
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let response = handle(State(state.clone()), request).await;
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .header("content-length", (CHUNK * CHUNKS).to_string())
+            .body(reqwest::Body::wrap_stream(body))
+            .send();
+        let response = tokio::time::timeout(Duration::from_secs(60), request)
             .await
+            .expect("the body must be streamed, not buffered")
             .unwrap();
-        assert_eq!(body, "request body exceeds the 100 MiB limit");
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "the oversized request must never reach the upstream"
-        );
-        // The wake flow did not run either: the node is still asleep.
-        assert_eq!(state.inner.node.phase(), Phase::Sleeping);
-
-        // Exactly the cap is not over it: the request is proxied.
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri("/upload")
-            .header("host", "app.example")
-            .header(
-                axum::http::header::CONTENT_LENGTH,
-                MAX_BODY_BYTES.to_string(),
-            )
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let response = handle(State(state.clone()), request).await;
         assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 1024)
-            .await
-            .unwrap();
-        assert_eq!(body, "proxied");
-        assert_eq!(*seen.lock().unwrap(), vec!["/upload".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn request_body_stream_fails_over_the_length_limit() {
-        // The stream adapter enforces the byte cap: a body over the limit
-        // fails with the length-limit error (the proxy maps that to 413).
-        use futures_util::StreamExt;
-        let chunks = vec![
-            Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![1u8; 64])),
-            Ok(axum::body::Bytes::from(vec![2u8; 64])),
-        ];
-        let body = axum::body::Body::from_stream(futures_util::stream::iter(chunks));
-        let mut stream = RequestBodyStream {
-            inner: http_body_util::BodyStream::new(http_body_util::Limited::new(body, 100)),
-        };
-        // The first chunk fits under the limit ...
-        let first = stream.next().await.unwrap().unwrap();
-        assert_eq!(first.len(), 64);
-        // ... the second would exceed it.
-        let err = stream.next().await.unwrap().unwrap_err();
-        assert!(
-            err.downcast_ref::<http_body_util::LengthLimitError>()
-                .is_some(),
-            "{err:?}"
-        );
-    }
-
-    #[test]
-    fn error_chain_finds_nested_errors() {
-        #[derive(Debug)]
-        struct Leaf(&'static str);
-        impl std::fmt::Display for Leaf {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "leaf: {}", self.0)
-            }
-        }
-        impl std::error::Error for Leaf {}
-
-        #[derive(Debug)]
-        struct Wrapper(Box<dyn std::error::Error + Send + Sync>);
-        impl std::fmt::Display for Wrapper {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "wrapper: {}", self.0)
-            }
-        }
-        impl std::error::Error for Wrapper {
-            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-                Some(&*self.0)
-            }
-        }
-
-        let inner: Box<dyn std::error::Error + Send + Sync> = Box::new(Leaf("boom"));
-        let err = Wrapper(inner);
-        assert!(error_chain_contains::<Leaf>(&err));
-        assert!(!error_chain_contains::<std::io::Error>(&err));
+        assert_eq!(response.text().await.unwrap(), (CHUNK * CHUNKS).to_string());
     }
 
     #[tokio::test]

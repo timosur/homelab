@@ -63,18 +63,8 @@ data:
           listen: "0.0.0.0:11434"
           node: gpu
           wakeMode: blocking
-          # Any other Host header gets a 404: list every name a client uses.
           hosts:
-            - hostname: ollama-service.wol-proxy.svc.cluster.local
-              target: "192.168.2.47:11434"
-            - hostname: ollama-service.wol-proxy.svc
-              target: "192.168.2.47:11434"
-            - hostname: ollama-service.wol-proxy
-              target: "192.168.2.47:11434"
-            - hostname: ollama-service
-              target: "192.168.2.47:11434"
-            # kubectl port-forward
-            - hostname: localhost
+            - hostname: "*"
               target: "192.168.2.47:11434"
           cachedPaths:
             - /api/tags
@@ -97,8 +87,7 @@ data:
               pathRoutes:
                 - prefix: /api/
                   target: "vinyl-backend.vinyl-manager.svc.cluster.local:8000"
-          # The binary reads this key in snake_case.
-          wake_page:
+          wakePage:
             lang: de
             title: "Desktop-Node wird hochgefahren…"
             text: "WoL-Paket gesendet. Bitte warten."

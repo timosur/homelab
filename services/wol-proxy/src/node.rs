@@ -215,6 +215,33 @@ impl Node {
         (self.inner.ready)(Arc::new(self.inner.config.clone())).await
     }
 
+    /// At process start: a node that is already up counts as `Ready`, so the
+    /// first requests do not treat it as asleep. Never sends packets.
+    pub async fn detect_ready(&self) {
+        if !self.has_checks() || !self.check_ready().await {
+            return;
+        }
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if matches!(*state, InnerState::Sleeping) && !self.inner.must_send.load(Ordering::SeqCst) {
+            *state = InnerState::Ready;
+            drop(state);
+            metrics::set_phase(self.name(), 2);
+        }
+    }
+
+    /// Without a check, "ready" only means that a packet was sent.
+    fn has_checks(&self) -> bool {
+        self.inner
+            .config
+            .ready
+            .as_ref()
+            .is_some_and(|ready| ready.tcp.is_some() || ready.kubernetes_node_ready == Some(true))
+    }
+
     /// Force the node back to `Sleeping`. Triggers call this when they saw
     /// the node go away from outside; an in-flight wake is left alone. The
     /// next wake sends packets even when the node still seems ready.
@@ -296,12 +323,8 @@ impl Node {
         let timeout = std::time::Duration::from_secs(self.inner.config.wake_timeout_seconds);
         let run = async {
             let config = Arc::new(self.inner.config.clone());
-            // Without a check, "ready" only means that a packet was sent.
-            let has_checks = config.ready.as_ref().is_some_and(|ready| {
-                ready.tcp.is_some() || ready.kubernetes_node_ready == Some(true)
-            });
             let must_send = &self.inner.must_send;
-            if has_checks
+            if self.has_checks()
                 && !must_send.load(Ordering::SeqCst)
                 && (self.inner.ready)(config.clone()).await
                 // It may have been marked asleep during the check.
@@ -657,6 +680,18 @@ mod tests {
         node.wake().await.unwrap();
         assert_eq!(node.phase(), Phase::Ready);
         assert_eq!(sends.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_is_up_at_start_is_detected_without_a_packet() {
+        let (node, sends) = healthy_node_without_relay();
+        node.detect_ready().await;
+        assert_eq!(node.phase(), Phase::Ready);
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+        // A suspended host that still answers is not mistaken for ready.
+        node.mark_asleep();
+        node.detect_ready().await;
+        assert_eq!(node.phase(), Phase::Sleeping);
     }
 
     #[tokio::test]

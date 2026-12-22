@@ -12,7 +12,6 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 constant_time_eq = "0.6"
 futures-util = "0.3"
-http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["http1", "server", "service", "tokio"] }
 # The Kubernetes client (stage 4: the Lease leader election and the
 # ConfigMap interlock). Only the client, the runtime and the rustls TLS —

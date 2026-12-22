@@ -7,8 +7,8 @@ step 2.
 
 ## 1. Preconditions
 
-1. The image contains the admission server and these two fixes. Without them the cutover breaks
-   callers:
+1. The image is built from a commit with the admission server and these two fixes. Without them the
+   cutover breaks callers:
    - The HTTP trigger forwards `Content-Length`. Otherwise Paperless (Django) sees every upload and
      every JSON write as empty.
    - A `GET` on a `cachedPaths` entry answers from the cache while the node sleeps. Otherwise every
@@ -106,10 +106,9 @@ Then, in this order:
    version never writes these two; Python refuses to start coordinating when one is not 0.
 2. Revert the cutover commit (image and configuration together) and sync. Keep the ConfigMap as it is:
    `epoch` is the highest epoch of all nodes, and Python continues above it. Never lower it.
-3. **Before the next cutover**, with the Deployment at 0 replicas, remove the old node keys. Python
-   raised only `epoch`, so the epochs in these keys are stale and the power guards would refuse them:
+3. The Python config from before the cutover (`91673f3`) lists `homelab-gpu` in `sandboxPool`. The
+   existing entries in `workspace_records` name only the desktop, so Python would refuse them and stay
+   in `releasing`. Remove `sandboxPool` and the `gpu` entry in `sshTargets` in the revert, or first make
+   sure that no existing task will be started again.
 
-   ```bash
-   kubectl -n wol-proxy patch cm dark-factory-interlock --type=json -p \
-     '[{"op":"remove","path":"/data/node.desktop"},{"op":"remove","path":"/data/node.gpu"}]'
-   ```
+A later cutover needs no cleanup: the Rust version continues above the higher epoch.

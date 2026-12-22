@@ -2999,7 +2999,6 @@ dependencies = [
  "clap",
  "constant_time_eq",
  "futures-util",
- "http-body-util",
  "hyper-util",
  "k8s-openapi",
  "kube",
