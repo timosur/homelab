@@ -1057,6 +1057,7 @@ pub(crate) mod testing {
     pub struct FakeKube {
         pub answers: Mutex<HashMap<String, Result<Value, ApiError>>>,
         pub gets: Mutex<Vec<String>>,
+        pub get_delay: Mutex<Duration>,
         pub patches: Mutex<Vec<(String, Value)>>,
         pub patch_error: Mutex<Option<ApiError>>,
     }
@@ -1091,7 +1092,11 @@ pub(crate) mod testing {
             self.gets.lock().unwrap().push(path.to_string());
             let answer = self.answers.lock().unwrap().get(path).cloned();
             let answer = answer.unwrap_or_else(|| Err(ApiError::Status(404, format!("no {path}"))));
-            Box::pin(async move { answer })
+            let delay = *self.get_delay.lock().unwrap();
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                answer
+            })
         }
         fn patch(&self, path: &str, patch: Value) -> BoxFuture<'static, Result<(), ApiError>> {
             self.patches.lock().unwrap().push((path.to_string(), patch));

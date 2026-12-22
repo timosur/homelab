@@ -4,8 +4,9 @@
 //! `/mutate` adds the scheduling gate to every new pod and the single-pod
 //! access mode to every task claim. `/validate` enforces both, lets only the
 //! wake controller remove the gate, and allows a binding only for an ungated
-//! pod with a reserved workspace. A review that cannot be decided is an HTTP
-//! error, which the API server treats as a denial (`failurePolicy: Fail`).
+//! pod with a reserved workspace. A review that cannot be decided in time is
+//! denied: a definite answer, unlike the HTTP error for an unreadable review or
+//! the API server's own timeout, which both fail the request with a 500.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -36,7 +37,11 @@ use crate::workspace::{
 const CONTROLLER: &str = "system:serviceaccount:wol-proxy:wol-proxy";
 const MAX_BODY: usize = 1024 * 1024;
 const TLS_RELOAD: Duration = Duration::from_secs(300);
+/// Shorter than the `timeoutSeconds` of the webhook configurations (5).
+const REVIEW_TIMEOUT: Duration = Duration::from_secs(3);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+const UNDECIDED: &str = "the admission checks are unavailable; try again";
 
 /// `Ok`: allowed, with the JSON patch operations (none: unchanged).
 /// `Err`: denied with this message.
@@ -365,17 +370,19 @@ async fn review(gate: &SandboxGate, body: &Value, mutate: bool) -> Result<Value,
 }
 
 async fn handle(gate: &SandboxGate, body: &[u8], mutate: bool) -> Response {
-    let outcome = match serde_json::from_slice(body) {
-        Ok(body) => review(gate, &body, mutate).await,
-        Err(err) => Err(err.to_string()),
+    let body: Value = serde_json::from_slice(body).unwrap_or_default();
+    let outcome = tokio::time::timeout(REVIEW_TIMEOUT, review(gate, &body, mutate))
+        .await
+        .unwrap_or_else(|_| Err("timed out".to_string()));
+    let err = match outcome {
+        Ok(review) => return Json(review).into_response(),
+        Err(err) => err,
     };
-    match outcome {
-        Ok(review) => Json(review).into_response(),
-        Err(err) => {
-            // HTTP failure is fail-closed.
-            tracing::warn!("cannot decide an admission review: {err}");
-            (StatusCode::BAD_REQUEST, "invalid admission review").into_response()
-        }
+    tracing::warn!("cannot decide an admission review: {err}");
+    match body["request"]["uid"].as_str() {
+        Some(uid) => Json(respond(uid, Err(UNDECIDED))).into_response(),
+        // HTTP failure is fail-closed too.
+        None => (StatusCode::BAD_REQUEST, "invalid admission review").into_response(),
     }
 }
 
@@ -928,8 +935,8 @@ mod tests {
         );
         harness.kube.fail(PODS, ApiError::Other("down".to_string()));
         assert_eq!(
-            post_review(&harness, &delete(claim.clone()), false).await,
-            Err(StatusCode::BAD_REQUEST)
+            message(&harness, &delete(claim.clone()), false).await,
+            UNDECIDED
         );
         // Without a configured actor nobody may delete, not even "".
         let harness = harness_with(AdmissionSettings {
@@ -1030,15 +1037,12 @@ mod tests {
         assert!(allowed(&harness, &binding("pod-uid"), false).await);
         assert_eq!(*harness.store.writes.lock().unwrap(), writes);
 
-        // The API is down: both reviews are HTTP errors.
+        // The API is down: both reviews are denied.
         harness
             .kube
             .fail(CLAIM, ApiError::Other("down".to_string()));
         for body in [release(CONTROLLER), binding("pod-uid")] {
-            assert_eq!(
-                post_review(&harness, &body, false).await,
-                Err(StatusCode::BAD_REQUEST)
-            );
+            assert_eq!(message(&harness, &body, false).await, UNDECIDED);
         }
         harness.kube.set(CLAIM, fixtures().1);
 
@@ -1050,6 +1054,36 @@ mod tests {
         harness.kube.set_pod(&released(&next));
         assert!(!allowed(&harness, &binding("pod-uid"), false).await);
         assert!(allowed(&harness, &binding("replacement-pod"), false).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_api_denies_before_the_webhook_times_out() {
+        let harness = harness();
+        let (pod, claim) = fixtures();
+        let gates = harness.gate.release_gates(3, "coordinator", "anchor");
+        gates.await.unwrap();
+        harness.kube.set_pod(&released(&pod));
+        // Every single call is fast enough, all of them together are not.
+        *harness.kube.get_delay.lock().unwrap() = Duration::from_secs(2);
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            message(&harness, &binding("pod-uid"), false).await,
+            UNDECIDED
+        );
+        assert_eq!(start.elapsed(), REVIEW_TIMEOUT);
+
+        *harness.kube.get_delay.lock().unwrap() = Duration::from_secs(4);
+        let release = pod_request("UPDATE", released(&pod), pod.clone(), CONTROLLER);
+        let delete = request(
+            "persistentvolumeclaims",
+            "DELETE",
+            Value::Null,
+            claim,
+            DELETE_ACTOR,
+        );
+        for body in [release, delete] {
+            assert_eq!(message(&harness, &body, false).await, UNDECIDED);
+        }
     }
 
     // --- HTTPS ---
