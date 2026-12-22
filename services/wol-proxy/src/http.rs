@@ -12,8 +12,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use axum::body::HttpBody;
 use axum::extract::{FromRequestParts, Request, State};
-use axum::http::header::{CONTENT_TYPE, HOST, RETRY_AFTER, UPGRADE};
+use axum::http::header::{
+    CONTENT_LENGTH, CONTENT_TYPE, HOST, RETRY_AFTER, TRANSFER_ENCODING, UPGRADE,
+};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
@@ -33,8 +36,8 @@ pub const STATUS_PATH: &str = "/wol-proxy/status";
 pub const MAX_WS_MESSAGE_BYTES: usize = 100 * 1024 * 1024;
 
 /// Hop-by-hop headers stripped from proxied requests and responses, the
-/// `HOP_BY_HOP_HEADERS` set of `wol_proxy/proxy.py`. `host` and
-/// `content-length` are stripped separately: the client stack sets its own.
+/// `HOP_BY_HOP_HEADERS` set of `wol_proxy/proxy.py`. `host` and the request's
+/// `content-length` are handled separately (see `proxy_http_inner`).
 const HOP_BY_HOP_HEADERS: [&str; 9] = [
     "connection",
     "keep-alive",
@@ -313,7 +316,11 @@ async fn proxy_http_inner(
     let headers = req.headers().clone();
     let is_cached = method == Method::GET && state.inner.cached_paths.contains(path);
 
-    let body = reqwest::Body::wrap_stream(req.into_body().into_data_stream());
+    let body = req.into_body();
+    // The length comes from hyper's framing of the incoming body (which it
+    // enforces), never from the raw header: exactly one of `Content-Length`
+    // and `Transfer-Encoding` goes upstream, and it always matches the body.
+    let length = body.size_hint().exact();
 
     // The upstream URL is built from the request target's path and query
     // only: an absolute-form target must not drag its scheme and authority
@@ -327,8 +334,17 @@ async fn proxy_http_inner(
         }
         builder = builder.header(name.clone(), value.clone());
     }
+    builder = match length {
+        // The client sent neither a body nor a length: add none either.
+        Some(0) if !headers.contains_key(CONTENT_LENGTH) => builder,
+        Some(length) => builder.header(CONTENT_LENGTH, length),
+        None => builder.header(TRANSFER_ENCODING, "chunked"),
+    };
+    if length != Some(0) {
+        builder = builder.body(reqwest::Body::wrap_stream(body.into_data_stream()));
+    }
 
-    let request = match builder.body(body).build() {
+    let request = match builder.build() {
         Ok(request) => request,
         Err(_) => return bad_gateway(),
     };
@@ -377,8 +393,9 @@ async fn proxy_http_inner(
 
     // Stream the response back; the guard inside the stream wrapper finishes
     // the request when the body stream ends or is dropped (client abort,
-    // upstream error). Content-length is dropped: the client stack frames
-    // the stream itself (Python strips it for the same reason).
+    // upstream error). The upstream's Content-Length is kept (also for HEAD):
+    // the body passes through unchanged, and hyper already dropped the header
+    // when the upstream sent Transfer-Encoding as well.
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut response = Response::builder().status(status);
@@ -415,9 +432,7 @@ fn is_excluded_request_header(name: &HeaderName, headers: &HeaderMap) -> bool {
 
 fn is_excluded_response_header(name: &HeaderName, connection_tokens: &HashSet<String>) -> bool {
     let name = name.as_str();
-    HOP_BY_HOP_HEADERS.contains(&name)
-        || name == "content-length"
-        || connection_tokens.contains(name)
+    HOP_BY_HOP_HEADERS.contains(&name) || connection_tokens.contains(name)
 }
 
 fn connection_tokens(headers: &HeaderMap) -> HashSet<String> {
@@ -1868,6 +1883,136 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body, "/real/path?q=1");
+    }
+
+    /// A one-request upstream that records the raw request up to `until` and
+    /// answers with `response`, so tests see the exact framing.
+    async fn raw_upstream(
+        until: &'static str,
+        response: &'static str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut seen = String::new();
+            while !seen.ends_with(until) {
+                let mut buf = [0u8; 1024];
+                let read = stream.read(&mut buf).await.unwrap();
+                assert!(read > 0, "connection ended early: {seen:?}");
+                seen.push_str(std::str::from_utf8(&buf[..read]).unwrap());
+            }
+            stream.write_all(response.as_bytes()).await.unwrap();
+            seen
+        });
+        (addr, seen)
+    }
+
+    /// Send raw request bytes through a trigger for `target`; returns the raw
+    /// response (the request must ask for `Connection: close`).
+    async fn raw_exchange(target: String, request: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let node = Node::with_fns(node_config(), wake_ok, always_ready);
+        let (base, _state) =
+            start_trigger(WakeMode::Blocking, node, vec![host_config(target)], vec![]).await;
+        let mut stream = tokio::net::TcpStream::connect(base.strip_prefix("http://").unwrap())
+            .await
+            .unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            stream.read_to_string(&mut response),
+        )
+        .await
+        .expect("the response must end")
+        .unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn request_framing_is_forwarded_with_exactly_one_length() {
+        const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+        const CHUNKED: &str = "8\r\npayload!\r\n0\r\n\r\n";
+        // (method, client framing, body, expected header or none)
+        for (method, framing, body, expected) in [
+            ("POST", "content-length: 8", "payload!", "content-length: 8"),
+            // Naming the length as hop-by-hop must not unframe the body.
+            (
+                "POST",
+                "content-length: 8\r\nconnection: content-length",
+                "payload!",
+                "content-length: 8",
+            ),
+            (
+                "POST",
+                "transfer-encoding: chunked",
+                CHUNKED,
+                "transfer-encoding: chunked",
+            ),
+            (
+                "GET",
+                "transfer-encoding: chunked",
+                CHUNKED,
+                "transfer-encoding: chunked",
+            ),
+            // Smuggling attempt: both headers, disagreeing on the length.
+            (
+                "POST",
+                "content-length: 3\r\ntransfer-encoding: chunked",
+                CHUNKED,
+                "transfer-encoding: chunked",
+            ),
+            ("POST", "content-length: 0", "", "content-length: 0"),
+            ("GET", "x-app: 1", "", ""),
+        ] {
+            let until = if body.is_empty() { "\r\n\r\n" } else { body };
+            let (target, seen) = raw_upstream(until, OK).await;
+            let request = format!(
+                "{method} /x HTTP/1.1\r\nhost: app.example\r\nconnection: close\r\n{framing}\r\n\r\n{body}"
+            );
+            let response = raw_exchange(target, &request).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            let seen = seen.await.unwrap().to_ascii_lowercase();
+            let (head, seen_body) = seen.split_once("\r\n\r\n").unwrap();
+            let lengths: Vec<&str> = head
+                .lines()
+                .filter(|line| {
+                    line.starts_with("content-length") || line.starts_with("transfer-encoding")
+                })
+                .collect();
+            assert_eq!(lengths.join(","), expected, "{method} {framing:?}: {head}");
+            assert_eq!(seen_body, body);
+        }
+    }
+
+    #[tokio::test]
+    async fn response_content_length_is_kept_when_it_describes_the_body() {
+        for (method, upstream_response, length, body) in [
+            ("GET", "200 OK\r\ncontent-length: 5\r\n\r\nhello", Some("5"), "hello"),
+            ("HEAD", "200 OK\r\ncontent-length: 5\r\n\r\n", Some("5"), ""),
+            ("GET", "304 Not Modified\r\ncontent-length: 5\r\n\r\n", Some("5"), ""),
+            // Transfer-Encoding wins; the bogus length must not get through.
+            (
+                "GET",
+                "200 OK\r\ncontent-length: 2\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                None,
+                "5\r\nhello\r\n0\r\n\r\n",
+            ),
+        ] {
+            let raw: &'static str = format!("HTTP/1.1 {upstream_response}").leak();
+            let (target, _seen) = raw_upstream("\r\n\r\n", raw).await;
+            let request =
+                format!("{method} /x HTTP/1.1\r\nhost: app.example\r\nconnection: close\r\n\r\n");
+            let response = raw_exchange(target, &request).await;
+            let (head, seen_body) = response.split_once("\r\n\r\n").unwrap();
+            let seen_length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "));
+            assert_eq!(seen_length, length, "{method} {upstream_response:?}: {head}");
+            assert_eq!(seen_body, body);
+        }
     }
 
     #[tokio::test]
