@@ -54,9 +54,3 @@ spec:
       allowedRoutes:
         namespaces:
           from: All
-    - name: ssh-dev-desktop
-      port: 2202
-      protocol: TCP
-      allowedRoutes:
-        namespaces:
-          from: All

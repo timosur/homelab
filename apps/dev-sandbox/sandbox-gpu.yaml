@@ -1,14 +1,9 @@
-# Persistent plain-SSH development sandbox on homelab-gpu.
+# Persistent plain-SSH development sandbox on homelab-gpu, the only dev sandbox.
+# It moved here from homelab-amd-desktop (2026-12-22): the desktop's data disk is
+# failing and its SSD half (/srv) was too small for Bazel, cargo and kind.
 #
-# UNVERIFIED on two counts:
-#  1. The node has been unreachable since 2026-12-12 (kubelet heartbeats
-#     stopped 09:25 UTC; WoL unanswered) and the spike never ran. See
-#     openspec/changes/replace-coder-with-ssh-dev-sandboxes/spike-findings.md.
-#  2. DEVIATION FROM THE NODE-DATA-DISK DESIGN: homelab-gpu has no managed
-#     /home data disk (home_mount_device exists only for homelab-amd-desktop
-#     in ansible/inventory.yml), so the sandbox home below sits on the node's
-#     root disk. Confirm free space on the GPU node's root filesystem before
-#     enabling this sandbox, and revisit if the node gains a data disk.
+# The hostPaths below are on the node's /home: a separate SanDisk 500 GB SSD (sdb,
+# mounted by the OS installer, not ansible-managed; SMART healthy on 2026-12-22).
 apiVersion: agents.x-k8s.io/v1beta1
 kind: Sandbox
 metadata:
@@ -17,15 +12,21 @@ metadata:
   labels:
     app.kubernetes.io/name: dev-sandbox
 spec:
+  # Recreate the sandbox pod after eviction instead of leaving a failed pod
+  # behind (the default Retain would block rescheduling on the same node).
   failedPodPolicy: Recreate
   operatingMode: Running
+  # hostPort is kubelet-routed; no cluster Service is needed.
   service: false
   podTemplate:
     metadata:
       labels:
         app.kubernetes.io/name: dev-sandbox
     spec:
-      runtimeClassName: kata-dark-factory
+      runtimeClassName: kata-dev-sandbox
+      # kubectl in the sandbox uses this account's projected token (rbac.yaml).
+      serviceAccountName: dev-gpu
+      automountServiceAccountToken: true
       nodeSelector:
         kubernetes.io/hostname: homelab-gpu
       tolerations:
@@ -55,20 +56,29 @@ spec:
           effect: NoExecute
       containers:
         - name: sshd
-          image: ghcr.io/timosur/homelab/dev-sandbox:sha-d29531ccb6acee35b02dcb703182eba49c022b12@sha256:602b51ec38f18c2e9bd4373b5df0d0e53c980ff96fd68877697b8e619e097c8c
+          image: ghcr.io/timosur/homelab/dev-sandbox:sha-dfe57c23a277e690b3145a431cac800fe369a388@sha256:ad6287271bfffa9451e2ac8a79b967554385f139e87686124d1eefd142120648
+          # Podman and kind inside the sandbox (entrypoint). Privileged reaches the
+          # Kata VM only: containerd runs kata with privileged_without_host_devices.
+          securityContext:
+            privileged: true
+          env:
+            - name: DEV_SANDBOX_CONTAINERS
+              value: "1"
           ports:
             - name: ssh
               containerPort: 22
+              # wol-proxy dials <nodeIP>:2222; the kubelet forwards it to sshd.
               hostPort: 2222
           resources:
             requests:
               cpu: 250m
               memory: 1Gi
-            # Node sizes are not recorded in the repo; these mirror the Dark Factory
-            # sandbox ceiling scaled for interactive dev work. Tune after the spike.
+            # homelab-gpu: 12 cores, ~15.6 GiB RAM. All cores (a CPU limit only
+            # throttles) and most memory for Rust/Bazel builds and kind; leaves room
+            # for the host, the Kata VM overhead and Ollama.
             limits:
-              cpu: "4"
-              memory: 8Gi
+              cpu: "12"
+              memory: 12Gi
           volumeMounts:
             - name: home
               mountPath: /home/dev
@@ -80,8 +90,10 @@ spec:
               mountPath: /etc/ssh/authorized_keys
             - name: host-keys
               mountPath: /etc/ssh/host-keys
+            - name: containers
+              mountPath: /var/lib/dev-sandbox/containers
       volumes:
-        # DEVIATION: root-disk path, see the note in this file's header.
+        # On /home (see the header). Survive sandbox recreation and node reboots.
         - name: home
           hostPath:
             path: /home/dev-sandbox/gpu
@@ -99,4 +111,10 @@ spec:
         - name: host-keys
           hostPath:
             path: /var/lib/dev-sandbox/ssh-host-keys
+            type: DirectoryOrCreate
+        # Holds storage.img, the ext4 image (sparse, 30G) the entrypoint loop-mounts
+        # as Podman storage.
+        - name: containers
+          hostPath:
+            path: /home/dev-sandbox/gpu-containers
             type: DirectoryOrCreate
