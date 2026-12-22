@@ -15,7 +15,7 @@ use std::time::Duration;
 use axum::body::HttpBody;
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::header::{
-    CONTENT_LENGTH, CONTENT_TYPE, HOST, RETRY_AFTER, TRANSFER_ENCODING, UPGRADE,
+    ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, RETRY_AFTER, TRANSFER_ENCODING, UPGRADE,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -159,33 +159,37 @@ async fn handle(State(state): State<TriggerState>, req: Request) -> Response {
         return (StatusCode::NOT_FOUND, format!("Unknown host: {host}")).into_response();
     };
 
-    // Wake handling, per the configured mode.
-    match state.inner.wake_mode {
-        WakeMode::Blocking => {
-            if let Err(err) = state.inner.node.wake().await {
-                state.inner.activity.touch(&state.node_name());
-                // A cached GET may still answer while the node is asleep.
-                if let Some(response) = cached_response(&state, req.method(), &path) {
-                    return response;
-                }
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!("Failed to wake node: {err}"),
-                )
-                    .into_response();
-            }
+    // UIs poll the cached paths: while the node is not ready they are answered
+    // from the cache at once, without a wake and without counting as activity.
+    if let Some(cached) = cached_response(&state, req.method(), &path) {
+        if !state.inner.node.ensure_ready().await {
+            return cached;
         }
-        WakeMode::WakePage => {
-            // `Ready` is not trusted blindly: `ensure_ready` re-checks the
-            // readiness at most once per window and falls back into the
-            // wake flow when the node went away. Not-ready answers with
-            // the wake flow; the wake itself is single-flight in `Node`.
-            if !state.inner.node.ensure_ready().await {
-                let node = state.inner.node.clone();
-                tokio::spawn(async move {
-                    let _ = node.wake().await;
-                });
-                return starting_response(&state, &req, &host);
+    } else {
+        // Wake handling, per the configured mode.
+        match state.inner.wake_mode {
+            WakeMode::Blocking => {
+                if let Err(err) = state.inner.node.wake().await {
+                    state.inner.activity.touch(&state.node_name());
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("Failed to wake node: {err}"),
+                    )
+                        .into_response();
+                }
+            }
+            WakeMode::WakePage => {
+                // `Ready` is not trusted blindly: `ensure_ready` re-checks the
+                // readiness at most once per window and falls back into the
+                // wake flow when the node went away. Not-ready answers with
+                // the wake flow; the wake itself is single-flight in `Node`.
+                if !state.inner.node.ensure_ready().await {
+                    let node = state.inner.node.clone();
+                    tokio::spawn(async move {
+                        let _ = node.wake().await;
+                    });
+                    return starting_response(&state, &req, &host);
+                }
             }
         }
     }
@@ -332,6 +336,10 @@ async fn proxy_http_inner(
         if is_excluded_request_header(name, &headers) {
             continue;
         }
+        // The cache keeps plain text and is served without Content-Encoding.
+        if is_cached && name == ACCEPT_ENCODING {
+            continue;
+        }
         builder = builder.header(name.clone(), value.clone());
     }
     builder = match length {
@@ -375,7 +383,13 @@ async fn proxy_http_inner(
     // ProxyBackend: only 200 responses are cached). The body is consumed
     // here, so this branch must always return.
     if is_cached && upstream.status() == StatusCode::OK {
-        let body = upstream.bytes().await.unwrap_or_default();
+        let body = match upstream.bytes().await {
+            Ok(body) => body,
+            Err(err) => {
+                tracing::warn!(node = %node, target = %target, "upstream response failed: {err}");
+                return bad_gateway();
+            }
+        };
         let text = String::from_utf8_lossy(&body).to_string();
         state
             .inner
@@ -1240,6 +1254,84 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn cached_paths_neither_wake_the_node_nor_count_as_activity() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for mode in [WakeMode::Blocking, WakeMode::WakePage] {
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let counter = wakes.clone();
+            let node = Node::with_fns(
+                node_config(),
+                move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(std::future::pending::<Result<(), String>>())
+                },
+                always_ready,
+            );
+            let (base, state) = start_trigger(
+                mode.clone(),
+                node,
+                vec![host_config("127.0.0.1:1".to_string())],
+                vec!["/api/tags".to_string()],
+            )
+            .await;
+            state
+                .inner
+                .cache
+                .lock()
+                .unwrap()
+                .insert("/api/tags".to_string(), "default".to_string());
+
+            let response = test_client()
+                .get(format!("{base}/api/tags"))
+                .header("host", "app.example")
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .expect("the cache answers at once");
+            assert_eq!(response.text().await.unwrap(), "default", "{mode:?}");
+            // Let a wrongly spawned wake run before counting.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(wakes.load(Ordering::SeqCst), 0, "{mode:?}");
+            assert_eq!(state.inner.node.phase(), Phase::Sleeping, "{mode:?}");
+            assert_eq!(state.inner.activity.last_activity("desktop"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_paths_are_refreshed_from_a_ready_node_only_by_complete_answers() {
+        for (upstream_response, status, cached) in [
+            ("content-length: 5\r\n\r\nfresh", 200, "fresh"),
+            // Cut off mid-body: must not replace the cached answer.
+            ("content-length: 9\r\n\r\nfresh", 502, "old"),
+        ] {
+            let raw: &'static str = format!("HTTP/1.1 200 OK\r\n{upstream_response}").leak();
+            let (target, seen) = raw_upstream("\r\n\r\n", raw).await;
+            let node = Node::with_fns(node_config(), wake_ok, always_ready);
+            node.wake().await.unwrap();
+            let (base, state) = start_trigger(
+                WakeMode::Blocking,
+                node,
+                vec![host_config(target)],
+                vec!["/api/tags".to_string()],
+            )
+            .await;
+            let cache = || state.inner.cache.lock().unwrap();
+            cache().insert("/api/tags".to_string(), "old".to_string());
+
+            let response = test_client()
+                .get(format!("{base}/api/tags"))
+                .header("host", "app.example")
+                .header("accept-encoding", "gzip")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(cache()["/api/tags"], cached);
+            assert!(!seen.await.unwrap().contains("accept-encoding"));
+        }
     }
 
     #[tokio::test]

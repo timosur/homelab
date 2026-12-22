@@ -83,8 +83,9 @@ triggers:
   `/wol-proxy/status` and reloads when the node is ready; other requests get
   `503` with `Retry-After: 5`.
 - `cachedPaths` — GET requests to these paths are served from the last
-  successful upstream response while the node is asleep, seeded from
-  `cachedPathDefaults`.
+  successful upstream response while the node is not ready, seeded from
+  `cachedPathDefaults`. These answers never wake the node and do not count as
+  activity; once the node is ready the requests are proxied and do count.
 - WebSocket requests are relayed with subprotocol negotiation; hop-by-hop
   headers are stripped in both directions. Request and response bodies are
   streamed without a size limit; WebSocket messages are capped at 100 MiB.
