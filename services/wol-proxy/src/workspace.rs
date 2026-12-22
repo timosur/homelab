@@ -111,7 +111,11 @@ pub enum ReleaseError {
     /// workspace still exists; every other gate is released. Try again later.
     #[error("previous workspace pod still exists")]
     Busy,
-    /// Definitely stopped: no gate request is in flight.
+    /// At least one gate stays closed because of its own pod or workspace;
+    /// every other gate is released.
+    #[error("cannot release {0}")]
+    PodRejected(String),
+    /// The whole release definitely stopped: no gate request is in flight.
     #[error("gate release rejected: {0}")]
     Rejected(String),
     /// A gate request may still be applied: the `releasing` phase must stay.
@@ -125,7 +129,7 @@ impl ReleaseError {
             ApiError::Status(code, _)
                 if (400..500).contains(&code) && code != 408 && code != 429 =>
             {
-                ReleaseError::Rejected(err.to_string())
+                ReleaseError::PodRejected(err.to_string())
             }
             _ => ReleaseError::Uncertain(err.to_string()),
         }
@@ -721,67 +725,81 @@ impl SandboxGate {
         }
         let token = format!("{epoch}:{owner}:{anchor}");
         let deadline = Instant::now() + RELEASE_TIMEOUT;
-        let mut busy = false;
+        let (mut busy, mut pod_rejected) = (false, None);
         for pod in self.factory_pods().await.map_err(ReleaseError::Rejected)? {
-            let (Some(meta), Some(spec)) = (
-                optional_object(&pod, "metadata").filter(|_| pod.is_object()),
-                optional_object(&pod, "spec"),
-            ) else {
-                return Err(rejected("invalid Kubernetes pod"));
-            };
-            if is_set(meta, "deletionTimestamp") {
-                continue;
-            }
-            let gates = optional_list(spec, "schedulingGates")
-                .ok_or_else(|| rejected("invalid pod scheduling gates"))?;
-            let Some(index) = gates.iter().position(|gate| field_is(gate, "name", GATE)) else {
-                continue;
-            };
-            let (Some(name), Some(uid), Some(version)) = (
-                non_empty(meta, "name"),
-                non_empty(meta, "uid"),
-                non_empty(meta, "resourceVersion"),
-            ) else {
-                return Err(rejected("pod identity is incomplete"));
-            };
-            let annotate = match meta.get("annotations") {
-                None => json!({"op": "add", "path": "/metadata/annotations",
-                               "value": {RELEASE_TOKEN: token}}),
-                Some(annotations) if annotations.is_object() => json!({
-                    "op": "add",
-                    "path": format!("/metadata/annotations/{}", RELEASE_TOKEN.replace('/', "~1")),
-                    "value": token,
-                }),
-                Some(_) => return Err(rejected("invalid pod annotations")),
-            };
-            let reserved = tokio::time::timeout_at(deadline, self.reserve(&pod, &token)).await;
-            if Instant::now() >= deadline {
-                return Err(rejected("the release takes too long"));
-            }
-            match reserved.unwrap_or(Err(ReleaseError::Busy)) {
-                // Leave this gate in place without starving unrelated tasks.
-                Err(ReleaseError::Busy) => {
-                    busy = true;
-                    continue;
+            // One closed gate must not starve unrelated tasks.
+            match self.release_pod(&pod, &token, deadline).await {
+                Err(ReleaseError::Busy) => busy = true,
+                Err(ReleaseError::PodRejected(reason)) => {
+                    let name = pod["metadata"]["name"].as_str().unwrap_or("unnamed");
+                    pod_rejected.get_or_insert_with(|| format!("{name}: {reason}"));
                 }
                 outcome => outcome?,
             }
-            let patch = json!([
-                {"op": "test", "path": "/metadata/uid", "value": uid},
-                {"op": "test", "path": "/metadata/resourceVersion", "value": version},
-                {"op": "test", "path": format!("/spec/schedulingGates/{index}/name"), "value": GATE},
-                annotate,
-                {"op": "remove", "path": format!("/spec/schedulingGates/{index}")},
-            ]);
-            timed(self.kube.patch(&self.pod_path(name), patch))
-                .await
-                .map_err(ReleaseError::from_patch)?;
         }
-        if busy {
-            Err(ReleaseError::Busy)
-        } else {
-            Ok(())
+        match pod_rejected {
+            Some(reason) => Err(ReleaseError::PodRejected(reason)),
+            None if busy => Err(ReleaseError::Busy),
+            None => Ok(()),
         }
+    }
+
+    /// Reserve the workspace of one pod, when it is gated, and remove the gate.
+    async fn release_pod(
+        &self,
+        pod: &Value,
+        token: &str,
+        deadline: Instant,
+    ) -> Result<(), ReleaseError> {
+        let rejected = |message: &str| ReleaseError::PodRejected(message.to_string());
+        let late = || ReleaseError::Rejected("the release takes too long".to_string());
+        let (Some(meta), Some(spec)) = (
+            optional_object(pod, "metadata").filter(|_| pod.is_object()),
+            optional_object(pod, "spec"),
+        ) else {
+            return Err(rejected("invalid Kubernetes pod"));
+        };
+        if is_set(meta, "deletionTimestamp") {
+            return Ok(());
+        }
+        let gates = optional_list(spec, "schedulingGates")
+            .ok_or_else(|| rejected("invalid pod scheduling gates"))?;
+        let Some(index) = gates.iter().position(|gate| field_is(gate, "name", GATE)) else {
+            return Ok(());
+        };
+        let (Some(name), Some(uid), Some(version)) = (
+            non_empty(meta, "name"),
+            non_empty(meta, "uid"),
+            non_empty(meta, "resourceVersion"),
+        ) else {
+            return Err(rejected("pod identity is incomplete"));
+        };
+        let annotate = match meta.get("annotations") {
+            None => json!({"op": "add", "path": "/metadata/annotations",
+                           "value": {RELEASE_TOKEN: token}}),
+            Some(annotations) if annotations.is_object() => json!({
+                "op": "add",
+                "path": format!("/metadata/annotations/{}", RELEASE_TOKEN.replace('/', "~1")),
+                "value": token,
+            }),
+            Some(_) => return Err(rejected("invalid pod annotations")),
+        };
+        if Instant::now() >= deadline {
+            return Err(late());
+        }
+        tokio::time::timeout_at(deadline, self.reserve(pod, token))
+            .await
+            .map_err(|_| late())??;
+        let patch = json!([
+            {"op": "test", "path": "/metadata/uid", "value": uid},
+            {"op": "test", "path": "/metadata/resourceVersion", "value": version},
+            {"op": "test", "path": format!("/spec/schedulingGates/{index}/name"), "value": GATE},
+            annotate,
+            {"op": "remove", "path": format!("/spec/schedulingGates/{index}")},
+        ]);
+        timed(self.kube.patch(&self.pod_path(name), patch))
+            .await
+            .map_err(ReleaseError::from_patch)
     }
 
     async fn read_state(&self) -> Result<ConfigMap, String> {
@@ -868,7 +886,11 @@ impl SandboxGate {
     /// One attempt; false after a conflict. The write is one compare-and-swap
     /// on the state that proved the release to be current.
     async fn try_reserve(&self, pod: &Value, token: &str) -> Result<bool, ReleaseError> {
-        let Some(identity) = self.identity(pod).await.map_err(ReleaseError::Rejected)? else {
+        let Some(identity) = self
+            .identity(pod)
+            .await
+            .map_err(ReleaseError::PodRejected)?
+        else {
             return Ok(true);
         };
         let mut state = self.read_state().await.map_err(ReleaseError::Rejected)?;
@@ -884,14 +906,14 @@ impl SandboxGate {
                 return Ok(true);
             }
             if previous.get("possible_nodes") != desired.get("possible_nodes") {
-                return Err(ReleaseError::Rejected(
+                return Err(ReleaseError::PodRejected(
                     "workspace worker pool changed".to_string(),
                 ));
             }
             if !self
                 .previous_gone(previous)
                 .await
-                .map_err(ReleaseError::Rejected)?
+                .map_err(ReleaseError::PodRejected)?
             {
                 return Err(ReleaseError::Busy);
             }
@@ -1325,7 +1347,10 @@ mod tests {
     }
 
     fn rejected(outcome: Result<(), ReleaseError>) -> bool {
-        matches!(outcome, Err(ReleaseError::Rejected(_)))
+        matches!(
+            outcome,
+            Err(ReleaseError::Rejected(_) | ReleaseError::PodRejected(_))
+        )
     }
 
     fn patches(harness: &Harness) -> usize {
@@ -1865,8 +1890,8 @@ mod tests {
         harness.kube.set_pod(&second_run());
         assert_eq!(
             release(&harness).await,
-            Err(ReleaseError::Rejected(
-                "workspace worker pool changed".to_string()
+            Err(ReleaseError::PodRejected(
+                "run-df-1-2: workspace worker pool changed".to_string()
             ))
         );
     }
@@ -1964,10 +1989,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_busy_workspace_does_not_block_other_tasks() {
-        let harness = harness();
-        release(&harness).await.unwrap();
+    /// A gated pod of another task, whose claim exists.
+    fn other_task(harness: &Harness) -> Value {
         let mut other = second_run();
         other["metadata"]["name"] = json!("run-df-2-1");
         other["metadata"]["labels"]["dark-factory.io/task-key"] = json!("DF-2");
@@ -1976,9 +1999,76 @@ mod tests {
         claim["metadata"]["name"] = json!("task-df-2");
         claim["metadata"]["labels"]["dark-factory.io/task-key"] = json!("DF-2");
         harness.kube.set(&CLAIM.replace("df-1", "df-2"), claim);
-        harness
-            .kube
-            .set(FACTORY_PODS, json!({"items": [second_run(), other]}));
+        other
+    }
+
+    #[tokio::test]
+    async fn an_unusable_pod_does_not_block_other_tasks() {
+        let changes: &[fn(&Harness, &mut Value)] = &[
+            |_, p| p["metadata"]["labels"]["dark-factory.io/task-key"] = json!("TOOLONGPROJECT-1"),
+            |h, _| h.kube.remove(CLAIM),
+            |h, _| h.kube.fail(CLAIM, ApiError::Other("down".to_string())),
+            |_, p| p["metadata"]["resourceVersion"] = json!(""),
+            |_, p| p["spec"]["schedulingGates"] = json!("bad"),
+            |h, _| {
+                let record = json!({"claim_uid": "claim-uid", "pod_name": "old", "pod_uid": "old",
+                                    "possible_nodes": ["k8s-desktop"]});
+                let records = json!({"task-df-1": record});
+                h.store.put(RECORDS_KEY, &records.to_string());
+            },
+        ];
+        for (index, change) in changes.iter().enumerate() {
+            let harness = harness();
+            let (mut bad, _) = fixtures();
+            change(&harness, &mut bad);
+            let other = other_task(&harness);
+            let list = json!({"items": [bad, other]});
+            harness.kube.set(FACTORY_PODS, list);
+            let outcome = release(&harness).await;
+            let Err(ReleaseError::PodRejected(reason)) = outcome else {
+                panic!("case {index}: {outcome:?}");
+            };
+            assert!(reason.starts_with("run-df-1-1: "), "{reason}");
+            let patches = harness.kube.patches.lock().unwrap();
+            assert_eq!(patches.len(), 1, "case {index}");
+            assert_eq!(patches[0].0, format!("{PODS}/run-df-2-1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_patch_continues_and_an_unknown_one_stops() {
+        for (error, attempts) in [
+            (ApiError::Status(409, String::new()), 2),
+            (ApiError::Other("response lost".to_string()), 1),
+        ] {
+            let harness = harness();
+            let list = json!({"items": [fixtures().0, other_task(&harness)]});
+            harness.kube.set(FACTORY_PODS, list);
+            *harness.kube.patch_error.lock().unwrap() = Some(error);
+            assert!(release(&harness).await.is_err());
+            assert_eq!(patches(&harness), attempts);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_ownership_stops_the_whole_release() {
+        let harness = harness();
+        let list = json!({"items": [fixtures().0, other_task(&harness)]});
+        harness.kube.set(FACTORY_PODS, list);
+        harness.store.put("owner", "other");
+        assert!(matches!(
+            release(&harness).await,
+            Err(ReleaseError::Rejected(_))
+        ));
+        assert_eq!(harness.kube.gets.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_busy_workspace_does_not_block_other_tasks() {
+        let harness = harness();
+        release(&harness).await.unwrap();
+        let list = json!({"items": [second_run(), other_task(&harness)]});
+        harness.kube.set(FACTORY_PODS, list);
         assert_eq!(release(&harness).await, Err(ReleaseError::Busy));
         let patches = harness.kube.patches.lock().unwrap();
         assert_eq!(patches.len(), 2);

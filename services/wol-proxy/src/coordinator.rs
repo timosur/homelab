@@ -134,6 +134,7 @@ impl Coordinator {
                 last_wake: None,
                 needs_retire: true,
                 release_settled: false,
+                pod_rejected: None,
                 last_error: None,
             };
             Box::pin(worker.run())
@@ -167,6 +168,8 @@ struct Worker<'a> {
     needs_retire: bool,
     /// No gate request is in flight: a `releasing` phase of ours is a leftover.
     release_settled: bool,
+    /// Why the last release left the gate of a single pod closed.
+    pod_rejected: Option<String>,
     last_error: Option<String>,
 }
 
@@ -399,12 +402,23 @@ impl<'a> Worker<'a> {
         interlock
             .transition(name, NodePhase::Releasing, NodePhase::Idle)
             .await?;
-        match result {
-            Err(ReleaseError::Rejected(reason)) => Err(InterlockError::Invalid(format!(
+        if let Err(ReleaseError::Rejected(reason)) = result {
+            return Err(InterlockError::Invalid(format!(
                 "the gate release was rejected: {reason}"
-            ))),
-            _ => Ok(true),
+            )));
         }
+        // Says nothing about the nodes: like after `Busy`, they stay fenced.
+        let pod_rejected = match result {
+            Err(ReleaseError::PodRejected(reason)) => Some(reason),
+            _ => None,
+        };
+        if self.pod_rejected != pod_rejected {
+            if let Some(reason) = &pod_rejected {
+                tracing::warn!(node = %name, %reason, "the gate of a pod stays closed");
+            }
+            self.pod_rejected = pod_rejected;
+        }
+        Ok(true)
     }
 
     fn name(&self) -> &'a str {
@@ -1244,6 +1258,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_single_rejected_pod_does_not_cost_the_fence() {
+        let (api, desktop) = setup();
+        let rejected = || Err(ReleaseError::PodRejected("run-1: no claim".to_string()));
+        let gate = FakeGate::new([rejected(), rejected(), Ok(())]);
+        let machines = [Arc::clone(&desktop)];
+        let _process = Process::start(&api, &machines, Duration::ZERO, Some(gate.clone()));
+        ticks(3).await;
+        settle().await;
+        assert_eq!(gate.releases(), 3);
+        assert_eq!(state(&api, "desktop"), idle(1));
+        assert_eq!(desktop.guard_calls(), [(Fence, 1)]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_known_release_outcome_survives_a_failed_phase_write() {
         let (api, desktop) = setup();
         let gate = FakeGate::new([]);
@@ -1462,7 +1490,7 @@ mod tests {
         let start = Instant::now();
         let harness = harness();
         // More reservations than fit into the time limit.
-        *harness.store.write_delay.lock().unwrap() = Duration::from_secs(4);
+        *harness.store.write_delay.lock().unwrap() = Duration::from_millis(4500);
         let pods: Vec<Value> = (1..=20)
             .map(|number| {
                 let (mut pod, mut claim) = fixtures();
@@ -1485,7 +1513,7 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(start.elapsed(), Duration::from_secs(60));
-        assert_eq!(harness.kube.patches.lock().unwrap().len(), 14);
+        assert_eq!(harness.kube.patches.lock().unwrap().len(), 13);
     }
 
     #[tokio::test(start_paused = true)]

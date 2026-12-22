@@ -289,7 +289,8 @@ triggers:
   and removes the gate. `/validate` allows that only with the token of the
   current release, and a binding only to one of the nodes and with a
   reservation. A lost answer to the removal of a gate is an unknown
-  outcome: see *Operator recovery* above.
+  outcome: see *Operator recovery* above. A pod that cannot be released stays
+  gated, is named in the log and does not hold up the others.
 - `nodes` are names of this configuration; bindings and reservations use their
   `kubernetesNode`. Changing that list or its order blocks the next run of every
   task that already has a reservation.
