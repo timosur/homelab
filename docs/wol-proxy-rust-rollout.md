@@ -49,7 +49,7 @@ the new `node.*` and `activity.*` keys survive a sync. Do not sync it with `Repl
 
 ## 2. Cutover commit
 
-1. The image line is pinned to `sha-067327c`, built from `main`. To use a newer build, replace it with
+1. The image line is pinned to `sha-7b5ccdc`, built from `main`. To use a newer build, replace it with
    the tag and digest that the `Build and Push WoL Proxy` workflow published.
 2. Validate with the binary of exactly that image:
 
