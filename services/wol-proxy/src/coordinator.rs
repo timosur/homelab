@@ -300,10 +300,22 @@ impl<'a> Worker<'a> {
         let name = self.name();
         let idle_after = self.node.idle_after;
         let _exclusive = match self.group() {
-            Some(_) => match self.term.gate_lock.try_lock() {
-                Ok(lock) => Some(lock),
-                Err(_) => return Ok(()),
-            },
+            Some(group) => {
+                let Ok(lock) = self.term.gate_lock.try_lock() else {
+                    return Ok(());
+                };
+                // Read under the lock: a release that ended just now, or under
+                // an earlier leader, may still bind pods to any of the nodes.
+                let nodes = interlock.claim(&self.term.names).await?.nodes;
+                if nodes
+                    .get(&group.nodes[0])
+                    .is_some_and(|state| state.phase == NodePhase::Releasing)
+                {
+                    tracing::debug!(node = %name, "a gate release of the group is unresolved");
+                    return Ok(());
+                }
+                Some(lock)
+            }
             None => None,
         };
         self.set_accepting(false);
@@ -1312,6 +1324,40 @@ mod tests {
         // Cut off in the middle: the outcome is unknown.
         process.lead(false).await;
         assert_eq!(state(&api, "desktop").phase, NodePhase::Releasing);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unresolved_release_keeps_the_whole_group_awake() {
+        let (api, desktop) = setup();
+        let gpu = Machine::new("gpu");
+        let gate = FakeGate::new([Err(ReleaseError::Uncertain("timeout".to_string()))]);
+        api.seed(BTreeMap::new());
+        add_sessions(&api);
+        let machines = [Arc::clone(&desktop), Arc::clone(&gpu)];
+        let process = Process::start(&api, &machines, Duration::ZERO, Some(Arc::clone(&gate)));
+        ticks(3).await;
+        assert_eq!(gate.releases(), 1);
+        assert_eq!(state(&api, "desktop").phase, NodePhase::Releasing);
+        api.edit(|data| {
+            data.remove("activity.pod-b");
+        });
+        ticks(5).await;
+        assert_eq!(gpu.suspends(), 0);
+        // Also under the next leader.
+        process.lead(false).await;
+        process.lead(true).await;
+        ticks(5).await;
+        assert_eq!(gpu.suspends(), 0);
+        // The operator resolves it.
+        gate.gated.store(false, Ordering::SeqCst);
+        api.edit(|data| {
+            data.insert(
+                "node.desktop".to_string(),
+                r#"{"epoch":1,"phase":"idle"}"#.to_string(),
+            );
+        });
+        ticks(3).await;
+        assert!(gpu.suspends() > 0);
     }
 
     #[tokio::test(start_paused = true)]

@@ -220,8 +220,9 @@ triggers:
 
 Every 5 seconds, independently per node:
 
-1. While the Kubernetes node is not Ready, a matching pod wakes it, at most
-   every 15 seconds. The `http` and `tcp` triggers wake it themselves.
+1. While the Kubernetes node is not Ready, a matching pod or an open session or
+   request on any replica wakes it, at most every 15 seconds. So a machine that
+   is suspended by hand wakes up again while a session through the proxy counts.
 2. When it is Ready, the leader fences its epoch at the host's power guard and
    waits until the kubelet renewed its node Lease. From then on the node is
    *accepting*, and its idle time starts again.
@@ -233,17 +234,25 @@ Every 5 seconds, independently per node:
 Any failure or unknown answer (Kubernetes API, SSH) means: no suspend, and a new
 fence first. Losing the leadership stops everything at once; the next leader
 starts at step 2 with a new epoch. A leader that finds another `owner` in the
-ConfigMap stays passive until it is elected again.
+ConfigMap, or a recreated ConfigMap, stays passive until a new election: restart
+the pod after such a change.
 
 Suspends only ever go through the fenced power guard (see below). The unfenced
 `ssh ... systemctl suspend` of the Python version is intentionally not ported.
 
 **Operator recovery.** A node whose phase is `releasing` had a gate release with
 an unknown outcome (a lost response, or a leader that died). It is neither woken
-nor suspended by the coordinator, and the log names it. Check that no release
+nor suspended by the coordinator, and the log names it. While it is the first
+node of the admission group, no other node of the group is suspended either. A
+`releasing` phase that the Python version left in the key `phase` blocks every
+node the same way at the takeover. Check that no release
 request is in flight anymore, then set the phase in its `node.<name>` key to
 `idle` and keep the epoch, e.g. `{"epoch":12,"phase":"idle"}`. Never lower
 `epoch`: the host guards refuse older ones.
+
+A guard that refuses with "suspend is unresolved" after a power loss is cleared
+at boot by a host unit, or by hand with `dark-factory-power-guard complete` on
+the host.
 
 This needs additional RBAC: `get` on Nodes, `get` on Leases in
 `kube-node-lease`, and `list` on Pods in every namespace of a `pods` rule.
