@@ -130,14 +130,7 @@
       "automerge": false
     },
     {
-      "description": "Rust excluded for now: cargo bumps (incl. 0.x minors) broke services/wol-proxy without Cargo.lock updates. Re-enable once wol-proxy CI runs cargo test --locked.",
-      "matchManagers": [
-        "cargo"
-      ],
-      "enabled": false
-    },
-    {
-      "description": "Rust toolchain images excluded for now (wol-proxy Dockerfile, .dark-factory Containerfile)",
+      "description": "Rust toolchain images excluded for now (.dark-factory Containerfile)",
       "matchDatasources": [
         "docker"
       ],

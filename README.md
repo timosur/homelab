@@ -117,7 +117,6 @@ homelab/
 ├── openspec/                   # OpenSpec specs and change records
 ├── product/                    # Product glossary (GLOSSARY.md)
 ├── scripts/                    # Utility scripts
-├── services/                   # Custom services (wol-proxy)
 ├── models.yaml                 # Model definitions
 ├── renovate.json               # Renovate Bot configuration
 ├── AGENTS.md                   # Agent guidance (commit conventions)
@@ -222,7 +221,7 @@ The homelab runs several applications managed through ArgoCD:
 ### Dark Factory
 
 Dark Factory runs autonomous agent workspaces in Kata sandboxes. `wol-proxy`
-(`services/wol-proxy`) wakes the desktop and GPU workers on demand and enforces workspace
+([timosur/wakeonlan-proxy](https://github.com/timosur/wakeonlan-proxy)) wakes the desktop and GPU workers on demand and enforces workspace
 ownership and admission; `dark-factory-wake` provides the admission webhooks and
 the power interlock for automatic sleep. The `dark-factory`, `dark-factory-prerequisites`
 and `dark-factory-wake` ArgoCD apps (as well as `agent-sandbox`) require manual sync;
