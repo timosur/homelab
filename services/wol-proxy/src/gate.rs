@@ -350,29 +350,29 @@ impl QueueState {
     }
 
     fn enter(&self) {
-        let pending = {
-            let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
-            *pending += 1;
-            *pending
-        };
-        self.metrics.set_release_queue_depth(pending);
         // Published under the same lock as the count: a reader sees a depth
         // consistent with the counter, and the last `leave` always publishes
         // the zero the shutdown waits for. `send_replace` (not `send`): the
         // value must update even when no receiver is subscribed yet (the
         // shutdown subscribes after the queue was filled), which `send`
         // refuses when the receiver count is zero.
-        self.drained.send_replace(pending);
+        let pending = {
+            let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
+            *pending += 1;
+            self.drained.send_replace(*pending);
+            *pending
+        };
+        self.metrics.set_release_queue_depth(pending);
     }
 
     fn leave(&self) {
         let pending = {
             let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
             *pending -= 1;
+            self.drained.send_replace(*pending);
             *pending
         };
         self.metrics.set_release_queue_depth(pending);
-        self.drained.send_replace(pending);
     }
 
     fn pending(&self) -> usize {
