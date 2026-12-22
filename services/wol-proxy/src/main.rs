@@ -143,7 +143,8 @@ async fn serve(path: &Path) -> Result<(), String> {
 
     // Without the `interlock` section the gate stays the in-memory
     // `AlwaysAllowGate`. The coordinator (a later stage) uses the leadership.
-    let (interlock, _leader_state) = build_stage4(&config, shutdown_rx.resubscribe()).await?;
+    let (interlock, _leader_state) =
+        build_stage4(&config, activity.clone(), shutdown_rx.resubscribe()).await?;
 
     // One task per configured trigger; every listener shares the same `Node`
     // state machines (single-flight per node). Bind failures surface as task
@@ -335,6 +336,7 @@ async fn wake_cmd(path: &Path, node_name: &str) -> Result<(), String> {
 /// The kube client uses the in-cluster service account.
 async fn build_stage4(
     config: &Config,
+    activity: Arc<activity::InMemoryActivity>,
     shutdown: tokio::sync::broadcast::Receiver<()>,
 ) -> Result<
     (
@@ -374,6 +376,7 @@ async fn build_stage4(
             ),
             entry_ttl: std::time::Duration::from_secs(interlock_config.entry_ttl_seconds),
         },
+        activity,
     ));
     interlock::spawn_heartbeat(Arc::clone(&interlock));
 

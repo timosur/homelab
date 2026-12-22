@@ -7,9 +7,9 @@
 //! node is idle enough to sleep; the trait keeps that consumer decoupled from
 //! the HTTP implementation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Interface the coordinator (later stage) and the HTTP trigger share.
 /// Some methods are only consumed by the coordinator stage and the tests;
@@ -35,12 +35,15 @@ pub trait ActivityTracker: Send + Sync {
 struct NodeActivity {
     active: u64,
     last: Option<SystemTime>,
+    /// From when on new activity must be published at once (`None`: now).
+    publish_due: Option<SystemTime>,
 }
 
 /// In-memory tracker used while every replica tracks its own traffic.
 #[derive(Default)]
 pub struct InMemoryActivity {
     nodes: Mutex<HashMap<String, NodeActivity>>,
+    publish: tokio::sync::Notify,
 }
 
 fn now() -> SystemTime {
@@ -62,6 +65,38 @@ impl InMemoryActivity {
     pub fn new() -> InMemoryActivity {
         InMemoryActivity::default()
     }
+
+    /// In-flight requests and last activity of every node seen so far.
+    pub fn snapshot(&self) -> BTreeMap<String, (u64, Option<SystemTime>)> {
+        let nodes = self.nodes.lock().unwrap_or_else(|err| err.into_inner());
+        nodes
+            .iter()
+            .map(|(node, entry)| (node.clone(), (entry.active, entry.last)))
+            .collect()
+    }
+
+    /// Resolves when activity must be published before the next heartbeat.
+    /// Bursts coalesce into one wake-up.
+    pub async fn publish_needed(&self) {
+        self.publish.notified().await;
+    }
+
+    /// The other replicas know of activity on `node` at `last`; newer activity
+    /// may wait for the heartbeat until `last` is `max_age` old.
+    pub fn published(&self, node: &str, last: SystemTime, max_age: Duration) {
+        let mut nodes = self.nodes.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(entry) = nodes.get_mut(node) {
+            entry.publish_due = Some(last + max_age);
+        }
+    }
+
+    fn record(&self, entry: &mut NodeActivity) {
+        let now = now();
+        entry.last = Some(now);
+        if entry.publish_due.is_none_or(|due| now >= due) {
+            self.publish.notify_one();
+        }
+    }
 }
 
 impl ActivityTracker for InMemoryActivity {
@@ -69,20 +104,23 @@ impl ActivityTracker for InMemoryActivity {
         let mut nodes = self.nodes.lock().unwrap_or_else(|err| err.into_inner());
         let entry = nodes.entry(node.to_string()).or_default();
         entry.active += 1;
-        entry.last = Some(now());
+        if entry.active == 1 {
+            self.publish.notify_one();
+        }
+        self.record(entry);
     }
 
     fn request_finished(&self, node: &str) {
         let mut nodes = self.nodes.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(entry) = nodes.get_mut(node) {
             entry.active = entry.active.saturating_sub(1);
-            entry.last = Some(now());
+            self.record(entry);
         }
     }
 
     fn touch(&self, node: &str) {
         let mut nodes = self.nodes.lock().unwrap_or_else(|err| err.into_inner());
-        nodes.entry(node.to_string()).or_default().last = Some(now());
+        self.record(nodes.entry(node.to_string()).or_default());
     }
 
     fn active_requests(&self, node: &str) -> u64 {

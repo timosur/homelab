@@ -180,6 +180,16 @@ retries on conflict. Readers ignore entries older than `entryTtlSeconds`
 (default 45, more than twice the heartbeat interval): a replica that died stops
 blocking the cluster. The heartbeat keeps running while sessions drain. An unreachable
 API fails a gate call with `Unavailable` — the gate never silently succeeds.
+The entry also carries the in-flight HTTP requests and the last activity per
+node; new activity after a quiet period is written at once, not at the next
+heartbeat. An entry that cannot be parsed counts as active until it is removed
+by hand.
+
+The same ConfigMap holds the leader's state: `owner`, `node.<name>` (epoch and
+phase per node) and `epoch`, the highest node epoch. Unknown keys, labels and
+annotations are left alone. When a leader dies while a node is `releasing`, that
+node stays blocked until an operator sets `"phase":"idle"` in its `node.<name>`
+key.
 
 Both sections need the pod environment (`POD_NAME`, `POD_NAMESPACE`), the
 in-cluster service account and RBAC for Lease and ConfigMap
