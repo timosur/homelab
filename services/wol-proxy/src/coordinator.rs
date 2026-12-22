@@ -25,36 +25,26 @@ use crate::interlock::{Claimed, Interlock, InterlockError, NodePhase, NodeState}
 use crate::metrics;
 use crate::node::{Node, Phase};
 use crate::power_guard::{PowerGuard, PowerOp};
+use crate::workspace::ReleaseError;
 
 const TICK: Duration = Duration::from_secs(5);
 /// The shortest pause between two wakes of one node.
 const WAKE_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Why a gate release did not succeed.
-#[allow(dead_code)] // constructed by the workspace gate (the next stage)
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReleaseError {
-    /// Nothing was sent; a later tick retries.
-    Busy,
-    /// Definitely refused: no request is in flight.
-    Rejected(String),
-    /// The request may still take effect.
-    Uncertain(String),
-}
-
 /// The scheduling gate of the pods that run on the admission group.
 /// Implementations bound every call.
 pub trait GateRelease: Send + Sync + 'static {
     /// Whether the admission that protects the gates is in place.
-    fn verify(&self) -> BoxFuture<'static, Result<(), String>>;
+    fn verify(&self) -> BoxFuture<'_, Result<(), String>>;
     /// Whether a pod waits for its gate.
-    fn has_gated(&self) -> BoxFuture<'static, Result<bool, String>>;
-    fn release(
-        &self,
+    fn has_gated(&self) -> BoxFuture<'_, Result<bool, String>>;
+    /// A release cut off in the middle is [`ReleaseError::Uncertain`].
+    fn release<'a>(
+        &'a self,
         epoch: u64,
-        owner: &str,
-        anchor: &str,
-    ) -> BoxFuture<'static, Result<(), ReleaseError>>;
+        owner: &'a str,
+        anchor: &'a str,
+    ) -> BoxFuture<'a, Result<(), ReleaseError>>;
 }
 
 /// The nodes that must all accept before the gate opens. The first one carries
@@ -538,11 +528,15 @@ mod tests {
     use crate::config::NodeConfig;
     use crate::gate::SessionGate;
     use crate::interlock::tests::FakeConfigMapApi;
-    use crate::interlock::{InterlockGate, InterlockSettings};
+    use crate::interlock::{ConfigMapApi, InterlockGate, InterlockSettings};
     use crate::power_guard::PowerGuardError;
+    use crate::workspace::testing::*;
+    use crate::workspace::{ApiError, KubeApi, SandboxGate, RELEASE_TOKEN};
     use futures_util::FutureExt;
+    use serde_json::{json, Value};
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::OnceLock;
 
     const HOUR: Duration = Duration::from_secs(3600);
     const OTHER_OWNER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -667,14 +661,21 @@ mod tests {
         }
     }
 
+    impl Cluster {
+        /// Kubernetes calls the nodes differently than the configuration.
+        fn kubernetes(&self, node: &str) -> &Machine {
+            self.machine(node.strip_prefix("k8s-").unwrap())
+        }
+    }
+
     impl NodeObserver for Cluster {
         fn node_ready(&self, node: &str) -> BoxFuture<'static, Result<bool, String>> {
-            let ready = self.machine(node).ready.load(Ordering::SeqCst);
+            let ready = self.kubernetes(node).ready.load(Ordering::SeqCst);
             Box::pin(async move { Ok(ready) })
         }
 
         fn lease_revision(&self, node: &str) -> BoxFuture<'static, Result<String, String>> {
-            let machine = self.machine(node);
+            let machine = self.kubernetes(node);
             if machine.renews.load(Ordering::SeqCst) {
                 machine.lease.fetch_add(1, Ordering::SeqCst);
             }
@@ -771,7 +772,7 @@ mod tests {
             api: &Arc<FakeConfigMapApi>,
             machines: &[Arc<Machine>],
             idle_after: Duration,
-            gate: Option<Arc<FakeGate>>,
+            gate: Option<Arc<dyn GateRelease>>,
         ) -> Process {
             let (interlock, activity) = interlock(api, "pod-a");
             let nodes: Vec<Node> = machines.iter().map(|machine| machine.node()).collect();
@@ -786,7 +787,7 @@ mod tests {
                     .zip(&nodes)
                     .map(|(machine, node)| SleepNode {
                         node: node.clone(),
-                        kubernetes_node: machine.name.to_string(),
+                        kubernetes_node: format!("k8s-{}", machine.name),
                         idle_after,
                         guard: Arc::clone(machine) as _,
                     })
@@ -1129,7 +1130,7 @@ mod tests {
         gpu.renews.store(false, Ordering::SeqCst);
         let gate = FakeGate::new([Err(ReleaseError::Busy), Ok(())]);
         let machines = [Arc::clone(&desktop), Arc::clone(&gpu)];
-        let _process = Process::start(&api, &machines, HOUR, Some(Arc::clone(&gate)));
+        let _process = Process::start(&api, &machines, HOUR, Some(gate.clone()));
         ticks(4).await;
         assert_eq!(gate.releases(), 0);
         gpu.renews.store(true, Ordering::SeqCst);
@@ -1153,7 +1154,7 @@ mod tests {
             Err(ReleaseError::Uncertain("timeout".to_string())),
         ]);
         let machines = [Arc::clone(&desktop)];
-        let process = Process::start(&api, &machines, Duration::ZERO, Some(Arc::clone(&gate)));
+        let process = Process::start(&api, &machines, Duration::ZERO, Some(gate.clone()));
         ticks(1).await;
         settle().await;
         assert_eq!(gate.releases(), 1);
@@ -1196,7 +1197,7 @@ mod tests {
             Ok(())
         });
         let machines = [Arc::clone(&desktop)];
-        let _process = Process::start(&api, &machines, HOUR, Some(Arc::clone(&gate)));
+        let _process = Process::start(&api, &machines, HOUR, Some(gate.clone()));
         ticks(2).await;
         assert_eq!(gate.releases(), 0, "the phase write comes first");
         api.fail_replaces(0);
@@ -1219,7 +1220,7 @@ mod tests {
         gate.gated.store(false, Ordering::SeqCst);
         *gate.verify.lock().unwrap() = Box::new(|| Err("no webhook".to_string()));
         let machines = [Arc::clone(&desktop)];
-        let process = Process::start(&api, &machines, Duration::ZERO, Some(Arc::clone(&gate)));
+        let process = Process::start(&api, &machines, Duration::ZERO, Some(gate.clone()));
         ticks(3).await;
         assert_eq!(desktop.guard_calls(), []);
         process.task.abort();
@@ -1236,7 +1237,7 @@ mod tests {
             }
         });
         let machines = [Arc::clone(&desktop)];
-        let _process = Process::start(&api, &machines, Duration::ZERO, Some(Arc::clone(&gate)));
+        let _process = Process::start(&api, &machines, Duration::ZERO, Some(gate.clone()));
         ticks(3).await;
         assert_eq!(desktop.guard_calls(), [(Fence, 1)]);
         assert_eq!(state(&api, "desktop").phase, NodePhase::Suspending);
@@ -1251,7 +1252,7 @@ mod tests {
         api.seed(BTreeMap::new());
         add_sessions(&api);
         let machines = [Arc::clone(&desktop), Arc::clone(&gpu)];
-        let process = Process::start(&api, &machines, Duration::ZERO, Some(Arc::clone(&gate)));
+        let process = Process::start(&api, &machines, Duration::ZERO, Some(gate.clone()));
         ticks(3).await;
         assert_eq!(gate.releases(), 1);
         // The sessions end while the release runs.
@@ -1263,6 +1264,164 @@ mod tests {
         // Cut off in the middle: the outcome is unknown.
         process.lead(false).await;
         assert_eq!(state(&api, "desktop").phase, NodePhase::Releasing);
+    }
+
+    /// The API server of the sandbox pod: a patch that removes the gate must
+    /// pass the admission webhook, which any replica may serve.
+    struct ApiServer {
+        kube: FakeKube,
+        interlock: Arc<FakeConfigMapApi>,
+        webhook: OnceLock<SandboxGate>,
+        accepted: StdMutex<Vec<String>>,
+        this: std::sync::Weak<ApiServer>,
+    }
+
+    impl ApiServer {
+        fn webhook(&self) -> &SandboxGate {
+            self.webhook.get().unwrap()
+        }
+    }
+
+    impl KubeApi for ApiServer {
+        fn get(&self, path: &str) -> BoxFuture<'static, Result<Value, ApiError>> {
+            self.kube.get(path)
+        }
+
+        fn patch(&self, _: &str, patch: Value) -> BoxFuture<'static, Result<(), ApiError>> {
+            let server = self.this.upgrade().unwrap();
+            Box::pin(async move {
+                let with_token = |token: &str| {
+                    let mut pod = released(&fixtures().0);
+                    pod["metadata"]["annotations"][RELEASE_TOKEN] = json!(token);
+                    pod
+                };
+                let token = patch[3]["value"][RELEASE_TOKEN].as_str().unwrap();
+                // Every other token is refused, even while the release runs.
+                let (epoch, rest) = token.split_once(':').unwrap();
+                let (owner, anchor) = rest.split_once(':').unwrap();
+                let next = epoch.parse::<u64>().unwrap() + 1;
+                for other in [
+                    format!("{next}:{rest}"),
+                    format!("{epoch}:{OTHER_OWNER}:{anchor}"),
+                    format!("{epoch}:{owner}:other"),
+                ] {
+                    let verdict = server.webhook().can_release(&with_token(&other)).await;
+                    assert_eq!(verdict, Ok(false), "{other}");
+                }
+                let pod = with_token(token);
+                if server.webhook().can_release(&pod).await != Ok(true) {
+                    return Err(ApiError::Status(403, "denied".to_string()));
+                }
+                assert_eq!(
+                    state(&server.interlock, "desktop").phase,
+                    NodePhase::Releasing
+                );
+                server.accepted.lock().unwrap().push(token.to_string());
+                server.kube.set_pod(&pod);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_gated_pod_wakes_its_nodes_and_is_released_with_the_token_of_the_gate_node() {
+        let (api, desktop) = setup();
+        let gpu = Machine::new("gpu");
+        // The epochs differ, so only the one of the gate node fits.
+        api.seed(BTreeMap::from(
+            [
+                ("workspace_records", "{}"),
+                ("node.desktop", r#"{"epoch":4,"phase":"idle"}"#),
+                ("node.gpu", r#"{"epoch":8,"phase":"idle"}"#),
+            ]
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+        ));
+        let server = Arc::new_cyclic(|this| ApiServer {
+            kube: FakeKube::default(),
+            interlock: Arc::clone(&api),
+            webhook: OnceLock::new(),
+            accepted: StdMutex::default(),
+            this: this.clone(),
+        });
+        let sandbox = || {
+            let kubernetes = kubernetes_nodes(&settings());
+            SandboxGate::new(server.clone(), api.clone(), settings(), kubernetes).unwrap()
+        };
+        assert!(server.webhook.set(sandbox()).is_ok());
+        set_admission(&server.kube);
+        let (pod, claim) = fixtures();
+        server.kube.set(CLAIM, claim);
+        server.kube.set_pod(&pod);
+        let accepted = || server.accepted.lock().unwrap().clone();
+
+        let machines = [Arc::clone(&desktop), Arc::clone(&gpu)];
+        for machine in &machines {
+            machine.ready.store(false, Ordering::SeqCst);
+            machine.renews.store(false, Ordering::SeqCst);
+            // The pods rule of the namespace.
+            machine.on_demand(|| Ok(true));
+        }
+        let gate = Arc::new(sandbox());
+        let process = Process::start(&api, &machines, HOUR, Some(gate));
+        settle().await;
+        for machine in &machines {
+            assert_eq!(machine.wakes(), 1);
+            assert_eq!(machine.guard_calls(), []);
+            machine.ready.store(true, Ordering::SeqCst);
+        }
+        ticks(3).await;
+        assert_eq!(desktop.guard_calls(), [(Fence, 5)]);
+        assert_eq!(gpu.guard_calls(), [(Fence, 9)]);
+        desktop.renews.store(true, Ordering::SeqCst);
+        ticks(3).await;
+        assert_eq!(accepted(), [""; 0], "the other node does not accept yet");
+        gpu.renews.store(true, Ordering::SeqCst);
+        ticks(3).await;
+
+        let owner = api.data()["owner"].clone();
+        let anchor = api.get().await.unwrap().unwrap().metadata.uid.unwrap();
+        assert_eq!(accepted(), [format!("5:{owner}:{anchor}")]);
+        assert_eq!(state(&api, "desktop"), idle(5));
+        // The reservation lets the scheduler bind the pod, and the token is
+        // worthless once the release is over.
+        let webhook = server.webhook();
+        assert_eq!(webhook.can_bind("run-df-1-1", "pod-uid").await, Ok(true));
+        let pod = server
+            .kube
+            .get(&format!("{PODS}/run-df-1-1"))
+            .await
+            .unwrap();
+        assert_eq!(webhook.can_release(&pod).await, Ok(false));
+        assert_eq!(desktop.suspends() + gpu.suspends(), 0);
+        process.task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_release_that_takes_too_long_is_uncertain() {
+        let harness = harness();
+        // More reservations than fit into the time limit.
+        *harness.store.write_delay.lock().unwrap() = Duration::from_secs(4);
+        let pods: Vec<Value> = (1..=20)
+            .map(|number| {
+                let (mut pod, mut claim) = fixtures();
+                let task = format!("task-df-{number}");
+                pod["metadata"]["name"] = json!(format!("run-{number}"));
+                claim["metadata"]["name"] = json!(task);
+                for object in [&mut pod, &mut claim] {
+                    object["metadata"]["labels"]["dark-factory.io/task-key"] =
+                        json!(format!("DF-{number}"));
+                }
+                pod["spec"]["volumes"][0]["persistentVolumeClaim"]["claimName"] = json!(task);
+                harness.kube.set(&CLAIM.replace("task-df-1", &task), claim);
+                pod
+            })
+            .collect();
+        harness.kube.set(FACTORY_PODS, json!({"items": pods}));
+        let result = GateRelease::release(&*harness.gate, 3, "coordinator", "anchor").await;
+        assert!(
+            matches!(result, Err(ReleaseError::Uncertain(_))),
+            "{result:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

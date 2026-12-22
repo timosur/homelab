@@ -14,8 +14,6 @@ use clap::{Parser, Subcommand};
 
 mod activity;
 mod admin;
-// The coordinator starts the admission webhook; not wired yet.
-#[allow(dead_code)]
 mod admission;
 mod agent;
 mod cluster;
@@ -33,8 +31,6 @@ mod tcp;
 mod wake;
 mod wake_page;
 mod wol;
-// Used by the admission webhook and the coordinator; not wired yet.
-#[allow(dead_code)]
 mod workspace;
 
 use config::Config;
@@ -169,10 +165,23 @@ async fn serve(path: &Path) -> Result<(), String> {
             )
         })
         .collect();
+    // The validation rejects `admission` without `interlock`.
+    let sandbox = match (&config.admission, &stage4) {
+        (Some(admission), Some(stage4)) => Some(Arc::new(workspace::SandboxGate::new(
+            Arc::new(workspace::kube_api::KubeSandboxApi::new(
+                stage4.client.clone(),
+            )),
+            stage4.configmap.clone(),
+            admission.clone(),
+            config.admission_kubernetes_nodes(admission),
+        )?)),
+        _ => None,
+    };
     if let Some(Stage4 {
         client,
         interlock,
         leader: Some(leader),
+        ..
     }) = &stage4
     {
         let sleep_nodes = sleep_nodes(&config, &nodes)?;
@@ -188,7 +197,10 @@ async fn serve(path: &Path) -> Result<(), String> {
                 observer: Arc::new(cluster::KubeCluster::new(client.clone())),
                 demand: Arc::new(cluster::PodDemand::new(client.clone(), rules)),
                 nodes: sleep_nodes,
-                admission: None,
+                admission: sandbox.clone().map(|gate| coordinator::AdmissionGroup {
+                    nodes: gate.settings().nodes.clone(),
+                    gate,
+                }),
             };
             // It ends with the election, which the shutdown signal stops.
             tokio::spawn(coordinator.run(leader.clone()));
@@ -251,8 +263,14 @@ async fn serve(path: &Path) -> Result<(), String> {
     );
     let listen_for_task = listen.clone();
     let mut admin_task = tokio::spawn(async move { admin::serve(&listen_for_task).await });
+    // Every replica serves the webhook, also during the drain: it ends when
+    // this set is dropped.
+    let mut admission_task = tokio::task::JoinSet::new();
+    if let Some(gate) = sandbox {
+        admission_task.spawn(admission::serve(gate));
+    }
 
-    // Fail fast: if the admin server or any trigger listener dies, the
+    // Fail fast: if the admin server, the webhook or any trigger listener dies, the
     // process exits with its error (a bind failure surfaces immediately).
     // On the shutdown signal the HTTP triggers stop at once while the TCP
     // listeners drain their sessions; the admin server stays up until the
@@ -283,6 +301,9 @@ async fn serve(path: &Path) -> Result<(), String> {
                     Ok(outcome) => break outcome,
                     Err(_) => break Err("admin task panicked".to_string()),
                 }
+            }
+            Some(result) = admission_task.join_next() => {
+                break result.unwrap_or_else(|_| Err("admission task panicked".to_string()));
             }
             http_result = http_next => match http_result {
                 Some(Ok(Err(err))) => break Err(format!("http trigger failed: {err}")),
@@ -390,6 +411,7 @@ fn sleep_nodes(
 /// The Kubernetes-backed parts.
 struct Stage4 {
     client: kube::Client,
+    configmap: Arc<interlock::kube_api::KubeConfigMapApi>,
     interlock: Arc<interlock::Interlock>,
     /// Whether this process is the leader.
     leader: Option<tokio::sync::watch::Receiver<bool>>,
@@ -430,13 +452,13 @@ async fn build_stage4(
 
     // The ConfigMap interlock: this replica's activity entry plus the
     // heartbeat task that keeps it fresh.
-    let api = Arc::new(interlock::kube_api::KubeConfigMapApi::new(
+    let configmap = Arc::new(interlock::kube_api::KubeConfigMapApi::new(
         client.clone(),
         namespace.clone(),
         interlock_config.configmap_name.clone(),
     ));
     let interlock = Arc::new(interlock::Interlock::new(
-        api,
+        configmap.clone(),
         pod_name.clone(),
         interlock::InterlockSettings {
             heartbeat_interval: std::time::Duration::from_secs(
@@ -476,6 +498,7 @@ async fn build_stage4(
     );
     Ok(Some(Stage4 {
         client,
+        configmap,
         interlock,
         leader,
     }))

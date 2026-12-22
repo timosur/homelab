@@ -266,9 +266,6 @@ pub struct Claimed {
     pub anchor: String,
     pub owner: String,
     pub nodes: BTreeMap<String, NodeState>,
-    /// The whole ConfigMap data as of the claim.
-    #[allow(dead_code)] // the workspace gate (the next stage) reads its records
-    pub data: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -648,7 +645,6 @@ impl Interlock {
                         anchor: anchor.to_string(),
                         owner: self.owner.clone(),
                         nodes: states,
-                        data: data.clone(),
                     },
                 ))
             })

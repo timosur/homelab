@@ -18,6 +18,7 @@ use k8s_openapi::api::core::v1::ConfigMap;
 use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, Visitor};
 use serde_json::{json, Value};
 
+use crate::coordinator::GateRelease;
 use crate::gate::jittered_backoff;
 use crate::interlock::{
     ConfigMapApi, ConfigMapApiError, CAS_BASE_DELAY, CAS_MAX_DELAY, CAS_MAX_RETRIES,
@@ -29,6 +30,8 @@ pub const RELEASE_TOKEN: &str = "dark-factory.home.timosur.com/release-token";
 /// The ConfigMap key with the reservations, in the format of the Python proxy.
 const RECORDS_KEY: &str = "workspace_records";
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// A whole release: far more than many pods need while the API answers.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The `admission` section of the configuration.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -922,6 +925,31 @@ impl SandboxGate {
     }
 }
 
+/// `timed` bounds the single calls of the two checks.
+impl GateRelease for SandboxGate {
+    fn verify(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(self.verify_admission())
+    }
+
+    fn has_gated(&self) -> BoxFuture<'_, Result<bool, String>> {
+        Box::pin(self.has_gated_pods())
+    }
+
+    fn release<'a>(
+        &'a self,
+        epoch: u64,
+        owner: &'a str,
+        anchor: &'a str,
+    ) -> BoxFuture<'a, Result<(), ReleaseError>> {
+        let release = self.release_gates(epoch, owner, anchor);
+        Box::pin(async move {
+            tokio::time::timeout(RELEASE_TIMEOUT, release)
+                .await
+                .unwrap_or_else(|_| Err(ReleaseError::Uncertain("timed out".to_string())))
+        })
+    }
+}
+
 fn rule_covers(rule: &Value, resource: &str, operations: &[&str]) -> bool {
     let has = |key: &str, item: &str| {
         rule.get(key)
@@ -1054,6 +1082,7 @@ pub(crate) mod testing {
         pub races: Mutex<usize>,
         /// The replace is applied but its answer is lost.
         pub lose_response: Mutex<bool>,
+        pub write_delay: Mutex<Duration>,
         /// The next two readers wait for each other: both see the same revision.
         pub read_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
         this: std::sync::Weak<FakeStore>,
@@ -1076,6 +1105,7 @@ pub(crate) mod testing {
                 writes: Mutex::new(0),
                 races: Mutex::new(0),
                 lose_response: Mutex::new(false),
+                write_delay: Mutex::default(),
                 read_barrier: Mutex::new(None),
                 this: this.clone(),
             })
@@ -1111,7 +1141,9 @@ pub(crate) mod testing {
         }
         fn write(&self, configmap: ConfigMap) -> BoxFuture<'static, Result<(), ApiError>> {
             let store = self.this.upgrade().unwrap();
+            let delay = *self.write_delay.lock().unwrap();
             Box::pin(async move {
+                tokio::time::sleep(delay).await;
                 let mut revision = store.revision.lock().unwrap();
                 let mut races = store.races.lock().unwrap();
                 if *races > 0 {
@@ -1176,6 +1208,59 @@ pub(crate) mod testing {
         harness.kube.set_pod(&pod);
         harness.kube.set(CLAIM, claim);
         harness
+    }
+
+    /// The paths and the contents of both webhook configurations.
+    pub fn admission_configuration() -> ([String; 2], [Value; 2]) {
+        const BASE: &str = "/apis/admissionregistration.k8s.io/v1";
+        let paths = ["mutating", "validating"]
+            .map(|kind| format!("{BASE}/{kind}webhookconfigurations/dark-factory-sandbox-gate"));
+        let rule = |resources: Value, operations: Value| {
+            json!({"apiGroups": [""], "apiVersions": ["v1"], "resources": resources,
+                   "operations": operations, "scope": "Namespaced"})
+        };
+        let hook = |path: &str, rules: Value| {
+            json!({"webhooks": [{
+                "failurePolicy": "Fail",
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "sandboxes"}},
+                "clientConfig": {"caBundle": "Y2E=", "service": {
+                    "name": "dark-factory-admission", "namespace": "wol-proxy", "path": path,
+                    "port": 443,
+                }},
+                "rules": rules,
+            }]})
+        };
+        let good = [
+            hook(
+                "/mutate",
+                json!([
+                    rule(json!(["pods"]), json!(["CREATE"])),
+                    rule(
+                        json!(["persistentvolumeclaims"]),
+                        json!(["CREATE", "UPDATE"])
+                    ),
+                ]),
+            ),
+            hook(
+                "/validate",
+                json!([
+                    rule(json!(["pods"]), json!(["CREATE", "UPDATE"])),
+                    rule(json!(["pods/binding", "bindings"]), json!(["CREATE"])),
+                    rule(
+                        json!(["persistentvolumeclaims"]),
+                        json!(["CREATE", "UPDATE", "DELETE"])
+                    ),
+                ]),
+            ),
+        ];
+        (paths, good)
+    }
+
+    pub fn set_admission(kube: &FakeKube) {
+        let (paths, configurations) = admission_configuration();
+        for (path, configuration) in paths.iter().zip(configurations) {
+            kube.set(path, configuration);
+        }
     }
 
     pub fn fixtures() -> (Value, Value) {
@@ -2043,47 +2128,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_admission_configuration_must_be_fail_closed_and_complete() {
-        const BASE: &str = "/apis/admissionregistration.k8s.io/v1";
-        let paths = ["mutating", "validating"]
-            .map(|kind| format!("{BASE}/{kind}webhookconfigurations/dark-factory-sandbox-gate"));
-        let rule = |resources: Value, operations: Value| {
-            json!({"apiGroups": [""], "apiVersions": ["v1"], "resources": resources,
-                   "operations": operations, "scope": "Namespaced"})
-        };
-        let hook = |path: &str, rules: Value| {
-            json!({"webhooks": [{
-                "failurePolicy": "Fail",
-                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "sandboxes"}},
-                "clientConfig": {"caBundle": "Y2E=", "service": {
-                    "name": "dark-factory-admission", "namespace": "wol-proxy", "path": path,
-                    "port": 443,
-                }},
-                "rules": rules,
-            }]})
-        };
-        let good = [
-            hook(
-                "/mutate",
-                json!([
-                    rule(json!(["pods"]), json!(["CREATE"])),
-                    rule(
-                        json!(["persistentvolumeclaims"]),
-                        json!(["CREATE", "UPDATE"])
-                    ),
-                ]),
-            ),
-            hook(
-                "/validate",
-                json!([
-                    rule(json!(["pods"]), json!(["CREATE", "UPDATE"])),
-                    rule(json!(["pods/binding", "bindings"]), json!(["CREATE"])),
-                    rule(
-                        json!(["persistentvolumeclaims"]),
-                        json!(["CREATE", "UPDATE", "DELETE"])
-                    ),
-                ]),
-            ),
-        ];
+        let (paths, good) = admission_configuration();
         let harness = harness();
         let set = |index: usize, value: &Value| harness.kube.set(&paths[index], value.clone());
         set(0, &good[0]);
