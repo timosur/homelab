@@ -1268,6 +1268,14 @@ async fn run_listener(
 
 /// Release the claims of sessions idle past the threshold and reconcile the
 /// gate's durable state on its own interval; never dies.
+///
+/// The releases run strictly sequentially, on purpose: every gate call of a
+/// listener is serialised behind the same `gate_mutex` anyway, so bounding
+/// parallelism (or not) would not speed the scan up — it would only reorder
+/// the calls and let a slow session's release head the queue. Sequential
+/// order is the snapshot order, which keeps the scan's behaviour easy to
+/// reason about; a wedged gate call is bounded by the overall gate-call
+/// budget, so the scan cannot stall indefinitely and still reconciles after.
 async fn idle_watcher(shared: Shared) {
     let mut last_reconcile = std::time::Instant::now();
     loop {
