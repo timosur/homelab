@@ -111,6 +111,13 @@ triggers:
       # Count Succeeded and Failed pods too (default false).
       # includeFinished: true
 
+  # Required for every node of the admission section, exactly like this: gated
+  # pods wake the node, and a finished pod still holds its workspace.
+  - pods:
+      node: desktop
+      namespace: sandboxes
+      includeFinished: true
+
 # Graceful shutdown: on SIGTERM the listeners stop accepting; TCP trigger
 # sessions keep running for up to drainTimeoutSeconds before they are ended.
 shutdown:
@@ -144,3 +151,20 @@ interlock:
   # entry stops blocking the cluster).
   heartbeatIntervalSeconds: 10
   entryTtlSeconds: 45
+
+# Stage 5 (optional): the Dark Factory admission webhook, served over HTTPS by
+# every replica. New pods in the namespace get a scheduling gate, which the
+# leader removes once all of these nodes are awake.
+admission:
+  listen: "0.0.0.0:8443"
+  namespace: sandboxes
+  instance: dark-factory
+  storageClass: shared-nfs
+  # The only user that may delete a task claim ("": nobody).
+  deleteActor: system:serviceaccount:dark-factory:control-plane
+  # Names from `nodes`, each with sleep and kubernetesNode. The order matters:
+  # it is part of every workspace reservation.
+  nodes: [desktop]
+  # Read by `serve` only; `validate` does not need the files.
+  certPath: /run/admission/tls.crt
+  keyPath: /run/admission/tls.key

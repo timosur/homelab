@@ -48,6 +48,9 @@ After the wake packet was sent, every configured readiness check must pass:
 - `ready.kubernetesNodeReady` — the Kubernetes Node `Ready` condition (requires
   `kubernetesNode` and in-cluster service-account credentials).
 
+The packet is sent again every 15 seconds until they do. A node that passes them
+from the start, for example after a restart of the proxy, gets no packet.
+
 With no `ready` section the node counts as ready as soon as the packet was
 sent.
 
@@ -220,8 +223,9 @@ triggers:
 
 Every 5 seconds, independently per node:
 
-1. While the Kubernetes node is not Ready, a matching pod wakes it, at most
-   every 15 seconds. The `http` and `tcp` triggers wake it themselves.
+1. While the Kubernetes node is not Ready, a matching pod or an open session or
+   request on any replica wakes it, at most every 15 seconds. So a machine that
+   is suspended by hand wakes up again while a session through the proxy counts.
 2. When it is Ready, the leader fences its epoch at the host's power guard and
    waits until the kubelet renewed its node Lease. From then on the node is
    *accepting*, and its idle time starts again.
@@ -233,20 +237,75 @@ Every 5 seconds, independently per node:
 Any failure or unknown answer (Kubernetes API, SSH) means: no suspend, and a new
 fence first. Losing the leadership stops everything at once; the next leader
 starts at step 2 with a new epoch. A leader that finds another `owner` in the
-ConfigMap stays passive until it is elected again.
+ConfigMap, or a recreated ConfigMap, stays passive until a new election: restart
+the pod after such a change.
 
 Suspends only ever go through the fenced power guard (see below). The unfenced
 `ssh ... systemctl suspend` of the Python version is intentionally not ported.
 
 **Operator recovery.** A node whose phase is `releasing` had a gate release with
 an unknown outcome (a lost response, or a leader that died). It is neither woken
-nor suspended by the coordinator, and the log names it. Check that no release
+nor suspended by the coordinator, and the log names it. While it is the first
+node of the admission group, no other node of the group is suspended either. A
+`releasing` phase that the Python version left in the key `phase` blocks every
+node the same way at the takeover. Check that no release
 request is in flight anymore, then set the phase in its `node.<name>` key to
 `idle` and keep the epoch, e.g. `{"epoch":12,"phase":"idle"}`. Never lower
 `epoch`: the host guards refuse older ones.
 
+A guard that refuses with "suspend is unresolved" after a power loss is cleared
+at boot by a host unit, or by hand with `dark-factory-power-guard complete` on
+the host.
+
 This needs additional RBAC: `get` on Nodes, `get` on Leases in
 `kube-node-lease`, and `list` on Pods in every namespace of a `pods` rule.
+
+### Dark Factory admission
+
+The optional `admission` section serves the webhook of the Dark Factory sandbox
+namespace over HTTPS, on every replica and also while sessions drain. It
+requires `sleep` on each of its nodes.
+
+```yaml
+admission:
+  listen: "0.0.0.0:8443"
+  namespace: sandboxes
+  instance: dark-factory        # label dark-factory.io/instance
+  storageClass: shared-nfs      # of the task claims
+  deleteActor: system:serviceaccount:dark-factory:control-plane
+  nodes: [desktop, gpu]         # names from `nodes`
+  certPath: /run/admission/tls.crt
+  keyPath: /run/admission/tls.key
+triggers:
+  - pods: {node: desktop, namespace: sandboxes, includeFinished: true}
+  - pods: {node: gpu, namespace: sandboxes, includeFinished: true}
+```
+
+- `/mutate` adds a scheduling gate to every new pod. The gated pod wakes the
+  nodes through the `pods` triggers, which are required for each node without a
+  `labelSelector`.
+- Once all nodes accept, the leader sets the first node to `releasing`, reserves
+  the task's claim for the pod (`workspace_records` in the interlock ConfigMap)
+  and removes the gate. `/validate` allows that only with the token of the
+  current release, and a binding only to one of the nodes and with a
+  reservation. A release that takes longer than 60 seconds has an unknown
+  outcome: see *Operator recovery* above.
+- `nodes` are names of this configuration; bindings and reservations use their
+  `kubernetesNode`. Changing that list or its order blocks the next run of every
+  task that already has a reservation.
+- `workspace_records` must exist: create the ConfigMap with
+  `workspace_records: '{}'`. A missing key keeps every gate closed.
+- The certificate is read at start (a problem ends the process) and again every
+  5 minutes.
+- Power actions on these nodes stop unless both webhook configurations named
+  `dark-factory-sandbox-gate` are in place and fail closed.
+
+Additional RBAC: `get`, `list` and `patch` on Pods and `get` on
+PersistentVolumeClaims in the namespace, and `get` on
+`mutatingwebhookconfigurations` and `validatingwebhookconfigurations`.
+
+The Kubernetes client never retries a request on its own; the next tick,
+heartbeat or gate call does.
 
 ### Validation
 
@@ -255,8 +314,9 @@ addresses, duplicate listen ports, duplicate TCP trigger targets, unknown
 fields, bad addresses, missing references (`wol-agent` without `agent.urls`,
 `kubernetesNodeReady` without `kubernetesNode`), non-positive timeouts, a `sleep`
 section without its requirements or with a host another node uses, a `pods`
-trigger on a node without `sleep`, and a trigger that does not set exactly one
-of `http`/`tcp`/`pods`.
+trigger on a node without `sleep`, a trigger that does not set exactly one of
+`http`/`tcp`/`pods`, and an `admission` node without `sleep` or its `pods`
+trigger. Whether the certificate files exist is checked by `serve` only.
 
 ## Admin port
 

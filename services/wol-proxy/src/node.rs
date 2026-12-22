@@ -10,6 +10,7 @@
 //! cancelled (shutdown, dropped task), waiters are released with
 //! [`WakeError::Interrupted`] and the phase resets.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use futures_util::future::BoxFuture;
@@ -54,6 +55,9 @@ struct Inner {
     /// Time of the last `Ready` re-check via [`Node::ensure_ready`]; the
     /// re-check runs at most once per [`READY_RECHECK_WINDOW`].
     ready_checked: StdMutex<Option<std::time::Instant>>,
+    /// Set by [`Node::mark_asleep`] until packets were sent: a machine that is
+    /// going down may still pass its readiness checks for a moment.
+    must_send: AtomicBool,
     wake: WakeFn,
     ready: ReadyFn,
 }
@@ -62,6 +66,10 @@ struct Inner {
 /// claims to be ready is verified at most once per this window, so request
 /// traffic cannot turn the readiness check into a per-request probe.
 const READY_RECHECK_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often a wake sends its packets again while the node is not ready: one
+/// can get lost, or reach a machine that is still going down.
+const RESEND_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 
 enum InnerState {
     Sleeping,
@@ -87,6 +95,7 @@ impl Node {
                 config,
                 state: StdMutex::new(InnerState::Sleeping),
                 ready_checked: StdMutex::new(None),
+                must_send: AtomicBool::new(false),
             }),
         }
     }
@@ -105,6 +114,7 @@ impl Node {
                 config,
                 state: StdMutex::new(InnerState::Sleeping),
                 ready_checked: StdMutex::new(None),
+                must_send: AtomicBool::new(false),
             }),
         }
     }
@@ -206,8 +216,10 @@ impl Node {
     }
 
     /// Force the node back to `Sleeping`. Triggers call this when they saw
-    /// the node go away from outside; an in-flight wake is left alone.
+    /// the node go away from outside; an in-flight wake is left alone. The
+    /// next wake sends packets even when the node still seems ready.
     pub fn mark_asleep(&self) {
+        self.inner.must_send.store(true, Ordering::SeqCst);
         let mut state = self
             .inner
             .state
@@ -274,17 +286,34 @@ impl Node {
         )
     }
 
-    /// Send the wake packet(s), then wait for readiness. The whole run —
-    /// including every readiness check, which may block on network calls —
-    /// is bounded by `wakeTimeoutSeconds`, so no single hung check can hold
-    /// the node in `Waking` forever.
+    /// Send the wake packet(s), then wait for readiness, sending again every
+    /// [`RESEND_INTERVAL`]. A node that passes its readiness checks already
+    /// (after a process start) needs no packet, unless it was marked asleep.
+    /// The whole run — including every readiness check, which may block on
+    /// network calls — is bounded by `wakeTimeoutSeconds`, so no single hung
+    /// check can hold the node in `Waking` forever.
     async fn run(&self) -> Result<(), WakeError> {
         let timeout = std::time::Duration::from_secs(self.inner.config.wake_timeout_seconds);
         let run = async {
             let config = Arc::new(self.inner.config.clone());
+            // Without a check, "ready" only means that a packet was sent.
+            let has_checks = config.ready.as_ref().is_some_and(|ready| {
+                ready.tcp.is_some() || ready.kubernetes_node_ready == Some(true)
+            });
+            let must_send = &self.inner.must_send;
+            if has_checks
+                && !must_send.load(Ordering::SeqCst)
+                && (self.inner.ready)(config.clone()).await
+                // It may have been marked asleep during the check.
+                && !must_send.load(Ordering::SeqCst)
+            {
+                return Ok(());
+            }
             (self.inner.wake)(config.clone())
                 .await
                 .map_err(WakeError::Failed)?;
+            must_send.store(false, Ordering::SeqCst);
+            let mut sent = tokio::time::Instant::now();
             let deadline = tokio::time::Instant::now()
                 + std::time::Duration::from_secs(config.wake_timeout_seconds);
             let poll = std::time::Duration::from_secs(config.ready_poll_seconds);
@@ -294,6 +323,19 @@ impl Node {
                 }
                 if tokio::time::Instant::now() >= deadline {
                     return Err(WakeError::Timeout(config.wake_timeout_seconds));
+                }
+                if sent.elapsed() >= RESEND_INTERVAL {
+                    sent = tokio::time::Instant::now();
+                    // An earlier packet may still do it: keep waiting.
+                    let resend = (self.inner.wake)(config.clone());
+                    let error = match tokio::time::timeout(RESEND_INTERVAL, resend).await {
+                        Ok(Ok(())) => None,
+                        Ok(Err(err)) => Some(err),
+                        Err(_) => Some("timed out".to_string()),
+                    };
+                    if let Some(error) = error {
+                        tracing::warn!(node = %self.name(), %error, "cannot resend the wake");
+                    }
                 }
                 tokio::time::sleep(poll).await;
             }
@@ -373,10 +415,7 @@ mod tests {
             broadcast: None,
             kubernetes_node: None,
             wake: vec![WakeMethod::WolUdp],
-            ready: Some(ReadyConfig {
-                tcp: Some("127.0.0.1:1".to_string()),
-                kubernetes_node_ready: None,
-            }),
+            ready: None,
             wake_timeout_seconds: 2,
             ready_poll_seconds: 1,
             sleep: None,
@@ -590,6 +629,81 @@ mod tests {
         let second = node.wake().await;
         assert!(second.is_ok());
         assert_eq!(node.phase(), Phase::Ready);
+    }
+
+    /// A node with a readiness check that passes and a wake chain that fails.
+    fn healthy_node_without_relay() -> (Node, Arc<AtomicUsize>) {
+        let sends = Arc::new(AtomicUsize::new(0));
+        let counter = sends.clone();
+        let mut config = node_config();
+        config.ready = Some(ReadyConfig {
+            tcp: Some("127.0.0.1:1".to_string()),
+            kubernetes_node_ready: None,
+        });
+        let node = Node::with_fns(
+            config,
+            move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Err("no relay".to_string()) })
+            },
+            always_ready(),
+        );
+        (node, sends)
+    }
+
+    #[tokio::test]
+    async fn a_node_that_is_already_up_needs_no_packet() {
+        let (node, sends) = healthy_node_without_relay();
+        node.wake().await.unwrap();
+        assert_eq!(node.phase(), Phase::Ready);
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_node_marked_asleep_gets_a_packet_although_it_still_answers() {
+        // Whether this process used the node before the suspend or not.
+        for used in [true, false] {
+            let (node, sends) = healthy_node_without_relay();
+            if used {
+                node.wake().await.unwrap();
+            }
+            node.mark_asleep();
+            // A failed send does not make its answers trustworthy either.
+            for attempt in 1..=2 {
+                let result = node.wake().await;
+                assert!(matches!(result, Err(WakeError::Failed(_))), "{result:?}");
+                assert_eq!(sends.load(Ordering::SeqCst), attempt);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_wake_packet_is_sent_again_and_a_failed_resend_is_no_failure() {
+        let sends = Arc::new(AtomicUsize::new(0));
+        let (counter, seen) = (sends.clone(), sends.clone());
+        let mut config = node_config();
+        config.wake_timeout_seconds = 300;
+        let node = Node::with_fns(
+            config,
+            move |_| {
+                let send = counter.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    match send {
+                        1 => Err("no route".to_string()),
+                        _ => Ok(()),
+                    }
+                })
+            },
+            // Only the third packet arrives.
+            move |_| {
+                let awake = seen.load(Ordering::SeqCst) >= 3;
+                Box::pin(async move { awake })
+            },
+        );
+        let started = tokio::time::Instant::now();
+        node.wake().await.unwrap();
+        assert_eq!(sends.load(Ordering::SeqCst), 3);
+        assert_eq!(started.elapsed().as_secs(), 31);
     }
 
     #[tokio::test]

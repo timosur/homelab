@@ -109,12 +109,14 @@ fn now_millis() -> u64 {
 /// - [`Conflict`](ConfigMapApiError::Conflict) is a compare-and-swap conflict
 ///   (the ConfigMap changed underneath — another replica wrote in between);
 ///   the caller re-reads and retries.
-/// - [`Unavailable`](ConfigMapApiError::Unavailable) is any other failure (the
-///   API is unreachable or the call was rejected): transient, and the gate
-///   surfaces it as [`GateError::Unavailable`] — never a silent success.
+/// - [`Status`](ConfigMapApiError::Status) is any other HTTP error answer and
+///   [`Unavailable`](ConfigMapApiError::Unavailable) no usable answer at all;
+///   the gate surfaces both as [`GateError::Unavailable`] — never a silent
+///   success.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigMapApiError {
     Conflict,
+    Status(u16, String),
     Unavailable(String),
 }
 
@@ -123,6 +125,12 @@ impl std::fmt::Display for ConfigMapApiError {
         match self {
             ConfigMapApiError::Conflict => {
                 write!(f, "the interlock configmap changed underneath us")
+            }
+            ConfigMapApiError::Status(code, message) => {
+                write!(
+                    f,
+                    "the interlock API answered with status {code}: {message}"
+                )
             }
             ConfigMapApiError::Unavailable(reason) => {
                 write!(f, "the interlock API is unavailable: {reason}")
@@ -153,10 +161,10 @@ pub trait ConfigMapApi: Send + Sync + 'static {
 
 /// How many times a conflicting write retries before it gives up (the bound:
 /// a ConfigMap that keeps changing must not stall the gate forever).
-const CAS_MAX_RETRIES: usize = 5;
+pub(crate) const CAS_MAX_RETRIES: usize = 5;
 /// The initial and maximum backoff between CAS retries (±20% jitter).
-const CAS_BASE_DELAY: Duration = Duration::from_millis(50);
-const CAS_MAX_DELAY: Duration = Duration::from_millis(400);
+pub(crate) const CAS_BASE_DELAY: Duration = Duration::from_millis(50);
+pub(crate) const CAS_MAX_DELAY: Duration = Duration::from_millis(400);
 
 /// Compare-and-swap write: read the ConfigMap, apply `update`, write it back
 /// on the observed `resourceVersion`. A conflict (or a create race) retries
@@ -259,7 +267,6 @@ pub struct Claimed {
     pub owner: String,
     pub nodes: BTreeMap<String, NodeState>,
     /// The whole ConfigMap data as of the claim.
-    #[allow(dead_code)] // the workspace gate (the next stage) reads its records
     pub data: BTreeMap<String, String>,
 }
 
@@ -311,7 +318,7 @@ fn legacy_epoch(data: &BTreeMap<String, String>) -> Result<u64, InterlockError> 
     Ok(epoch.max(0) as u64)
 }
 
-/// The state of a node without a `node.<name>` key.
+/// The state the Python version left behind.
 fn legacy_state(data: &BTreeMap<String, String>) -> Result<NodeState, InterlockError> {
     let phase = match data.get(LEGACY_PHASE_KEY).map(String::as_str) {
         None | Some("idle") => NodePhase::Idle,
@@ -483,9 +490,21 @@ impl Interlock {
         }
     }
 
-    /// Put this replica's live entry into `data`; returns the entry.
+    /// Put this replica's live entry into `data`; returns the entry. A
+    /// restarted container keeps the last activity its predecessor recorded.
     fn insert_entry(&self, data: &mut BTreeMap<String, String>) -> ActivityEntry {
-        let entry = self.entry();
+        let mut entry = self.entry();
+        let stored = data
+            .get(&self.key())
+            .and_then(|value| serde_json::from_str::<ActivityEntry>(value).ok());
+        for (node, last) in stored
+            .map(|stored| stored.last_activity)
+            .into_iter()
+            .flatten()
+        {
+            let newest = entry.last_activity.entry(node).or_default();
+            *newest = last.max(*newest);
+        }
         // The entry is a plain struct: serialization cannot fail.
         let json =
             serde_json::to_string(&entry).expect("the activity entry is always serializable");
@@ -616,16 +635,39 @@ impl Interlock {
                 // earlier takeover was lost.
                 let takeover = data.get(OWNER_KEY) != Some(&self.owner);
                 let legacy = legacy_state(data)?;
+                // Only the Python version raises `epoch` above all node epochs.
+                // Otherwise the legacy phase is old and says nothing anymore.
+                let highest = data
+                    .keys()
+                    .filter_map(|key| key.strip_prefix(NODE_PREFIX))
+                    .filter_map(|node| stored_state(data, node).ok()?)
+                    .map(|state| state.epoch)
+                    .max();
+                let python_ran = takeover && Some(legacy.epoch) > highest;
                 let mut states = BTreeMap::new();
                 for node in nodes {
                     let stored = stored_state(data, node)?;
-                    let mut state = stored.unwrap_or(legacy);
+                    let mut state = stored.unwrap_or(NodeState {
+                        epoch: legacy.epoch,
+                        phase: if python_ran {
+                            legacy.phase
+                        } else {
+                            NodePhase::Idle
+                        },
+                    });
+                    if python_ran {
+                        state.epoch = legacy.epoch;
+                        if legacy.phase == NodePhase::Releasing {
+                            state.phase = NodePhase::Releasing;
+                        }
+                    }
                     if state.phase == NodePhase::Releasing {
                         if previous.is_none() || stored.is_none() {
                             leadership.blocked.insert(node.clone());
                         }
                     } else if leadership.blocked.remove(node) || takeover || stored.is_none() {
-                        state.epoch += 1;
+                        // A guard may have seen any epoch up to the legacy one.
+                        state.epoch = state.epoch.max(legacy.epoch) + 1;
                     }
                     if stored != Some(state) {
                         store_state(data, node, state)?;
@@ -748,6 +790,22 @@ impl Interlock {
             tracing::debug!(%node, %reason, "the node is not idle");
         }
         Ok(reason.is_none())
+    }
+
+    /// Whether a live session or request on any replica needs `node`. Unlike
+    /// for a suspend, an entry that cannot be read does not count: it would
+    /// wake the node forever.
+    pub fn in_use(&self, claimed: &Claimed, node: &str) -> bool {
+        let now = SystemTime::now();
+        let mut data = claimed.data.clone();
+        self.insert_entry(&mut data);
+        data.iter()
+            .filter(|(key, _)| key.starts_with(ACTIVITY_PREFIX))
+            .filter_map(|(_, value)| serde_json::from_str::<ActivityEntry>(value).ok())
+            .any(|entry| {
+                entry.is_fresh(now, self.settings.entry_ttl)
+                    && entry.counts.get(node).is_some_and(|count| *count > 0)
+            })
     }
 
     fn lock_leadership(&self) -> std::sync::MutexGuard<'_, Option<Leadership>> {
@@ -1036,6 +1094,7 @@ pub mod kube_api {
             // A compare-and-swap conflict: the ConfigMap exists (create) or
             // changed underneath (replace).
             kube::Error::Api(api) if api.code == 409 => ConfigMapApiError::Conflict,
+            kube::Error::Api(api) => ConfigMapApiError::Status(api.code, api.message),
             other => ConfigMapApiError::Unavailable(other.to_string()),
         }
     }
@@ -1805,7 +1864,7 @@ pub mod tests {
         let interlock = leader(&api, "pod-a");
         let nodes = names(&["a", "b", "new"]);
         let claimed = interlock.claim(&nodes).await.unwrap();
-        assert_eq!(claimed.nodes["a"], state(4, NodePhase::Idle));
+        assert_eq!(claimed.nodes["a"], state(10, NodePhase::Idle));
         assert_eq!(claimed.nodes["b"], state(10, NodePhase::Suspending));
         assert_eq!(claimed.nodes["new"], state(10, NodePhase::Idle));
         assert_eq!(api.data()["epoch"], "10");
@@ -1819,9 +1878,9 @@ pub mod tests {
         assert_eq!(interlock.retire_epoch("b").await.unwrap(), 11);
         assert_eq!(api.data()["epoch"], "11");
         assert_eq!(api.data()["node.b"], r#"{"epoch":11,"phase":"suspending"}"#);
-        // A node below the mark leaves it alone.
+        // A node that stays within the mark leaves it alone.
         interlock.begin_suspend("a", Duration::ZERO).await.unwrap();
-        assert_eq!(interlock.retire_epoch("a").await.unwrap(), 5);
+        assert_eq!(interlock.retire_epoch("a").await.unwrap(), 11);
         assert_eq!(api.data()["epoch"], "11");
         assert!(matches!(
             interlock.retire_epoch("new").await,
@@ -1874,8 +1933,51 @@ pub mod tests {
             );
         });
         let claimed = interlock.claim(&nodes).await.unwrap();
-        assert_eq!(claimed.nodes["a"], state(6, NodePhase::Idle));
+        assert_eq!(claimed.nodes["a"], state(7, NodePhase::Idle));
         interlock.begin_suspend("a", Duration::ZERO).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_release_python_left_behind_blocks_until_it_is_reset_once() {
+        let api = seeded(&[
+            ("epoch", "20"),
+            ("owner", "python"),
+            ("phase", "releasing"),
+            ("node.a", r#"{"epoch":5,"phase":"idle"}"#),
+        ]);
+        let nodes = names(&["a"]);
+        let first = leader(&api, "pod-a");
+        let claimed = first.claim(&nodes).await.unwrap();
+        assert_eq!(claimed.nodes["a"], state(20, NodePhase::Releasing));
+        assert!(matches!(
+            first.begin_suspend("a", Duration::ZERO).await,
+            Err(InterlockError::Busy(_))
+        ));
+        api.edit(|data| {
+            data.insert(
+                "node.a".to_string(),
+                r#"{"epoch":20,"phase":"idle"}"#.to_string(),
+            );
+        });
+        // The legacy phase is still there, but blocks no one again: neither
+        // the next leader nor a node added later.
+        let second = leader(&api, "pod-b");
+        let claimed = second.claim(&names(&["a", "new"])).await.unwrap();
+        assert_eq!(api.data()["phase"], "releasing");
+        assert_eq!(claimed.nodes["a"], state(21, NodePhase::Idle));
+        assert_eq!(claimed.nodes["new"], state(21, NodePhase::Idle));
+    }
+
+    #[tokio::test]
+    async fn a_release_of_ours_still_blocks_after_python_ran() {
+        let api = seeded(&[
+            ("epoch", "20"),
+            ("owner", "python"),
+            ("phase", "idle"),
+            ("node.a", r#"{"epoch":5,"phase":"releasing"}"#),
+        ]);
+        let claimed = leader(&api, "pod-a").claim(&names(&["a"])).await.unwrap();
+        assert_eq!(claimed.nodes["a"], state(20, NodePhase::Releasing));
     }
 
     #[tokio::test]
@@ -1923,6 +2025,25 @@ pub mod tests {
             .begin_suspend("desktop", Duration::ZERO)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restarted_container_keeps_the_last_activity() {
+        let api = seeded(&[]);
+        let first = leader(&api, "pod-a");
+        first.activity.touch("desktop");
+        first.beat().await.unwrap();
+        let last = api.entry("pod-a").unwrap().last_activity;
+        assert!(last.contains_key("desktop"));
+
+        let restarted = leader(&api, "pod-a");
+        restarted.beat().await.unwrap();
+        assert_eq!(api.entry("pod-a").unwrap().last_activity, last);
+        // Newer activity replaces it.
+        std::thread::sleep(Duration::from_millis(2));
+        restarted.activity.touch("desktop");
+        restarted.beat().await.unwrap();
+        assert!(api.entry("pod-a").unwrap().last_activity["desktop"] > last["desktop"]);
     }
 
     #[tokio::test]
