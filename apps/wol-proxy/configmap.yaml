@@ -40,9 +40,27 @@ data:
         sandboxPowerInterlockEnabled: true
         # Pending/running Dark Factory image builds are pinned to this node: wake it, keep it awake.
         buildNamespace: dark-factory-builds
-        # sandboxPool (desktop + homelab-gpu) and the gpu SSH target are removed while homelab-gpu
-        # is down: the shared gate needs every pool worker ready, so a dead GPU blocked all sandboxes.
-        # A pool needs >= 2 workers, so this falls back to single-node mode. Restore from git history.
+        # homelab-gpu is in the pool only so wol-proxy owns its power: the dev-gpu SSH target must be
+        # a worker of this group, and the pool coordinates the ollama backend's sleep. Dark Factory
+        # sandboxes still land on the desktop only (homelab-gpu has no sandbox-worker label). The
+        # shared gate needs every worker ready, so a dead GPU blocks Dark Factory (as on 2026-12-17).
+        sandboxPool:
+          backends: [ollama]
+          workers:
+            - node: homelab-amd-desktop
+              suspendHost: "192.168.2.241"
+              wolMac: "30:9c:23:8a:30:e3"
+              wolHost: "192.168.2.100"
+              wolBroadcast: "192.168.2.255"
+              powerKeyPath: /run/desktop-power-ssh/id
+              knownHostsPath: /run/desktop-ssh/known_hosts
+            - node: homelab-gpu
+              suspendHost: "192.168.2.47"
+              wolMac: "2c:f0:5d:05:9d:80"
+              wolHost: "192.168.2.100"
+              wolBroadcast: "192.168.2.255"
+              powerKeyPath: /run/gpu-power-ssh/id
+              knownHostsPath: /run/gpu-ssh/known_hosts
         wolMac: "30:9c:23:8a:30:e3"
         wolHost: "192.168.2.100"
         wolBroadcast: "192.168.2.255"
@@ -65,11 +83,11 @@ data:
     # <nodeIP>:2222, the sandbox hostPort (see apps/dev-sandbox). The shared
     # power interlock counts active sessions in ssh_active.
     sshTargets:
-      - name: desktop
-        listenPort: 2202
-        targetHost: "192.168.2.241"
+      - name: gpu
+        listenPort: 2201
+        targetHost: "192.168.2.47"
         targetPort: 2222
-        wolMac: "30:9c:23:8a:30:e3"
+        wolMac: "2c:f0:5d:05:9d:80"
         wolHost: "192.168.2.100"
         wolBroadcast: "192.168.2.255"
         wakeTimeoutSeconds: 300

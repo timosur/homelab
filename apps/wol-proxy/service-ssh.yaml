@@ -14,7 +14,3 @@ spec:
       port: 2201
       targetPort: 2201
       name: ssh-gpu
-    - protocol: TCP
-      port: 2202
-      targetPort: 2202
-      name: ssh-desktop
