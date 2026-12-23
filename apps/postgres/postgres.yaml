@@ -5,6 +5,8 @@ metadata:
   namespace: postgres
 spec:
   instances: 1
+  # Major upgrades require the same OS distribution on both images (CNPG).
+  imageName: ghcr.io/cloudnative-pg/postgresql:17.12-standard-trixie
   enablePDB: false
   enableSuperuserAccess: true
   superuserSecret:
