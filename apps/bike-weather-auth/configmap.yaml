@@ -5,6 +5,7 @@ metadata:
   namespace: bike-weather-auth
 data:
   TZ: "Europe/Berlin"
+  AUTHENTIK_WEB__BASE_URL: "https://auth.bike-weather.com"
   AUTHENTIK_REDIS__HOST: "bike-weather-auth-redis"
   AUTHENTIK_POSTGRESQL__HOST: "central-postgres-rw.postgres.svc.cluster.local"
   AUTHENTIK_POSTGRESQL__PORT: "5432"
