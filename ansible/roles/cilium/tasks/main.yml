@@ -84,6 +84,7 @@
   ansible.builtin.command:
     cmd: >
       cilium {{ cilium_operation }}
+      --version {{ cilium_version }}
       --values /etc/cilium/values.yaml
       --set cluster.name=home
       --set cluster.id=2
