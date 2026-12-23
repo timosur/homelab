@@ -63,7 +63,6 @@ homelab/
 ├── apps/                       # Application definitions and ArgoCD apps
 │   ├── _argocd/               # ArgoCD Application manifests
 │   ├── root.yaml              # Root ArgoCD Application (App of Apps)
-│   ├── affine/                # Knowledge base / notes
 │   ├── agent-sandbox/         # Agent sandbox controller
 │   ├── agentgateway/          # LLM and MCP gateway
 │   ├── argocd/                # ArgoCD self-management overlay
@@ -242,7 +241,6 @@ wol-proxy's wake-on-connect SSH ports on the home LAN. See
 
 | Application | Description | URL |
 |---|---|---|
-| **affine** | Knowledge base and notes | `affine.home.timosur.com` |
 | **atuin** | Shell history sync | `atuin.home.timosur.com` |
 | **bike-weather** | Bike weather app | `bike-weather.com` |
 | **garden** | Garden management and planning | `garden.home.timosur.com` |
