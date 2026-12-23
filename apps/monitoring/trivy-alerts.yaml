@@ -1,0 +1,65 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: trivy-alerts
+  namespace: monitoring
+  labels:
+    release: monitoring
+spec:
+  groups:
+    - name: trivy-vulnerabilities
+      interval: 1m
+      rules:
+        # One alert per workload (namespace, resource_kind, resource_name), not per
+        # CVE. Severity label values are title case (Critical) — verified against
+        # trivy-operator v0.37.0 pkg/metrics.
+        - alert: TrivyCriticalVulnerability
+          expr: >
+            sum by (namespace, resource_kind, resource_name) (
+              trivy_image_vulnerabilities{severity="Critical"} > 0
+            )
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.resource_kind }} {{ $labels.resource_name }} in namespace {{ $labels.namespace }} has critical vulnerabilities"
+            description: >-
+              {{ $value | printf "%.0f" }} critical vulnerabilities across the images
+              of this workload (latest scans). See the Trivy "Cluster Vulnerabilities"
+              dashboard.
+        # fixed_version exists as a label on trivy_vulnerability_id; the empty string
+        # means "no fix released yet" (Prometheus has no NULL).
+        - alert: TrivyCriticalVulnerabilityFixAvailable
+          expr: >
+            sum by (namespace, resource_kind, resource_name) (
+              trivy_vulnerability_id{severity="Critical", fixed_version!=""}
+            ) > 0
+          for: 1h
+          labels:
+            severity: critical
+          annotations:
+            summary: "Fix available for critical vulnerabilities in {{ $labels.resource_name }} (namespace {{ $labels.namespace }})"
+            description: >-
+              {{ $value | printf "%.0f" }} critical vulnerabilities in this workload
+              have a fixed package version available. Upgrade to clear them. Per-CVE
+              details (vuln_id, installed/fixed version) are in the "Vulnerabilities
+              (per CVE)" table on the Trivy "Cluster Vulnerabilities" dashboard.
+        # ServiceMonitor targets carry job="serviceMonitor/<ns>/<name>/<endpoint-index>".
+        # absent() alone cannot see a missing operator pod, so also alert when the
+        # scrape target itself is down.
+        - alert: TrivyOperatorMetricsMissing
+          expr: >
+            absent(trivy_image_vulnerabilities)
+            or
+            up{job=~"serviceMonitor/trivy-system/trivy-operator/.*"} == 0
+          for: 1h
+          labels:
+            severity: warning
+            namespace: trivy-system
+          annotations:
+            summary: "No Trivy Operator metrics or the scrape target is down"
+            description: >-
+              Prometheus has no trivy_image_vulnerabilities samples (the operator may
+              be down or the ServiceMonitor not selected), or the trivy-operator
+              scrape target in namespace trivy-system is down. Check
+              `kubectl -n trivy-system get pods` and the Prometheus targets page.
