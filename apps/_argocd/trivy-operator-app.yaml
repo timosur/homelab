@@ -27,8 +27,12 @@ spec:
           operator:
             scanJobsConcurrentLimit: 1
             vulnerabilityScannerScanOnlyCurrentRevisions: true
+            # Per-CVE series (trivy_vulnerability_id) back the dashboard table and
+            # the fix-available alert. Bounded by trivy.severity CRITICAL,HIGH.
+            metricsVulnIdEnabled: true
+          # Prometheus picks up any ServiceMonitor (selector nil-uses-helm-values false).
           serviceMonitor:
-            enabled: false
+            enabled: true
   destination:
     server: https://kubernetes.default.svc
     namespace: trivy-system
