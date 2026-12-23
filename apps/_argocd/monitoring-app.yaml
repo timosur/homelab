@@ -154,7 +154,8 @@ spec:
             # Chart default excludes all of /var/lib/kubelet/. Only drop per-pod mounts so CSI
             # staging mounts (.../plugins/kubernetes.io/csi/<driver>/<hash>/globalmount) are
             # visible for the FilesystemReadOnly alert (storage-alerts.yaml).
-            extraArgs:
+            # defaultArgs (not extraArgs): the chart sets these flags itself and node-exporter rejects repeats.
+            defaultArgs:
               - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run/containerd/.+|var/lib/docker/.+|var/lib/kubelet/pods/.+)($|/)
               - --collector.filesystem.fs-types-exclude=^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs|erofs)$
           kubeStateMetrics:
@@ -195,6 +196,11 @@ spec:
                   regex: '(apiserver_request_sli_duration_seconds|apiserver_request_body_size_bytes|apiserver_watch_list_duration_seconds|apiserver_response_sizes|apiserver_watch_cache_read_wait_seconds|apiserver_watch_events_sizes)_bucket'
           prometheusOperator:
             enabled: true
+            # cert-manager issues the webhook cert instead of the PostSync patch Job, which waits for
+            # full app health and hangs every sync while a wake-on-LAN node (node-exporter) is asleep.
+            admissionWebhooks:
+              certManager:
+                enabled: true
     # Loki — log aggregation (monolithic mode)
     - repoURL: https://grafana.github.io/helm-charts
       chart: loki
