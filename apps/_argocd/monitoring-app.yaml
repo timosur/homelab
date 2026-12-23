@@ -209,6 +209,9 @@ spec:
         valuesObject:
           deploymentMode: SingleBinary
           loki:
+            # chart 7.7.0 pins 3.6.11; 3.6.24 fixes critical grpc-gateway CVE
+            image:
+              tag: 3.6.24
             auth_enabled: false
             commonConfig:
               replication_factor: 1
@@ -272,6 +275,8 @@ spec:
       helm:
         valuesObject:
           tempo:
+            # chart 1.24.4 (latest) ships 2.9.0; 2.10.11 fixes critical grpc/grpc-gateway/stdlib CVEs
+            tag: 2.10.11
             retention: 72h
             storage:
               trace:
