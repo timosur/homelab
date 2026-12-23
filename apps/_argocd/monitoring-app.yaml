@@ -159,6 +159,40 @@ spec:
               - --collector.filesystem.fs-types-exclude=^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs|erofs)$
           kubeStateMetrics:
             enabled: true
+          # k3s runs the control plane in one process: these have no separate endpoints (no targets, empty dashboards).
+          kubeControllerManager:
+            enabled: false
+          kubeEtcd:
+            enabled: false
+          kubeScheduler:
+            enabled: false
+          kubeProxy:
+            enabled: false
+          kubelet:
+            serviceMonitor:
+              metricRelabelings:
+                # chart default
+                - action: drop
+                  sourceLabels: [__name__, le]
+                  regex: '(csi_operations|storage_operation_duration)_seconds_bucket;(0.25|2.5|15|25|120|600)(\.0)?'
+                # k3s serves the embedded apiserver/etcd/scheduler metrics on the kubelet too (~100k duplicate series).
+                - action: drop
+                  sourceLabels: [__name__]
+                  regex: '(apiserver|etcd|scheduler)_.+'
+          kubeApiServer:
+            serviceMonitor:
+              metricRelabelings:
+                # chart defaults
+                - action: drop
+                  sourceLabels: [__name__, le]
+                  regex: '(etcd_request|apiserver_request_slo|apiserver_request_sli|apiserver_request)_duration_seconds_bucket;(0\.15|0\.2|0\.3|0\.35|0\.4|0\.45|0\.6|0\.7|0\.8|0\.9|1\.25|1\.5|1\.75|2|3|3\.5|4|4\.5|6|7|8|9|15|20|40|45|50)(\.0)?'
+                - action: drop
+                  sourceLabels: [__name__, le]
+                  regex: 'apiserver_watch_events_dispatch_duration_seconds_bucket;(0\.0005|0\.005|0\.025|0\.05|0\.25|0\.5|2\.5)'
+                # High-cardinality histograms no dashboard or alert here uses (~30k series).
+                - action: drop
+                  sourceLabels: [__name__]
+                  regex: '(apiserver_request_sli_duration_seconds|apiserver_request_body_size_bytes|apiserver_watch_list_duration_seconds|apiserver_response_sizes|apiserver_watch_cache_read_wait_seconds|apiserver_watch_events_sizes)_bucket'
           prometheusOperator:
             enabled: true
     # Loki — log aggregation (monolithic mode)
@@ -377,7 +411,10 @@ spec:
                 port: 4317
                 targetPort: 4317
                 protocol: TCP
+          # Alloy only receives Faro/OTLP (no node-local collection), so one replica is enough.
           controller:
+            type: deployment
+            replicas: 1
             resources:
               requests:
                 cpu: 50m
