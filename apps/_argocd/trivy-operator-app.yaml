@@ -29,9 +29,6 @@ spec:
             vulnerabilityScannerScanOnlyCurrentRevisions: true
           serviceMonitor:
             enabled: false
-    - repoURL: https://github.com/timosur/homelab.git
-      targetRevision: HEAD
-      path: apps/trivy-operator
   destination:
     server: https://kubernetes.default.svc
     namespace: trivy-system

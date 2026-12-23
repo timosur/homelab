@@ -95,7 +95,6 @@ homelab/
 │   ├── smb-csi-driver/        # SMB storage driver
 │   ├── synology-csi-driver/   # Synology NAS storage driver
 │   ├── tetragon/              # Runtime security observability
-│   ├── trivy-operator/        # Vulnerability scanning
 │   ├── vaultwarden/           # Password manager
 │   ├── vinyl-manager/         # Vinyl collection manager
 │   └── wol-proxy/             # Wake-on-LAN proxy for the GPU/desktop node
