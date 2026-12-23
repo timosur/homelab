@@ -20,18 +20,19 @@ spec:
               limits:
                 cpu: 500m
                 memory: 500M
-          scanJob:
-            tolerations: []
-            nodeSelector:
+          trivyOperator:
+            scanJobNodeSelector:
               kubernetes.io/hostname: homelab-amd
+            scanJobTolerations: []
           operator:
             scanJobsConcurrentLimit: 1
             vulnerabilityScannerScanOnlyCurrentRevisions: true
+            # Per-CVE series (trivy_vulnerability_id) back the dashboard table and
+            # the fix-available alert. Bounded by trivy.severity CRITICAL,HIGH.
+            metricsVulnIdEnabled: true
+          # Prometheus picks up any ServiceMonitor (selector nil-uses-helm-values false).
           serviceMonitor:
-            enabled: false
-    - repoURL: https://github.com/timosur/homelab.git
-      targetRevision: HEAD
-      path: apps/trivy-operator
+            enabled: true
   destination:
     server: https://kubernetes.default.svc
     namespace: trivy-system

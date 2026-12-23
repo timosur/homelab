@@ -10,3 +10,5 @@ resources:
   - storage-alerts.yaml
   - postgres-alerts.yaml
   - kata-pod-metrics.yaml
+  - trivy-dashboard.yaml
+  - trivy-alerts.yaml
