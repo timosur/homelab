@@ -1,0 +1,340 @@
+# Grafana dashboard for Trivy Operator vulnerability metrics, discovered by the
+# kube-prometheus-stack Grafana dashboard sidecar (label grafana_dashboard="1",
+# searchNamespace ALL).
+#
+# Metric/label names verified against trivy-operator v0.37.0 (chart 0.39.0),
+# pkg/metrics/collector.go and types.go: metrics trivy_image_vulnerabilities
+# and trivy_vulnerability_id; severity label values are title case
+# (Critical, High, ...), matching the "severity" template variable below.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: trivy-vulnerabilities
+  namespace: monitoring
+  labels:
+    grafana_dashboard: "1"
+data:
+  trivy-vulnerabilities.json: |
+    {
+      "uid": "trivy-vulnerabilities",
+      "title": "Cluster Vulnerabilities",
+      "tags": ["trivy", "security"],
+      "timezone": "browser",
+      "editable": false,
+      "schemaVersion": 39,
+      "refresh": "10m",
+      "time": { "from": "now-30d", "to": "now" },
+      "templating": {
+        "list": [
+          {
+            "name": "datasource",
+            "label": "Data source",
+            "type": "datasource",
+            "query": "prometheus",
+            "current": {},
+            "hide": 0
+          },
+          {
+            "name": "namespace",
+            "label": "Namespace",
+            "type": "query",
+            "datasource": { "type": "prometheus", "uid": "${datasource}" },
+            "query": "label_values(trivy_image_vulnerabilities, namespace)",
+            "includeAll": true,
+            "multi": true,
+            "current": { "text": "All", "value": "$__all" },
+            "refresh": 2,
+            "sort": 1
+          },
+          {
+            "name": "severity",
+            "label": "Severity",
+            "type": "custom",
+            "query": "Critical,High",
+            "includeAll": true,
+            "multi": true,
+            "current": { "text": "All", "value": "$__all" }
+          }
+        ]
+      },
+      "panels": [
+        {
+          "id": 1,
+          "type": "stat",
+          "title": "Critical vulnerabilities (total)",
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "gridPos": { "h": 5, "w": 8, "x": 0, "y": 0 },
+          "options": {
+            "colorMode": "value",
+            "graphMode": "area",
+            "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+            "textMode": "auto"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green", "value": null },
+                  { "color": "red", "value": 1 }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "${datasource}" },
+              "expr": "sum(trivy_image_vulnerabilities{severity=\"Critical\", namespace=~\"$namespace\"})",
+              "legendFormat": "Critical",
+              "instant": true,
+              "range": false
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "type": "stat",
+          "title": "High vulnerabilities (total)",
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "gridPos": { "h": 5, "w": 8, "x": 8, "y": 0 },
+          "options": {
+            "colorMode": "value",
+            "graphMode": "area",
+            "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+            "textMode": "auto"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  { "color": "green", "value": null },
+                  { "color": "orange", "value": 1 }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "${datasource}" },
+              "expr": "sum(trivy_image_vulnerabilities{severity=\"High\", namespace=~\"$namespace\"})",
+              "legendFormat": "High",
+              "instant": true,
+              "range": false
+            }
+          ]
+        },
+        {
+          "id": 3,
+          "type": "piechart",
+          "title": "Vulnerabilities by severity",
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "gridPos": { "h": 5, "w": 8, "x": 16, "y": 0 },
+          "options": {
+            "legend": { "displayMode": "list", "placement": "right", "showLegend": true },
+            "pieType": "donut",
+            "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+            "tooltip": { "mode": "single", "sort": "none" }
+          },
+          "fieldConfig": {
+            "defaults": { "unit": "short" },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "${datasource}" },
+              "expr": "sum by (severity) (trivy_image_vulnerabilities{severity=~\"$severity\", namespace=~\"$namespace\"})",
+              "legendFormat": "{{severity}}",
+              "instant": true,
+              "range": false
+            }
+          ]
+        },
+        {
+          "id": 4,
+          "type": "timeseries",
+          "title": "Critical/High totals over time",
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "gridPos": { "h": 9, "w": 12, "x": 0, "y": 5 },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["lastNotNull"] },
+            "tooltip": { "mode": "multi", "sort": "desc" }
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "drawStyle": "lines",
+                "fillOpacity": 10,
+                "lineWidth": 1,
+                "showPoints": "auto",
+                "spanNulls": true
+              }
+            },
+            "overrides": [
+              {
+                "matcher": { "id": "byName", "options": "Critical" },
+                "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }]
+              },
+              {
+                "matcher": { "id": "byName", "options": "High" },
+                "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } }]
+              }
+            ]
+          },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "${datasource}" },
+              "expr": "sum by (severity) (trivy_image_vulnerabilities{severity=~\"$severity\", namespace=~\"$namespace\"})",
+              "legendFormat": "{{severity}}"
+            }
+          ]
+        },
+        {
+          "id": 5,
+          "type": "table",
+          "title": "Vulnerabilities by namespace and severity",
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "gridPos": { "h": 9, "w": 12, "x": 12, "y": 5 },
+          "options": {
+            "cellHeight": "sm",
+            "footer": { "show": false },
+            "showHeader": true,
+            "sortBy": [{ "displayName": "Vulnerabilities", "desc": true }]
+          },
+          "fieldConfig": {
+            "defaults": { "unit": "short", "custom": { "align": "auto" } },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "${datasource}" },
+              "expr": "sum by (namespace, severity) (trivy_image_vulnerabilities{severity=~\"$severity\", namespace=~\"$namespace\"})",
+              "legendFormat": "",
+              "instant": true,
+              "format": "table"
+            }
+          ],
+          "transformations": [
+            {
+              "id": "organize",
+              "options": {
+                "excludeByName": { "Time": true },
+                "renameByName": {
+                  "namespace": "Namespace",
+                  "severity": "Severity",
+                  "Value": "Vulnerabilities"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": 6,
+          "type": "table",
+          "title": "Top images by Critical+High vulnerabilities",
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "gridPos": { "h": 11, "w": 12, "x": 0, "y": 14 },
+          "options": {
+            "cellHeight": "sm",
+            "footer": { "show": false },
+            "showHeader": true,
+            "sortBy": [{ "displayName": "Critical+High", "desc": true }]
+          },
+          "fieldConfig": {
+            "defaults": { "unit": "short", "custom": { "align": "auto" } },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "${datasource}" },
+              "expr": "topk(15, sum by (namespace, image_registry, image_repository, image_tag) (trivy_image_vulnerabilities{severity=~\"Critical|High\", namespace=~\"$namespace\"}))",
+              "legendFormat": "",
+              "instant": true,
+              "format": "table"
+            }
+          ],
+          "transformations": [
+            {
+              "id": "organize",
+              "options": {
+                "excludeByName": { "Time": true },
+                "renameByName": {
+                  "namespace": "Namespace",
+                  "image_registry": "Registry",
+                  "image_repository": "Repository",
+                  "image_tag": "Tag",
+                  "Value": "Critical+High"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": 7,
+          "type": "table",
+          "title": "Vulnerabilities (per CVE)",
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "gridPos": { "h": 11, "w": 12, "x": 12, "y": 14 },
+          "options": {
+            "cellHeight": "sm",
+            "footer": { "show": false },
+            "showHeader": true
+          },
+          "fieldConfig": {
+            "defaults": { "unit": "short", "custom": { "align": "auto" } },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "${datasource}" },
+              "expr": "sum by (vuln_id, severity, namespace, resource_kind, resource_name, image_registry, image_repository, image_tag, installed_version, fixed_version, resource, package_type) (trivy_vulnerability_id{severity=~\"$severity\", namespace=~\"$namespace\"})",
+              "legendFormat": "",
+              "instant": true,
+              "format": "table"
+            }
+          ],
+          "transformations": [
+            {
+              "id": "organize",
+              "options": {
+                "excludeByName": { "Time": true },
+                "renameByName": {
+                  "vuln_id": "CVE",
+                  "severity": "Severity",
+                  "namespace": "Namespace",
+                  "resource_kind": "Kind",
+                  "resource_name": "Workload",
+                  "image_registry": "Registry",
+                  "image_repository": "Repository",
+                  "image_tag": "Tag",
+                  "installed_version": "Installed version",
+                  "fixed_version": "Fixed version",
+                  "resource": "Resource",
+                  "package_type": "Package type",
+                  "Value": "# findings"
+                },
+                "indexByName": {
+                  "vuln_id": 0,
+                  "severity": 1,
+                  "namespace": 2,
+                  "resource_kind": 3,
+                  "resource_name": 4,
+                  "image_registry": 5,
+                  "image_repository": 6,
+                  "image_tag": 7,
+                  "installed_version": 8,
+                  "fixed_version": 9,
+                  "resource": 10,
+                  "package_type": 11
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
