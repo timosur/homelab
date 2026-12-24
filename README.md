@@ -95,7 +95,6 @@ homelab/
 │   ├── synology-csi-driver/   # Synology NAS storage driver
 │   ├── tetragon/              # Runtime security observability
 │   ├── vaultwarden/           # Password manager
-│   ├── vinyl-manager/         # Vinyl collection manager
 │   └── wol-proxy/             # Wake-on-LAN proxy for the GPU/desktop node
 ├── networking/                 # Networking configurations
 │   ├── kustomization.yaml
@@ -254,7 +253,6 @@ wol-proxy's wake-on-connect SSH ports on the home LAN. See
 | **pi-hole** | DNS-level ad blocking | `pihole.home.timosur.com` |
 | **portfolio** | Personal portfolio website | `timosur.com` |
 | **vaultwarden** | Password manager | `vault.home.timosur.com` |
-| **vinyl-manager** | Vinyl record collection manager | `vinyl.home.timosur.com` |
 
 ## Networking
 

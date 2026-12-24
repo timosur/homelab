@@ -8,9 +8,6 @@ spec:
     - group: gateway.networking.k8s.io
       kind: HTTPRoute
       namespace: paperless
-    - group: gateway.networking.k8s.io
-      kind: HTTPRoute
-      namespace: vinyl-manager
   to:
     - group: ""
       kind: Service

@@ -32,7 +32,6 @@ resources:
   - open-webui-app.yaml
   - smb-csi-driver-app.yaml
   - synology-csi-driver-app.yaml
-  - vinyl-manager-app.yaml
   - givgroov-app.yaml
   - home-assistant-app.yaml
   - mealie-app.yaml

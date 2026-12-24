@@ -13,4 +13,3 @@ resources:
   - penpot.yaml
   - pi-hole.yaml
   - vaultwarden.yaml
-  - vinyl-manager.yaml

@@ -82,11 +82,6 @@ data:
           hosts:
             - hostname: docs.timosur.com
               target: "paperless.paperless.svc.cluster.local:8000"
-            - hostname: vinyl.home.timosur.com
-              target: "vinyl-frontend.vinyl-manager.svc.cluster.local:3000"
-              pathRoutes:
-                - prefix: /api/
-                  target: "vinyl-backend.vinyl-manager.svc.cluster.local:8000"
           wakePage:
             lang: de
             title: "Desktop-Node wird hochgefahren…"

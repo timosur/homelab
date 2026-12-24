@@ -83,7 +83,7 @@ curl -s localhost:11434/api/tags                             # cached; the GPU n
 
 Then, in this order:
 
-1. Open `docs.timosur.com` and `vinyl.home.timosur.com`: the wake page, then the app. Upload a document
+1. Open `docs.timosur.com`: the wake page, then the app. Upload a document
    to Paperless.
 2. Send a chat message in Open WebUI, and connect to the dev sandbox over SSH.
 3. `wol_proxy_coordinator_accepting` is 1 for each node that is up.
