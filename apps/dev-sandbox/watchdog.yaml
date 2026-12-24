@@ -1,0 +1,138 @@
+# Recreates the dev-gpu pod when its Kata VM loses networking after a node
+# resume. Seen on 2026-12-24: after an S3 resume the pod stayed Running/Ready
+# and the guest was alive (kubectl logs worked), but sshd was unreachable on
+# hostPort 2222 and the pod IP; the host journal showed nothing unusual and the
+# previous resume worked. Only recreating the pod (new VM) fixed it.
+#
+# Probes the same path as wol-proxy (<nodeIP>:2222 from homelab-amd, admitted as
+# the kube-apiserver entity by allow-ingress-from-wol-proxy.yaml), so it must
+# stay pinned to homelab-amd. It dials the node directly, not through wol-proxy,
+# so it never wakes the node or counts as a session. It only acts while the node
+# is Ready before and after the probes, so a suspending node is never touched.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dev-sandbox-watchdog
+  namespace: dev-sandbox
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: dev-sandbox-watchdog
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: dev-sandbox-watchdog
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: dev-sandbox-watchdog
+subjects:
+  - kind: ServiceAccount
+    name: dev-sandbox-watchdog
+    namespace: dev-sandbox
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: dev-sandbox-watchdog
+  namespace: dev-sandbox
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dev-sandbox-watchdog
+  namespace: dev-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: dev-sandbox-watchdog
+subjects:
+  - kind: ServiceAccount
+    name: dev-sandbox-watchdog
+    namespace: dev-sandbox
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: dev-sandbox-watchdog
+  namespace: dev-sandbox
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 240
+      template:
+        metadata:
+          # Not app.kubernetes.io/name=dev-sandbox: keeps the sandbox's egress
+          # and ingress policies off this pod.
+          labels:
+            app.kubernetes.io/name: dev-sandbox-watchdog
+        spec:
+          serviceAccountName: dev-sandbox-watchdog
+          restartPolicy: Never
+          nodeSelector:
+            kubernetes.io/hostname: homelab-amd
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: watchdog
+              image: alpine/k8s:1.36.8@sha256:b8b23ddaa464e75889d71fcd8581d19bcad4d0b84d42ee7532afe2806031c034
+              env:
+                - name: HOME
+                  value: /tmp
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -u
+                  node_ready() {
+                    [ "$(kubectl get node homelab-gpu -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+                  }
+                  ssh_up() {
+                    echo | timeout 5 nc 192.168.2.47 2222 2>/dev/null | grep -q '^SSH-'
+                  }
+                  node_ready || { echo "homelab-gpu not Ready (suspended?), skipping"; exit 0; }
+                  [ "$(kubectl -n dev-sandbox get pod dev-gpu -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = True ] \
+                    || { echo "dev-gpu pod not Ready, skipping"; exit 0; }
+                  for i in 1 2 3; do
+                    ssh_up && { echo "sshd reachable"; exit 0; }
+                    echo "probe $i: no SSH banner on 192.168.2.47:2222"
+                    sleep 20
+                  done
+                  node_ready || { echo "homelab-gpu went NotReady during probes, skipping"; exit 0; }
+                  echo "sshd unreachable on a Ready node; recreating dev-gpu. Last sandbox log:"
+                  kubectl -n dev-sandbox logs dev-gpu --tail=30 || true
+                  kubectl -n dev-sandbox delete pod dev-gpu --wait=false
+                  # Fail the job so the incident stays visible in failed job history.
+                  exit 1
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi

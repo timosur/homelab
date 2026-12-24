@@ -9,3 +9,4 @@ resources:
   - rbac.yaml
   - runtime-class.yaml
   - sandbox-gpu.yaml
+  - watchdog.yaml
