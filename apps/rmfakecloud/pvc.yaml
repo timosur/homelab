@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rmfakecloud-data
+  namespace: rmfakecloud
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: homelab-smb
+  resources:
+    requests:
+      storage: 5Gi

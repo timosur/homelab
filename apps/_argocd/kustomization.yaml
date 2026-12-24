@@ -41,6 +41,7 @@ resources:
   - pi-hole-app.yaml
   - portfolio-app.yaml
   - postgres-app.yaml
+  - rmfakecloud-app.yaml
   - wol-proxy-app.yaml
   - kured-app.yaml
   - tetragon-app.yaml

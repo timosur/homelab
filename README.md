@@ -91,6 +91,7 @@ homelab/
 │   ├── pi-hole/               # DNS ad blocker
 │   ├── portfolio/             # Personal portfolio
 │   ├── postgres/              # Shared PostgreSQL clusters
+│   ├── rmfakecloud/           # reMarkable cloud replacement
 │   ├── smb-csi-driver/        # SMB storage driver
 │   ├── synology-csi-driver/   # Synology NAS storage driver
 │   ├── tetragon/              # Runtime security observability
@@ -252,6 +253,7 @@ wol-proxy's wake-on-connect SSH ports on the home LAN. See
 | **penpot** | Design and prototyping | `penpot.home.timosur.com` |
 | **pi-hole** | DNS-level ad blocking | `pihole.home.timosur.com` |
 | **portfolio** | Personal portfolio website | `timosur.com` |
+| **rmfakecloud** | Self-hosted reMarkable cloud | `rmfakecloud.home.timosur.com` |
 | **vaultwarden** | Password manager | `vault.home.timosur.com` |
 
 ## Networking

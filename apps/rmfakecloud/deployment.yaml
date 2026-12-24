@@ -1,0 +1,74 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rmfakecloud
+  namespace: rmfakecloud
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: rmfakecloud
+  template:
+    metadata:
+      labels:
+        app: rmfakecloud
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: rmfakecloud
+          image: ddvk/rmfakecloud:0.0.34@sha256:092dee5f941cfc449b65535519ad1185f05e63e10ff3ec0fc4c62fd4d55255c0
+          ports:
+            - containerPort: 3000
+              name: http
+          env:
+            - name: TZ
+              value: Europe/Berlin
+            - name: DATADIR
+              value: /data
+            # Public URL as seen by the tablet; SW 3.15+ needs https without port.
+            - name: STORAGE_URL
+              value: https://rmfakecloud.home.timosur.com
+            - name: RM_HTTPS_COOKIE
+              value: "true"
+            - name: RM_TRUST_PROXY
+              value: "true"
+          envFrom:
+            - secretRef:
+                name: rmfakecloud-secrets
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          startupProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 10
+            failureThreshold: 30
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 30
+          readinessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: rmfakecloud-data
