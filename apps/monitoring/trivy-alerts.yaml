@@ -23,6 +23,7 @@ spec:
           for: 1h
           labels:
             severity: warning
+            digest: trivy-daily
           annotations:
             summary: "{{ $labels.resource_kind }} {{ $labels.resource_name }} in namespace {{ $labels.namespace }} has critical vulnerabilities with no fix available yet"
             description: >-
@@ -39,6 +40,7 @@ spec:
           for: 1h
           labels:
             severity: critical
+            digest: trivy-daily
           annotations:
             summary: "Fix available for critical vulnerabilities in {{ $labels.resource_name }} (namespace {{ $labels.namespace }})"
             description: >-

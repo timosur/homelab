@@ -121,6 +121,13 @@ spec:
                   - receiver: "null"
                     matchers:
                       - alertname =~ "InfoInhibitor|Watchdog"
+                  # Trivy CVE alerts: one digest mail per day listing all findings (trivy-alerts.yaml).
+                  - receiver: email
+                    matchers:
+                      - digest = "trivy-daily"
+                    group_by: [digest]
+                    group_interval: 24h
+                    repeat_interval: 24h
               receivers:
                 - name: "null"
                 - name: email
