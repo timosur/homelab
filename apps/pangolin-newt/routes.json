@@ -131,6 +131,17 @@
         "name": "dark-factory-webhook-gateway",
         "port": 80
       }
+    },
+    {
+      "name": "Kubernetes Cratekeeper",
+      "domain": "cratekeeper.eu",
+      "subdomain": null,
+      "public": true,
+      "service": {
+        "namespace": "cratekeeper",
+        "name": "cratekeeper",
+        "port": 80
+      }
     }
   ]
 }
