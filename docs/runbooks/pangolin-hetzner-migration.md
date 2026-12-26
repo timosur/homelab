@@ -76,6 +76,7 @@ At the time of writing:
 | `api.pangolin.timosur.com` | Integration API (route reconciler) |
 | `timosur.com`, `auth.`, `docs.`, `mealie.`, `ai.`, `factory-hooks.timosur.com` | `routes.json` |
 | `givgroov.de` | `routes.json` |
+| `cratekeeper.eu` | `routes.json` |
 | `bike-weather.com`, `fahrrad-wetter.com`, `preview.bike-weather.com`, `auth.bike-weather.com` | `routes.json` |
 
 `routes.json` does not use wildcards; if your DNS has a wildcard record for a Pangolin domain, lower it too.
@@ -287,7 +288,7 @@ users and SSO/IdP, organization, domains, sites, resources, API key.
    open `https://app.pangolin.timosur.com/auth/initial-setup` (DNS or `/etc/hosts` pointing at the VM).
 4. In the dashboard: create the organization with ID `timosur` (it must match `organization` in `routes.json`), add and
    verify every domain used by `routes.json` (`timosur.com`, `givgroov.de`, `bike-weather.com`, `fahrrad-wetter.com`,
-   `preview.bike-weather.com`, `auth.bike-weather.com`), configure IdP/users.
+   `preview.bike-weather.com`, `auth.bike-weather.com`, `cratekeeper.eu`), configure IdP/users.
 5. Create a **site** of type Newt. Store its credentials and a new organization API key in Key Vault:
    ```bash
    az keyvault secret set --vault-name homelab-timosur -n pangolin-newt-id     --value '<newt id>'     --output none
