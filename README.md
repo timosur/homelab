@@ -71,6 +71,7 @@ homelab/
 │   ├── bike-weather*/         # Bike weather app (backend, auth, preview)
 │   ├── cert-manager/          # Certificate management (DNS-01)
 │   ├── cloudnative-pg/        # PostgreSQL operator
+│   ├── cratekeeper/           # Cratekeeper landing page
 │   ├── crossplane/            # Crossplane app database composition
 │   ├── dark-factory/          # Dark Factory chart values, runtime class, alerts
 │   ├── dark-factory-sync/     # Git-owned Dark Factory personas and MCP servers
@@ -242,6 +243,7 @@ wol-proxy's wake-on-connect SSH ports on the home LAN. See
 |---|---|---|
 | **atuin** | Shell history sync | `atuin.home.timosur.com` |
 | **bike-weather** | Bike weather app | `bike-weather.com` |
+| **cratekeeper** | Cratekeeper landing page | `cratekeeper.eu` |
 | **garden** | Garden management and planning | `garden.home.timosur.com` |
 | **givgroov** | Music sharing platform | `givgroov.de` |
 | **grafana** | Dashboards (monitoring) | `grafana.home.timosur.com` |
