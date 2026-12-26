@@ -20,7 +20,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: site
-          image: ghcr.io/timosur/cratekeeper/site:latest@sha256:87a66ef83e43e119a6cbdb68b7ca47c2c4d40f5777266a098018e9607167dd95
+          image: ghcr.io/timosur/cratekeeper/site:latest@sha256:0e2eedfd01283e79af85cd100320e3cd66256a6d70bee9a8b0454eabcd8c2fd3
           ports:
             - containerPort: 8080
           securityContext:
