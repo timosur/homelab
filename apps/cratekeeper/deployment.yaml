@@ -20,7 +20,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: site
-          image: ghcr.io/timosur/cratekeeper/site:latest # TODO: pin the digest
+          image: ghcr.io/timosur/cratekeeper/site:latest@sha256:983f510af08013069560ce1631979e7af968f40e96a57ddd3d9056ea81c6cafe
           ports:
             - containerPort: 8080
           securityContext:
