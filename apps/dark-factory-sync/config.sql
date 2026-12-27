@@ -17,7 +17,8 @@ INSERT INTO want_projects VALUES
     ('BIKE',  'bike-weather',  'https://github.com/timosur/bike-weather',  'main', 'github-token'),
     ('GENRE', 'genre-sorter',  'https://github.com/timosur/genre-sorter',  'main', 'github-token'),
     ('VINYL', 'vinyl-manager', 'https://github.com/timosur/vinyl-manager', 'main', 'github-token'),
-    ('DOT',   'dotfiles',      'https://github.com/timosur/dotfiles',      'main', 'github-token');
+    ('DOT',   'dotfiles',      'https://github.com/timosur/dotfiles',      'main', 'github-token'),
+    ('CRATE', 'cratekeeper',   'https://github.com/timosur/cratekeeper',   'main', 'github-token');
 
 -- Hosts a project's runs may reach on top of the instance rules (package registries the image
 -- cannot preload, as the build context is only `.dark-factory/`). Git only adds rules.
@@ -27,7 +28,8 @@ INSERT INTO want_egress VALUES
     ('VINYL', 'registry.npmjs.org', 443),
     ('GENRE', 'registry.npmjs.org', 443),
     ('GENRE', 'index.crates.io',    443),
-    ('GENRE', 'static.crates.io',   443);
+    ('GENRE', 'static.crates.io',   443),
+    ('CRATE', 'registry.npmjs.org', 443);
 
 DO $$
 DECLARE bad text;
@@ -111,7 +113,8 @@ INSERT INTO want_enabled VALUES
     ('BIKE', 'agentgateway'),
     ('GENRE', 'agentgateway'),
     ('VINYL', 'agentgateway'),
-    ('DOT', 'agentgateway');
+    ('DOT', 'agentgateway'),
+    ('CRATE', 'agentgateway');
 
 -- Typos fail the sync instead of doing nothing.
 DO $$
