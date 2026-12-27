@@ -15,8 +15,6 @@ CREATE TEMP TABLE want_projects (
 INSERT INTO want_projects VALUES
     ('HOME',  'homelab',       'https://github.com/timosur/homelab',       'main', 'github-token'),
     ('BIKE',  'bike-weather',  'https://github.com/timosur/bike-weather',  'main', 'github-token'),
-    ('GENRE', 'genre-sorter',  'https://github.com/timosur/genre-sorter',  'main', 'github-token'),
-    ('VINYL', 'vinyl-manager', 'https://github.com/timosur/vinyl-manager', 'main', 'github-token'),
     ('DOT',   'dotfiles',      'https://github.com/timosur/dotfiles',      'main', 'github-token'),
     ('CRATE', 'cratekeeper',   'https://github.com/timosur/cratekeeper',   'main', 'github-token');
 
@@ -25,10 +23,6 @@ INSERT INTO want_projects VALUES
 CREATE TEMP TABLE want_egress (project text, host text, port int, PRIMARY KEY (project, host, port)) ON COMMIT DROP;
 INSERT INTO want_egress VALUES
     ('BIKE',  'registry.npmjs.org', 443),
-    ('VINYL', 'registry.npmjs.org', 443),
-    ('GENRE', 'registry.npmjs.org', 443),
-    ('GENRE', 'index.crates.io',    443),
-    ('GENRE', 'static.crates.io',   443),
     ('CRATE', 'registry.npmjs.org', 443);
 
 DO $$
@@ -111,8 +105,6 @@ CREATE TEMP TABLE want_enabled (project text, server text, PRIMARY KEY (project,
 INSERT INTO want_enabled VALUES
     ('HOME', 'agentgateway'),
     ('BIKE', 'agentgateway'),
-    ('GENRE', 'agentgateway'),
-    ('VINYL', 'agentgateway'),
     ('DOT', 'agentgateway'),
     ('CRATE', 'agentgateway');
 

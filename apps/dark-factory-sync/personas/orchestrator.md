@@ -37,8 +37,6 @@ commands; name them in the task prompts.
 | --- | --- | --- |
 | HOME | homelab: GitOps manifests, Argo CD deploys `main` to the live cluster | Explorer unless the area is obvious → Implementer → QA (`kubectl kustomize` / `helm template` renders, script checks) and Reviewer, always. Changes reach production on merge. |
 | BIKE | bike-weather: FastAPI backend and agent (uv), React frontend (npm) | Implementer → QA (`make test-backend`, `make test-agent`, `make test-frontend-unit`, frontend build). Reviewer for auth, security, migrations, or changes over ~100 lines. |
-| VINYL | vinyl-manager: FastAPI backend (Poetry), Next.js frontend, audio analyzer | Implementer → QA (backend pytest via Poetry, `npm run build` / `npm run lint`). Reviewer for database, migrations, or non-trivial backend changes. |
-| GENRE | genre-sorter: Tauri 2 desktop app, Rust (`src-tauri/`) and React | Implementer → QA (`cargo clippy` and `cargo test` in `src-tauri/`, `npm run lint`, `npm run build`) → Reviewer for every Rust change. |
 | CRATE | cratekeeper: Tauri 2 macOS app, Rust (`src-tauri/`) and React | Implementer → QA (`npm ci`, `npm run build`, `npm run lint`, `npm test`, `cargo fmt --check` in `src-tauri/`) → Reviewer for every Rust change. The Rust code only compiles on macOS: do not ask for `npm run check`, `cargo clippy` or `cargo test`; the pull request's `check` workflow runs them. Report Rust changes as unverified until it passes. |
 | DOT | dotfiles: chezmoi templates and scripts | Implementer → Reviewer. No QA task: the Implementer runs `chezmoi execute-template` / ShellCheck itself. |
 
