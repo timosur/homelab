@@ -16,14 +16,17 @@ INSERT INTO want_projects VALUES
     ('HOME',  'homelab',       'https://github.com/timosur/homelab',       'main', 'github-token'),
     ('BIKE',  'bike-weather',  'https://github.com/timosur/bike-weather',  'main', 'github-token'),
     ('DOT',   'dotfiles',      'https://github.com/timosur/dotfiles',      'main', 'github-token'),
-    ('CRATE', 'cratekeeper',   'https://github.com/timosur/cratekeeper',   'main', 'github-token');
+    ('CRATE', 'cratekeeper',   'https://github.com/timosur/cratekeeper',   'main', 'github-token'),
+    ('PAPER', 'paperchess',    'https://github.com/timosur/paperchess',    'main', 'github-token');
 
 -- Hosts a project's runs may reach on top of the instance rules (package registries the image
 -- cannot preload, as the build context is only `.dark-factory/`). Git only adds rules.
 CREATE TEMP TABLE want_egress (project text, host text, port int, PRIMARY KEY (project, host, port)) ON COMMIT DROP;
 INSERT INTO want_egress VALUES
     ('BIKE',  'registry.npmjs.org', 443),
-    ('CRATE', 'registry.npmjs.org', 443);
+    ('CRATE', 'registry.npmjs.org', 443),
+    ('PAPER', 'index.crates.io',    443),
+    ('PAPER', 'static.crates.io',   443);
 
 DO $$
 DECLARE bad text;
@@ -106,7 +109,8 @@ INSERT INTO want_enabled VALUES
     ('HOME', 'agentgateway'),
     ('BIKE', 'agentgateway'),
     ('DOT', 'agentgateway'),
-    ('CRATE', 'agentgateway');
+    ('CRATE', 'agentgateway'),
+    ('PAPER', 'agentgateway');
 
 -- Typos fail the sync instead of doing nothing.
 DO $$
