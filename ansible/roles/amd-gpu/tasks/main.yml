@@ -88,7 +88,8 @@
     dest: /etc/udev/rules.d/99-amdgpu-runtime-pm.rules
     content: |
       # Prevent runtime suspend/resume churn while Ollama uses Vulkan.
-      ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x1002", ATTR{class}=="0x030000", ATTR{power/control}="on"
+      # "bind", not "add": on load the amdgpu driver sets power/control back to "auto".
+      ACTION=="bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x1002", ATTR{class}=="0x030000", ATTR{power/control}="on"
     mode: "0644"
   become: true
 
