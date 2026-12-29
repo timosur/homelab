@@ -20,6 +20,18 @@ spec:
               limits:
                 cpu: 500m
                 memory: 500M
+            # Cluster has no default StorageClass; built-in server PVC needs one.
+            # local-path is the cluster's provisioner (see monitoring-app.yaml).
+            storageClassName: local-path
+            server:
+              # Chart default is 200m/512Mi -> 1/1Gi; trim requests slightly.
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 512Mi
+                limits:
+                  cpu: "1"
+                  memory: 1Gi
           trivyOperator:
             scanJobNodeSelector:
               kubernetes.io/hostname: homelab-amd
@@ -30,6 +42,22 @@ spec:
             # Per-CVE series (trivy_vulnerability_id) back the dashboard table and
             # the fix-available alert. Bounded by trivy.severity CRITICAL,HIGH.
             metricsVulnIdEnabled: true
+            # Client/server mode: scan jobs talk to the built-in trivy-server
+            # instead of each downloading/locking their own DB copy. The chart
+            # then forces trivy.mode=ClientServer + serverURL automatically.
+            builtInTrivyServer: true
+            # Pin the trivy-server StatefulSet to the same node as the scan jobs
+            # (chart applies top-level nodeSelector to it, same as tolerations).
+            nodeSelector:
+              kubernetes.io/hostname: homelab-amd
+            # SBOM generation and exposed-secret scanning are unused by the
+            # dashboard/alerts and their reports blow past the 2 MiB etcd limit.
+            sbomGenerationEnabled: false
+            exposedSecretScannerEnabled: false
+            # node-collector pods are unschedulable (scanJobNodeSelector pin) and
+            # infra assessment is not needed. This is the only flag that spawns
+            # node-collector jobs; clusterComplianceEnabled does not.
+            infraAssessmentScannerEnabled: false
           # Prometheus picks up any ServiceMonitor (selector nil-uses-helm-values false).
           serviceMonitor:
             enabled: true
