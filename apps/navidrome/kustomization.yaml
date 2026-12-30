@@ -10,3 +10,9 @@ resources:
   - music-volume.yaml
   - deployment.yaml
   - service.yaml
+  - rating-sync-cronjob.yaml
+
+configMapGenerator:
+  - name: rating-sync
+    files:
+      - rating-sync.py

@@ -1,0 +1,83 @@
+# Copies cratekeeper star ratings from the MP3s into Navidrome and creates the "★ Alltime Favs"
+# smart playlists per genre folder (rating-sync.py). Ratings are per user: they land on NAVIDROME_USER.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: rating-sync
+  namespace: navidrome
+spec:
+  # Shortly after the hourly library scan picks up new files.
+  schedule: "20 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: sync
+              image: python:3.15-alpine
+              command: ["python3", "/config/rating-sync.py"]
+              env:
+                - name: NAVIDROME_USER
+                  value: akadmin
+                - name: NAVIDROME_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: navidrome-rating-sync
+                      key: password
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+                readOnlyRootFilesystem: true
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi
+              volumeMounts:
+                - name: config
+                  mountPath: /config
+                  readOnly: true
+                - name: music
+                  mountPath: /music
+                  readOnly: true
+          volumes:
+            - name: config
+              configMap:
+                name: rating-sync
+            - name: music
+              persistentVolumeClaim:
+                claimName: navidrome-music
+                readOnly: true
+---
+# Navidrome password of NAVIDROME_USER (set it in the Navidrome UI, then in Key Vault).
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: navidrome-rating-sync
+  namespace: navidrome
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    name: azure-keyvault-store
+    kind: ClusterSecretStore
+  target:
+    name: navidrome-rating-sync
+    creationPolicy: Owner
+  data:
+    - secretKey: password
+      remoteRef:
+        key: navidrome-rating-sync-password
