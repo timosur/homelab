@@ -20,6 +20,8 @@ spec:
         runAsNonRoot: true
         runAsUser: 1000
         runAsGroup: 1000
+        # iSCSI volumes come up root-owned; let the pod group write /data.
+        fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
       containers:
