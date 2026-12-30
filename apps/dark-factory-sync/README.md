@@ -71,3 +71,14 @@ a run loses its prompt cache. The Macs accept at most 196,608 tokens of context.
 off, both fail; switch them back to `platform-lab-qwen4` then.
 
 The Orchestrator's prompt holds the flow of each project (which subtasks, which checks).
+
+### When the Claude subscription is at its limit
+
+`scripts/dark-factory-claude.sh foundry` moves Orchestrator, Implementer and Reviewer to the provider
+`Azure Foundry` (pay per token, models `claude-*-5-5-factory`; the Reviewer runs on Opus 5.5 there);
+`scripts/dark-factory-claude.sh subscription` moves them back. The script commits and pushes. A
+provider switch ends the active runs of these personas: send them "Continue" afterwards. The
+provider was created once in the database (Anthropic Messages to the Foundry resource's
+`/anthropic` endpoint, scheme `x-api-key`, credential `foundry-token` =
+`k8s://dark-factory-foundry/token`, key `dark-factory-foundry-api-key` in Key Vault); its URL is
+not in this public repository.
