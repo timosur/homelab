@@ -1,0 +1,16 @@
+# Strip identity headers that apps trust from the gateway before any filter runs,
+# so a client can never send its own copy (navidrome: X-Navidrome-User via ExtAuth).
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: strip-identity-headers
+  namespace: envoy-gateway-system
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: envoy-gateway-home
+  headers:
+    earlyRequestHeaders:
+      remove:
+        - X-Navidrome-User

@@ -1,0 +1,47 @@
+# Read-only static mount of the existing music library on the NAS (Finder: /Volumes/home/Music).
+# Synology's "home" share maps to the *authenticated* user's home, and smb-creds logs in as k3s,
+# so the path goes through the "homes" share. The k3s NAS user needs read access to homes/timosur/Music.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: navidrome-music
+spec:
+  capacity:
+    storage: 1Ti
+  accessModes:
+    - ReadOnlyMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef:
+    namespace: navidrome
+    name: navidrome-music
+  mountOptions:
+    - dir_mode=0555
+    - file_mode=0444
+    - noperm
+    - mfsymlinks
+    - cache=strict
+    - noserverino
+  csi:
+    driver: smb.csi.k8s.io
+    volumeHandle: navidrome-music
+    readOnly: true
+    volumeAttributes:
+      source: //192.168.1.26/homes/timosur/Music
+    nodeStageSecretRef:
+      name: smb-creds
+      namespace: kube-system
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: navidrome-music
+  namespace: navidrome
+spec:
+  accessModes:
+    - ReadOnlyMany
+  storageClassName: ""
+  volumeName: navidrome-music
+  resources:
+    requests:
+      storage: 1Ti

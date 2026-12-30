@@ -9,6 +9,7 @@ resources:
   - garden.yaml
   - grafana.yaml
   - house-builder.yaml
+  - navidrome.yaml
   - home-assistant.yaml
   - penpot.yaml
   - pi-hole.yaml

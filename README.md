@@ -84,6 +84,7 @@ homelab/
 │   ├── kured/                 # Node reboot daemon
 │   ├── mealie/                # Recipe management
 │   ├── monitoring/            # Monitoring and alerting
+│   ├── navidrome/             # Music streaming (NAS library)
 │   ├── nfs-csi-driver/        # NFS storage driver (workspaces)
 │   ├── open-webui/            # LLM interface
 │   ├── pangolin-newt/         # Pangolin tunnel and public route reconciliation
@@ -250,6 +251,7 @@ wol-proxy's wake-on-connect SSH ports on the home LAN. See
 | **home-assistant** | Home automation | `ha.home.timosur.com` |
 | **house-builder** | House builder app | `house.home.timosur.com` |
 | **mealie** | Recipe management and meal planning | `mealie.timosur.com` |
+| **navidrome** | Music streaming from the NAS library (authentik SSO) | `navidrome.home.timosur.com` |
 | **open-webui** | Modern interface for LLMs | `ai.timosur.com` |
 | **paperless** | Document management system | `docs.timosur.com` |
 | **penpot** | Design and prototyping | `penpot.home.timosur.com` |
