@@ -64,6 +64,10 @@ Planning, implementation and review run on Claude; exploration and QA run on Pla
 | Orchestrator | `claude-opus-5-5` |
 | Reviewer | `claude-opus-5-6` |
 | Implementer | `claude-sonnet-5-5` |
-| Explorer, QA | `platform-lab-qwen4` |
+| Explorer, QA | `platform-lab-qwen4-35b-a3b-oq4e-mac-studio01` |
+
+Explorer and QA are pinned to the Mac Studio: `platform-lab-qwen4` also routes to the slower Spark, where
+a run loses its prompt cache. The Macs accept at most 196,608 tokens of context. While the Mac Studio is
+off, both fail; switch them back to `platform-lab-qwen4` then.
 
 The Orchestrator's prompt holds the flow of each project (which subtasks, which checks).
