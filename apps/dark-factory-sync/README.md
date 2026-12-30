@@ -77,8 +77,12 @@ The Orchestrator's prompt holds the flow of each project (which subtasks, which 
 `scripts/dark-factory-claude.sh foundry` moves Orchestrator, Implementer and Reviewer to the provider
 `Azure Foundry` (pay per token, models `claude-*-5-5-factory`; the Reviewer runs on Opus 5.5 there);
 `scripts/dark-factory-claude.sh subscription` moves them back. The script commits and pushes. A
-provider switch ends the active runs of these personas: send them "Continue" afterwards. The
-provider was created once in the database (Anthropic Messages to the Foundry resource's
-`/anthropic` endpoint, scheme `x-api-key`, credential `foundry-token` =
-`k8s://dark-factory-foundry/token`, key `dark-factory-foundry-api-key` in Key Vault); its URL is
-not in this public repository.
+provider switch ends the active runs of these personas: send them "Continue" afterwards.
+
+The provider `Azure Foundry` was created once in the database: Anthropic Messages to the homelab
+agentgateway (`https://inference.ai.home.timosur.com`, scheme `bearer`, credential `agentgateway`).
+The agentgateway route `claude-foundry` forwards models named `*-factory` to Foundry
+(`scripts/agentgateway-foundry-route.sh`, applied by hand because the Foundry resource name stays
+out of this public repository; key `dark-factory-foundry-api-key` in Key Vault). Dark Factory cannot
+call Foundry directly: its gateway sends request bodies without `Content-Length`, which Foundry
+rejects with `400 no_content_length_header`.

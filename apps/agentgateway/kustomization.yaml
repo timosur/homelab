@@ -21,6 +21,7 @@ resources:
   - obscura-service.yaml
   - models/claude-opus-5-5.yaml
   - models/claude-haiku-5-5.yaml
+  - models/foundry-secret.yaml
   - models/gpt-6.1-terra.yaml
   - models/gpt-6-luna.yaml
   - models/gpt-6.2-sol.yaml
