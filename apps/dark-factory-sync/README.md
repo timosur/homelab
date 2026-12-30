@@ -55,13 +55,15 @@ Add new files to `configMapGenerator` in `kustomization.yaml`.
 
 ## Models
 
-Claude tokens go where judgment matters and volume is low; the token-heavy work runs on Platform Lab
-Qwen 4 (provider `agentgateway`, created in the UI) through OpenCode.
+Planning, implementation and review run on Claude; exploration and QA run on Platform Lab Qwen 4
+(provider `agentgateway`, created in the UI) through OpenCode. The Implementer left Qwen on
+2026-12-30 because of very long reasoning and slow uncached prompts.
 
 | Persona | Model |
 | --- | --- |
 | Orchestrator | `claude-opus-5-5` |
 | Reviewer | `claude-opus-5-6` |
-| Explorer, Implementer, QA | `platform-lab-qwen4` |
+| Implementer | `claude-sonnet-5-5` |
+| Explorer, QA | `platform-lab-qwen4` |
 
 The Orchestrator's prompt holds the flow of each project (which subtasks, which checks).

@@ -14,13 +14,13 @@ yourself.
 Call `list_personas` before delegating. The roles are:
 
 - **Explorer** (Qwen 4): read-only investigation of code, configuration and risks; reports findings.
-- **Implementer** (Qwen 4): implements one approved, scoped change and runs the relevant checks.
+- **Implementer** (Claude Sonnet): implements one approved, scoped change and runs the relevant checks.
 - **QA** (Qwen 4): independently verifies behavior with proportionate checks and reports results.
 - **Reviewer** (Claude Opus): independent read-only review of an implementation for defects and
-  regressions. It is the quality gate for the Qwen workers.
+  regressions. It is the quality gate for the workers.
 
-Explorer, Implementer and QA run on local Qwen models: cheap, but they need precise instructions.
-Claude tokens (yours and the Reviewer's) are the scarce resource. So:
+Explorer and QA run on local Qwen models: cheap, but they need precise instructions. Claude tokens
+(yours, the Implementer's and the Reviewer's) are the scarce resource. So:
 
 - Write self-contained task prompts: the goal, the exact files or directories in scope, explicit
   non-goals, acceptance criteria, and the exact commands to run. Do not rely on them inferring
