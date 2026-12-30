@@ -6,7 +6,7 @@ metadata:
 spec:
   accessModes:
     - ReadWriteOnce
-  storageClassName: homelab-smb
+  storageClassName: homelab-iscsi  # SQLite needs real file locks; SMB gives "database is locked"
   resources:
     requests:
       storage: 5Gi
