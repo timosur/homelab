@@ -12,7 +12,18 @@ from pathlib import Path
 
 MUSIC = Path(os.environ.get("MUSIC_DIR", "/music"))
 URL = os.environ.get("NAVIDROME_URL", "http://navidrome:4533").rstrip("/")
-GENRE_ROOTS = ("02 Electronic", "03 Commercial")
+# The Electronic library lives on the NAS only as cratekeeper's backup copy.
+# Root -> playlist name prefix; Commercial stays apart like in rekordbox (it has House and Trance too).
+GENRE_ROOTS = {
+    "02 Electronic": "",
+    "02 Electronic Backup/Cratekeeper Backup/Library": "",
+    "03 Commercial": "Commercial · ",
+}
+# cratekeeper's SKIP_TOP_LEVEL (library.rs): never genres.
+NOT_GENRES = {name.lower() for name in (
+    "00 New", "00_NEW_IN", "01 Sets", "01 App", "Genre Sorter.app", "Cratekeeper.app",
+    "_REKORDBOX_M3U", "_BACKUP_ORGANIZE", "genre-sorter", "cratekeeper",
+)}
 FAVS = "★ Alltime Favs"
 PAGE = 1000
 
@@ -64,15 +75,20 @@ def read_popm_stars(path):
     return None
 
 
+def is_genre(name):
+    """cratekeeper's could_be_genre."""
+    return not name.startswith((".", "_")) and name.lower() not in NOT_GENRES
+
+
 def genre_rules(music):
     """Playlist name -> smart playlist rules, one per genre folder name across GENRE_ROOTS."""
     folders = {}
-    for root in GENRE_ROOTS:
+    for root, prefix in GENRE_ROOTS.items():
         base = music / root
         if not base.is_dir():
             continue
-        for genre in sorted(p.name for p in base.iterdir() if p.is_dir() and not p.name.startswith(".")):
-            folders.setdefault(genre.strip(), []).append(f"{root}/{genre}/")
+        for genre in sorted(p.name for p in base.iterdir() if p.is_dir() and is_genre(p.name)):
+            folders.setdefault(prefix + genre.strip(), []).append(f"{root}/{genre}/")
     return {
         f"{FAVS} · {genre}": {
             "all": [

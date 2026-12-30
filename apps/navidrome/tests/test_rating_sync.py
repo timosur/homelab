@@ -54,18 +54,23 @@ class ReadPopm(unittest.TestCase):
 
 
 class GenreRules(unittest.TestCase):
-    def test_one_playlist_per_genre_folder_and_shared_names_merge(self):
+    def test_one_playlist_per_genre_folder_electronic_roots_merge_commercial_apart(self):
         with tempfile.TemporaryDirectory() as d:
             music = Path(d)
-            for folder in ("02 Electronic/Techno", "02 Electronic/Trance", "03 Commercial/Trance",
-                           "03 Commercial/Hands Up", "03 Commercial/.hidden", "01 Unsorted/House"):
+            backup = "02 Electronic Backup/Cratekeeper Backup/Library"
+            for folder in ("02 Electronic/Trance", f"{backup}/Trance", "03 Commercial/Trance",
+                           "03 Commercial/Hands Up", "03 Commercial/.hidden", "01 Unsorted/House",
+                           f"{backup}/00 New", f"{backup}/01 Sets", f"{backup}/_VINYL"):
                 (music / folder).mkdir(parents=True)
             (music / "03 Commercial/loose.mp3").write_bytes(b"")
             rules = rs.genre_rules(music)
-        self.assertEqual(sorted(rules), [f"{rs.FAVS} · Hands Up", f"{rs.FAVS} · Techno", f"{rs.FAVS} · Trance"])
+        self.assertEqual(sorted(rules), [f"{rs.FAVS} · Commercial · Hands Up", f"{rs.FAVS} · Commercial · Trance",
+                                         f"{rs.FAVS} · Trance"])
         trance = rules[f"{rs.FAVS} · Trance"]["all"]
         self.assertEqual(trance[0]["any"], [{"startsWith": {"filepath": "02 Electronic/Trance/"}},
-                                           {"startsWith": {"filepath": "03 Commercial/Trance/"}}])
+                                           {"startsWith": {"filepath": f"{backup}/Trance/"}}])
+        self.assertEqual(rules[f"{rs.FAVS} · Commercial · Trance"]["all"][0]["any"],
+                         [{"startsWith": {"filepath": "03 Commercial/Trance/"}}])
         self.assertEqual(trance[1], {"is": {"rating": 5}})
 
 
@@ -112,7 +117,7 @@ class Sync(unittest.TestCase):
     def test_only_missing_playlists_of_this_user_are_created(self):
         with tempfile.TemporaryDirectory() as d:
             for genre in ("Pop", "Rock"):
-                (Path(d) / "03 Commercial" / genre).mkdir(parents=True)
+                (Path(d) / "02 Electronic" / genre).mkdir(parents=True)
             nd = FakeNavidrome([], [{"name": f"{rs.FAVS} · Pop", "ownerName": "me"},
                                     {"name": f"{rs.FAVS} · Rock", "ownerName": "someone-else"}])
             self.assertEqual(rs.sync_playlists(nd, Path(d)), 1)
