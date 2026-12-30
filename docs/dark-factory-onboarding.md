@@ -124,13 +124,20 @@ suspend can require manual recovery; do not assume an SSH disconnect means suspe
 6. Sync `dark-factory-prerequisites`. Wait until its AppDBClaim, PostgreSQL runtime Role,
    ExternalSecrets, and generated owner/runtime connection Secrets are ready. The owner and app
    roles must be distinct; neither should have `CREATEROLE`. Verify database backup and restore.
-7. Pin image digests in `apps/dark-factory/values.yaml` to upstream release `v2026.12.6`, source
-   commit `8d7b10e541b1da521139d4babbb1fb030fe9c5ba` (upgraded from `v2026.12.4` /
-   `1d1bb1726c32afd2fffc20918f666ae34313972b`). ArgoCD renders the chart from Git, where
+7. Pin image digests in `apps/dark-factory/values.yaml` to upstream release `v2026.12.7`, source
+   commit `1674cb47187dda6e0e2ee620a8ad2a42bbcaa5c4` (upgraded from `v2026.12.6` /
+   `8d7b10e541b1da521139d4babbb1fb030fe9c5ba`). ArgoCD renders the chart from Git, where
    `appVersion` is `0.0.0`, so every first-party image, all three harness images (Claude Code
-   `0.118.1`, OpenCode `2.5.1`, Mistral Vibe `3.2.4`) and the GitHub plugin are pinned by digest,
-   taken from the `v2026.12.6` release notes. The image registry does not provide an
-   independent source attestation. Both amd64 and arm64 are present. `v2026.12.4` → `v2026.12.6`
+   `0.118.1`, OpenCode `2.5.1`, Mistral Vibe `3.2.9`) and the GitHub plugin are pinned by digest,
+   taken from the `v2026.12.7` release notes. The image registry does not provide an
+   independent source attestation. Both amd64 and arm64 are present. `v2026.12.6` → `v2026.12.7`
+   needs no value changes; new values keep their defaults. The control-plane Role gains `pods/log`,
+   `resourcequotas`, `limitranges` and `configmaps` rules in the sandbox namespace and `get` on the
+   push Secret in the build namespace. Build retention (`imageBuild.retentionSeconds`, 7 days) now
+   deletes old build logs and images hourly, except each project's latest succeeded and latest
+   finished build; deleting closed tasks (`taskRetention.deleteAfterDays`) stays off. It adds 10 SQL
+   migrations (through `20261228000001`); rollback requires the pre-upgrade database backup.
+   `v2026.12.4` → `v2026.12.6`
    adds the required `image.harness.mistralVibe` (pinned) and `sandbox.gitNetworkTimeoutSeconds`
    (default 1800 kept); Certificates move to ECDSA P-384 on next renewal. It adds 3 SQL
    migrations (through `20261220000001`); `transcript_items` replaces `transcript_events` and
