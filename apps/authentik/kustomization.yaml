@@ -26,4 +26,5 @@ configMapGenerator:
       - blueprints/grafana.yaml
       - blueprints/argocd.yaml
       - blueprints/penpot.yaml
+      - blueprints/navidrome.yaml
       - blueprints/login-session.yaml

@@ -1,0 +1,55 @@
+# Navidrome OIDC provider + application.
+# The client secret is read from the worker environment (!Env) and is never stored in Git.
+# It comes from ExternalSecret authentik-oidc-secrets (Key Vault: navidrome-oidc-client-secret).
+# Every entry has a condition on that variable: if it is unset or empty (secret not yet created),
+# the entries are skipped, so no provider with an empty/default secret is ever created.
+# The client is Envoy Gateway (SecurityPolicy navidrome-oidc), not Navidrome itself; see README, "Navidrome user behaviour".
+version: 1
+metadata:
+  name: Navidrome OIDC
+entries:
+  - model: authentik_providers_oauth2.oauth2provider
+    id: provider
+    conditions:
+      - !Env [NAVIDROME_OIDC_CLIENT_SECRET, ""]
+    identifiers:
+      name: Navidrome
+    attrs:
+      client_type: confidential
+      grant_types:
+        - authorization_code
+        - refresh_token
+      client_id: navidrome
+      client_secret: !Env NAVIDROME_OIDC_CLIENT_SECRET
+      authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+      invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+      signing_key: !Find [authentik_crypto.certificatekeypair, [name, authentik Self-signed Certificate]]
+      # The gateway validates the ID token on every request; keep it alive for a listening session.
+      access_token_validity: hours=8
+      redirect_uris:
+        # Envoy Gateway oauth2 filter callback (SecurityPolicy redirectURL).
+        - matching_mode: strict
+          url: https://navidrome.home.timosur.com/oauth2/callback
+      property_mappings:
+        - !Find [authentik_providers_oauth2.scopemapping, [name, "authentik default OAuth Mapping: OpenID 'openid'"]]
+        - !Find [authentik_providers_oauth2.scopemapping, [name, "authentik default OAuth Mapping: OpenID 'email'"]]
+        - !Find [authentik_providers_oauth2.scopemapping, [name, "authentik default OAuth Mapping: OpenID 'profile'"]]
+  - model: authentik_core.application
+    id: application
+    conditions:
+      - !Env [NAVIDROME_OIDC_CLIENT_SECRET, ""]
+    identifiers:
+      slug: navidrome
+    attrs:
+      name: Navidrome
+      provider: !KeyOf provider
+      meta_launch_url: https://navidrome.home.timosur.com
+      policy_engine_mode: any
+  - model: authentik_policies.policybinding
+    conditions:
+      - !Env [NAVIDROME_OIDC_CLIENT_SECRET, ""]
+    identifiers:
+      target: !KeyOf application
+      order: 0
+    attrs:
+      group: !Find [authentik_core.group, [name, board-member]]

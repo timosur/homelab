@@ -298,3 +298,20 @@ Django model default (`ArrayField(default=list)`), not the web UI form default t
 Admin UI gets. Authentik's authorize view resolves `response_type=code` to `authorization_code`, checks it
 against `provider.grant_types` and raises `invalid_request` to the redirect URI when it is absent. Discovery is
 global and per-instance, so it never shows the per-provider list. Fix: set `grant_types` explicitly.
+
+## Navidrome user behaviour
+
+Navidrome has no OIDC client. The OIDC client is **Envoy Gateway**: SecurityPolicy `navidrome-oidc`
+(`networking/httproutes/home/navidrome.yaml`) runs the code flow against blueprint `navidrome.yaml` (slug/client_id `navidrome`,
+group `board-member`), keeps the ID token in cookie `navidrome-id-token`, validates it on every request and copies
+`preferred_username` into `X-Navidrome-User`. Navidrome trusts that header (`ND_EXTAUTH_*`) and creates the user on first login;
+the **first user ever created is Navidrome admin**, so log in yourself first.
+
+- Callback: `https://navidrome.home.timosur.com/oauth2/callback` (strict, = SecurityPolicy `redirectURL`).
+- Spoofing guard: ClientTrafficPolicy `strip-identity-headers` (home gateway) removes client-sent `X-Navidrome-User` before any
+  filter, and Cilium default-deny only lets envoy-gateway-system reach the pod (`ND_EXTAUTH_TRUSTEDSOURCES` is the pod CIDR).
+- `/rest/` (Subsonic API for mobile apps) bypasses SSO; Navidrome checks its own password there. Set it once in the Navidrome UI.
+- `access_token_validity: hours=8`: the ID token's lifetime; after that the gateway re-runs the login (silent while the authentik session lives).
+- Rollout: create Key Vault secret `navidrome-oidc-client-secret` (`openssl rand -hex 32`) **before** sync, sync, restart the worker,
+  `kubectl -n authentik exec deploy/authentik-worker -- ak apply_blueprint /blueprints/oidc/navidrome.yaml`, check `.well-known` for slug `navidrome`.
+  Until the provider exists Envoy Gateway cannot fetch the issuer discovery and the UI route returns errors.
