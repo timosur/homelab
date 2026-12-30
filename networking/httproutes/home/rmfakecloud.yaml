@@ -15,6 +15,10 @@ spec:
         - path:
             type: PathPrefix
             value: /
+      # Doc tree rebuild reads every doc's metadata from SMB; can take >1 min.
+      timeouts:
+        request: 300s
+        backendRequest: 300s
       backendRefs:
         - name: rmfakecloud
           port: 3000
