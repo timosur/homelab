@@ -36,6 +36,7 @@ resources:
   - givgroov-app.yaml
   - home-assistant-app.yaml
   - mealie-app.yaml
+  - navidrome-app.yaml
   - paperless-app.yaml
   - penpot-app.yaml
   - pangolin-newt-app.yaml

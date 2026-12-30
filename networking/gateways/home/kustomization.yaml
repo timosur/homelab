@@ -5,3 +5,4 @@ resources:
   - gateway.yaml
   - dark-factory-webhook-gateway.yaml
   - wildcard-certificate.yaml
+  - client-traffic-policy.yaml
