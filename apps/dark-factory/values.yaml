@@ -33,7 +33,7 @@ oidc:
   clientId: dark-factory
   existingSecret: dark-factory-oidc
   rolesClaim: groups
-  extraScopes: [groups]
+  extraScopes: [groups, offline_access] # offline_access: refresh token, else logout when the 1h token expires
 
 telemetry:
   metrics:

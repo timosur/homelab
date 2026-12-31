@@ -301,7 +301,7 @@ def provision_oidc_app(args):
         mappings = api_or_raise(base, "GET", "/api/v3/propertymappings/provider/scope/")
         known = {mapping.get("scope_name"): mapping.get("pk") for mapping in mappings.get("results", [])
                  if isinstance(mapping, dict)}
-        missing = [scope for scope in ("openid", "profile", "email") if not known.get(scope)]
+        missing = [scope for scope in ("openid", "profile", "email", "offline_access") if not known.get(scope)]
         if missing:
             raise RuntimeError(f"required built-in scope mappings are missing: {', '.join(missing)}")
         groups_mapping = ensure_scope_mapping(
@@ -358,7 +358,7 @@ def provision_oidc_app(args):
                 "sub_mode": "hashed_user_id",
                 "issuer_mode": "per_provider",
                 "include_claims_in_id_token": True,
-                "property_mappings": [known["openid"], known["profile"], known["email"], groups_mapping],
+                "property_mappings": [known["openid"], known["profile"], known["email"], known["offline_access"], groups_mapping],
             })
         elif client_secret is not None:
             print(f"Updating confidential provider {args.app_name!r}...")

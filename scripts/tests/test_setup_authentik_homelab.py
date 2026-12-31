@@ -38,7 +38,7 @@ class OidcProvisioningTests(unittest.TestCase):
         if path.startswith("/api/v3/crypto/certificatekeypairs/"):
             return {"results": [{"pk": "certificate"}]}
         if path == "/api/v3/propertymappings/provider/scope/":
-            return {"results": [{"scope_name": name, "pk": name} for name in ("openid", "profile", "email")]}
+            return {"results": [{"scope_name": name, "pk": name} for name in ("openid", "profile", "email", "offline_access")]}
         if path == "/api/v3/providers/oauth2/" and method == "GET":
             return {"results": [{"client_id": "coder", "pk": 1}] if self.existing_provider else []}
         if path.startswith("/api/v3/core/applications/"):
