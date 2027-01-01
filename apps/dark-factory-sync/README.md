@@ -40,7 +40,7 @@ handle: reviewer                # optional, default: slug of name (unique, [a-z0
 commit_email: reviewer@example  # optional; default <handle>@dark-factory.localhost for new
                                 # personas, existing ones keep theirs
 description: At most 500 characters; agents read it through list_personas.
-harness: claude-code            # or opencode
+harness: claude-code            # or opencode, mistral-vibe
 provider: Claude subscription (claude-token)
 model: claude-opus-5-5
 wire_api: anthropic-messages    # optional, default anthropic-messages
@@ -55,15 +55,17 @@ Add new files to `configMapGenerator` in `kustomization.yaml`.
 
 ## Models
 
-Planning, implementation and review run on Claude; exploration and QA run on Platform Lab Qwen 4
+Planning and review run on Claude, implementation on Mistral Vibe (provider `Mistral Vibe`, kind
+`mistral`, Vibe CLI key from Key Vault `dark-factory-mistral-vibe-key`, created once by hand like the
+other providers); exploration and QA run on Platform Lab Qwen 4
 (provider `agentgateway`, created in the UI) through OpenCode. The Implementer left Qwen on
 2026-12-30 because of very long reasoning and slow uncached prompts.
 
 | Persona | Model |
 | --- | --- |
 | Orchestrator | `claude-opus-5-5` |
-| Reviewer | `claude-opus-5-5-factory` (Azure Foundry) |
-| Implementer | `claude-sonnet-5-5` |
+| Reviewer | `claude-opus-5-5` |
+| Implementer | `mistral-large-4` (Mistral Vibe) |
 | Explorer, QA | `platform-lab-qwen4-35b-a3b-oq4e-mac-studio01` |
 
 Explorer and QA are pinned to the Mac Studio: `platform-lab-qwen4` also routes to the slower Spark, where
@@ -74,8 +76,8 @@ The Orchestrator's prompt holds the flow of each project (which subtasks, which 
 
 ### When the Claude subscription is at its limit
 
-`scripts/dark-factory-claude.sh foundry` moves Orchestrator, Implementer and Reviewer to the provider
-`Azure Foundry` (pay per token, models `claude-*-5-5-factory`; the Reviewer runs on Opus 5.5 there);
+`scripts/dark-factory-claude.sh foundry` moves Orchestrator and Reviewer to the provider
+`Azure Foundry` (pay per token, models `claude-opus-5-5-factory`);
 `scripts/dark-factory-claude.sh subscription` moves them back. The script commits and pushes. A
 provider switch ends the active runs of these personas: send them "Continue" afterwards.
 
