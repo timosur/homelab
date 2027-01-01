@@ -62,7 +62,7 @@ Planning, implementation and review run on Claude; exploration and QA run on Pla
 | Persona | Model |
 | --- | --- |
 | Orchestrator | `claude-opus-5-5` |
-| Reviewer | `claude-opus-5-6` |
+| Reviewer | `claude-opus-5-5-factory` (Azure Foundry) |
 | Implementer | `claude-sonnet-5-5` |
 | Explorer, QA | `platform-lab-qwen4-35b-a3b-oq4e-mac-studio01` |
 
