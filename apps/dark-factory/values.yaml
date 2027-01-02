@@ -48,28 +48,32 @@ sandbox:
   imagePullSecrets:
     - name: dark-factory-ghcr-pull
   # Replaces the sandbox LimitRange the chart dropped in v2026.11.8. The memory request reflects a
-  # realistic agent working set, so the scheduler spreads sandboxes across both workers.
+  # realistic agent working set, so the scheduler spreads sandboxes across both workers. The CPU limit
+  # is the compile bottleneck: available_parallelism() respects the cgroup quota, so cargo runs at
+  # most `limits.cpu` jobs. 4 cores per sandbox uses the idle headroom of both workers (12 cores each)
+  # without oversubscribing them when all 8 slots are busy.
   resources:
     requests:
       cpu: 250m
       memory: 1Gi
     limits:
-      cpu: '2'
-      memory: 4Gi
+      cpu: '4'
+      memory: 8Gi
 
 sandboxNamespace:
   name: dark-factory-sandboxes
   storageClass: dark-factory-nfs
   pvcSize: 20Gi
   resourceQuota:
-    # Eight concurrent sandboxes (tasks and chats share them). Each Kata VM gets 1 + 2 vCPUs, so
-    # eight saturate the 24 cores of both workers. Quotas include the RuntimeClass overhead
-    # (250m / 1Gi per pod): requests 8 x (500m, 2Gi), limits 8 x (2.25 CPU, 5Gi).
+    # Eight concurrent sandboxes (tasks and chats share them). Quotas include the RuntimeClass overhead
+    # (250m / 1Gi per pod): requests 8 x (500m, 2Gi), limits 8 x (4.25 CPU, 9Gi). Limits are not
+    # reserved, so 8 busy sandboxes (34 vCPUs) still fit the 24 physical cores of both workers on
+    # average; the request side keeps the scheduler spreading pods across both.
     pods: '8'
     requestsCpu: '4'
     requestsMemory: 16Gi
-    limitsCpu: '18'
-    limitsMemory: 40Gi
+    limitsCpu: '34'
+    limitsMemory: 72Gi
     # 20Gi per claim (40 workspaces). NFS does not enforce the claim size, so this overcommits the
     # dedicated export; its 500 GiB Synology quota caps real usage of git-checkout workspaces.
     requestsStorage: 800Gi
