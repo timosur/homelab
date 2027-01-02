@@ -50,15 +50,16 @@ sandbox:
   # Replaces the sandbox LimitRange the chart dropped in v2026.11.8. The memory request reflects a
   # realistic agent working set, so the scheduler spreads sandboxes across both workers. The CPU limit
   # is the compile bottleneck: available_parallelism() respects the cgroup quota, so cargo runs at
-  # most `limits.cpu` jobs. 6 cores per sandbox: 8 busy sandboxes would want 48 vCPUs against 24
-  # physical cores, so expect ~2x oversubscription at full load — in practice only a few sandboxes
-  # compile at once and the node sits mostly idle, so the higher ceiling wins.
+  # most `limits.cpu` jobs. 8 cores per sandbox: a single compiling sandbox can use most of one
+  # 12-core worker. At full load 8 sandboxes want 64 vCPUs against 24 physical cores (~2.7x
+  # oversubscription), which slows everything down — accepted because only 1-2 sandboxes compile
+  # at a time and the nodes sit mostly idle.
   resources:
     requests:
       cpu: 250m
       memory: 1Gi
     limits:
-      cpu: '6'
+      cpu: '8'
       memory: 8Gi
 
 sandboxNamespace:
@@ -67,13 +68,13 @@ sandboxNamespace:
   pvcSize: 20Gi
   resourceQuota:
     # Eight concurrent sandboxes (tasks and chats share them). Quotas include the RuntimeClass overhead
-    # (250m / 1Gi per pod): requests 8 x (500m, 2Gi), limits 8 x (6.25 CPU, 9Gi). Limits are not
-    # reserved; at full compile load 8 sandboxes oversubscribe the 24 cores ~2x, which is fine when
-    # the node is otherwise idle.
+    # (250m / 1Gi per pod): requests 8 x (500m, 2Gi), limits 8 x (8.25 CPU, 9Gi). Limits are not
+    # reserved; at full compile load 8 sandboxes oversubscribe the 24 cores ~2.7x, accepted because
+    # only 1-2 sandboxes are compute-heavy at a time.
     pods: '8'
     requestsCpu: '4'
     requestsMemory: 16Gi
-    limitsCpu: '50'
+    limitsCpu: '66'
     limitsMemory: 72Gi
     # 20Gi per claim (40 workspaces). NFS does not enforce the claim size, so this overcommits the
     # dedicated export; its 500 GiB Synology quota caps real usage of git-checkout workspaces.
